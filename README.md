@@ -87,3 +87,80 @@ fix/backend-reward-duplicate
 - System Architecture
 - API Specification
 - UI/UX Wireframe
+
+## Collaboration Rules
+
+### Pull Request
+
+모든 기능 개발 및 수정은 별도 branch에서 진행한 뒤 Pull Request를 통해 `main`에 반영합니다.
+
+기본 흐름:
+
+```text
+branch 생성
+→ 작업 및 commit
+→ Pull Request 생성
+→ 관련 담당자 Reviewer 지정
+→ 최소 1명 승인
+→ Squash Merge
+```
+
+`main`에는 직접 push하지 않습니다.
+
+### Reviewer Selection
+
+PR 작성자는 **변경 내용과 가장 직접적으로 연결된 담당자**를 Reviewer로 지정합니다.
+
+| 작업 영역 | 기본 Reviewer |
+|---|---|
+| Android Core / BLE / GPS | Android UI 또는 Backend 담당 |
+| Android Game UI / UX | Android Core 담당 |
+| Backend / API / Game State | Android Core 또는 Data/Admin 담당 |
+| Sensor Data / Analysis | Backend 담당 |
+| Admin Web | Backend 또는 UI/UX 담당 |
+| Requirements | PM + 관련 기능 담당자 |
+| Architecture | PM 또는 Backend 담당 |
+| API Specification | Android Core 또는 PM |
+| UI/UX Specification | Android Core 또는 PM |
+
+Reviewer는 단순 코드 스타일보다 **자신의 영역과 연결되는 인터페이스가 깨지지 않는지**를 우선 확인합니다.
+
+예:
+
+- Android → Backend Request/Response 변경  
+  → Backend 또는 Android Core 담당 검토
+- Backend DB 구조가 Analysis 결과 저장 방식에 영향  
+  → Data/Analysis 담당 검토
+- Android Core 상태가 UI 화면 전환에 영향  
+  → Android UI 담당 검토
+
+### PM Review Required
+
+다음 변경은 일반 기능 PR과 달리 PM에게 반드시 공유합니다.
+
+- Proposal의 기능 범위 변경
+- 역할 간 책임 이동
+- API Request/Response 계약의 큰 변경
+- 공통 상태 또는 용어 정의 변경
+- 미션 완료·보상·쿨타임 등 핵심 프로젝트 규칙 변경
+- 확정된 기술 스택 변경
+- 외부 답변 대기(TBD)를 팀 임의로 확정하려는 경우
+
+각 담당 영역 내부의 구현 세부사항은 담당자가 자율적으로 결정합니다.
+
+예를 들어 다음 사항은 특별한 이유가 없다면 PM 승인을 요구하지 않습니다.
+
+- 클래스/함수 구조
+- 내부 변수명
+- 화면 내부 구현 방식
+- Backend 모듈 내부 분리
+- 테스트 코드 구성
+- 일반적인 버그 수정
+
+### Cross-area Changes
+
+하나의 PR이 두 개 이상의 담당 영역에 직접 영향을 주는 경우에는 관련 담당자와 먼저 협의합니다.
+
+필요하다면 Reviewer를 2명 이상 지정할 수 있지만, 모든 PR에 여러 명의 승인을 의무화하지는 않습니다.
+
+프로젝트 진행 속도를 위해 **최소 승인 수는 1명**으로 유지합니다.
