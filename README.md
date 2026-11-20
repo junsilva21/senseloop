@@ -22,6 +22,7 @@ senseloop/
 ## Tech Stack
 
 ### Android
+
 - Android Studio
 - Java
 - XML View
@@ -30,6 +31,7 @@ senseloop/
 - Retrofit
 
 ### Backend
+
 - Python
 - FastAPI
 - Pydantic
@@ -39,12 +41,14 @@ senseloop/
 - Uvicorn
 
 ### Admin Web
+
 - FastAPI
 - Jinja2
 - Bootstrap
 - Chart.js
 
 ### Infrastructure
+
 - Oracle Cloud Infrastructure Ubuntu VM
 - GitHub Monorepo
 - systemd
@@ -55,8 +59,10 @@ senseloop/
 2. 작업마다 별도의 branch를 생성합니다.
 3. 작업 완료 후 Pull Request를 생성합니다.
 4. 최소 1명의 팀원에게 review를 받습니다.
-5. 확인 후 `main` 브랜치에 merge합니다.
+5. 확인 후 `main` 브랜치에 Squash Merge합니다.
 6. 다른 담당 영역의 기능이나 인터페이스에 영향을 주는 변경은 사전에 공유합니다.
+7. 새로운 작업을 시작하기 전에 최신 `main`의 변경사항을 반영한 뒤 branch를 생성합니다.
+8. API Key, 비밀번호, 인증 토큰, SSH Key, `.env` 등의 민감정보는 절대 Repository에 commit하지 않습니다.
 
 ## Branch Naming
 
@@ -97,7 +103,8 @@ fix/backend-reward-duplicate
 기본 흐름:
 
 ```text
-branch 생성
+최신 main 반영
+→ branch 생성
 → 작업 및 commit
 → Pull Request 생성
 → 관련 담당자 Reviewer 지정
@@ -134,6 +141,8 @@ Reviewer는 단순 코드 스타일보다 **자신의 영역과 연결되는 인
 - Android Core 상태가 UI 화면 전환에 영향  
   → Android UI 담당 검토
 
+`Requirements` 등에서 여러 담당자가 표시되어 있더라도 GitHub Ruleset의 필수 승인 수는 **1명**으로 유지합니다. 다만 문서 내용은 관련 담당자와 PM이 함께 검토합니다.
+
 ### PM Review Required
 
 다음 변경은 일반 기능 PR과 달리 PM에게 반드시 공유합니다.
@@ -164,3 +173,71 @@ Reviewer는 단순 코드 스타일보다 **자신의 영역과 연결되는 인
 필요하다면 Reviewer를 2명 이상 지정할 수 있지만, 모든 PR에 여러 명의 승인을 의무화하지는 않습니다.
 
 프로젝트 진행 속도를 위해 **최소 승인 수는 1명**으로 유지합니다.
+
+## Security Rules
+
+### 절대 Repository에 올리지 않는 정보
+
+다음 값은 **코드, 설정 파일, README, Issue, Pull Request 등에 실제 값을 직접 작성하지 않습니다.**
+
+- Research API Key
+- Oracle Cloud API Key / Credential
+- 비밀번호
+- Access Token / Refresh Token
+- GitHub Personal Access Token
+- SSH Private Key
+- `.env`
+- Database 또는 관리자 계정 비밀번호
+- 그 밖의 인증정보 및 Secret
+
+잘못된 예:
+
+```python
+API_KEY = "actual-secret-api-key"
+```
+
+```text
+RESEARCH_API_KEY=actual-secret-api-key
+ADMIN_PASSWORD=actual-password
+```
+
+실제 비밀값은 로컬 환경의 `.env` 또는 서버 환경변수 등 Git으로 관리되지 않는 위치에 저장합니다.
+
+코드에서는 예를 들어 다음과 같이 환경변수를 읽도록 구성합니다.
+
+```python
+import os
+
+api_key = os.getenv("RESEARCH_API_KEY")
+```
+
+공유가 필요한 환경변수의 **이름과 형식만** 다음과 같은 예시 파일로 관리할 수 있습니다.
+
+```text
+.env.example
+```
+
+예:
+
+```text
+RESEARCH_API_KEY=
+ADMIN_ID=
+ADMIN_PASSWORD=
+```
+
+`.env.example`에는 실제 API Key나 비밀번호를 작성하지 않습니다.
+
+### 민감정보를 실수로 commit한 경우
+
+민감정보를 실수로 commit했다면 단순히 다음 commit에서 파일을 삭제하는 것만으로는 충분하지 않습니다. 이전 Git 기록에 값이 남아 있을 수 있습니다.
+
+즉시:
+
+1. 해당 Key / Token / Password 사용을 중지합니다.
+2. 가능한 경우 Key를 폐기하거나 재발급하고 비밀번호를 변경합니다.
+3. PM에게 즉시 공유합니다.
+4. 필요하면 Git 기록에서 민감정보 제거 작업을 진행합니다.
+
+**API Key가 한 번이라도 GitHub에 올라갔다면 이미 노출된 값으로 간주합니다.**
+
+커밋 전에는 항상 변경 파일에 API Key, 비밀번호, Token, `.env`, Private Key 등이 포함되지 않았는지 확인합니다.
