@@ -1,0 +1,17 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'kr.ac.cbnu.senseloop' // PROVISIONAL: confirm with Android Core owner
+    compileSdk 35
+    defaultConfig {
+        applicationId 'kr.ac.cbnu.senseloop' // PROVISIONAL: keep a single id in team
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '0.1-ui-demo'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+// UI-only preview: actual Retrofit, GPS and BLE remain owned by their teammates.

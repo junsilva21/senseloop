@@ -1,0 +1,16 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:fillViewport="true">
+  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
+    <TextView style="@style/UiTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="몬스터 도감·보관함"/>
+    <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="기본 도감 1/9 · 숨겨진 GHOST 0/3" android:id="@+id/txtCollectionCount"/>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginBottom="8dp">
+      <Button android:id="@+id/btnCollectionTab" style="@style/UiPrimaryButton" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="도감 12칸"/>
+      <Button android:id="@+id/btnInventoryTab" style="@style/UiSecondaryButton" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="보관함 (개체별)"/>
+    </LinearLayout>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/bg_panel" android:padding="14dp" android:layout_marginBottom="16dp">
+      <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="기본 미발견: 해당 실루엣 / 미발견 GHOST: 공용 ???"/>
+      <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="0dp" android:text="발견 후 보유 0이어도 실제 이미지·공개 정보 유지"/>
+    </LinearLayout>
+    <GridLayout android:id="@+id/gridCollection" android:layout_width="match_parent" android:layout_height="wrap_content" android:columnCount="3" android:useDefaultMargins="true"/>
+  </LinearLayout>
+</ScrollView>
