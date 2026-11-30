@@ -1,5 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Android Core(01) 권한. 근거: F3 FR-13·TC-12·13, 인수인계 9.1 "권한".
+         - Android 12 이상: BLUETOOTH_SCAN. 위치를 추정하지 않는다는 neverForLocation 표시는 무조건 쓰지 않는다(TC-13).
+           GPS 판정을 위해 정밀 위치(FINE)가 필요하고, Android 12 규칙상 COARSE를 함께 선언한다.
+         - Android 11 이하: BLUETOOTH·BLUETOOTH_ADMIN(설치 시 자동 허용)과 위치 권한으로 스캔한다.
+         - BLUETOOTH_CONNECT·ADVERTISE는 쓰는 API가 없어 넣지 않았다(Core는 연결·광고를 하지 않는다).
+         - INTERNET: SenseLoop 서버와 연구실 Research 업로드(7단계). -->
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.INTERNET" />
     <application android:theme="@style/Theme.SenseLoop" android:label="@string/app_name"
         android:allowBackup="false" android:fullBackupContent="@xml/backup_rules"
         android:dataExtractionRules="@xml/data_extraction_rules" android:supportsRtl="true"

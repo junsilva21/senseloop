@@ -1,0 +1,79 @@
+# SenseLoop Android Core 연동 (01 Android Core / BLE·GPS)
+
+**기준:** 2026-11-24 핵심기능3 세부 명세 최종제출본(F3), 통합 요구사항 v1.8, Backend API v1.3, 센서 공용 API v4, `docs/ANDROID_UI_INTEGRATION.md`(UI 연동 계약). 기존 UI 코드(`MainActivity`, `UiIntegrationContract`, `UiSessionPolicy`)는 고치지 않았다.
+
+## 1. 이 브랜치에서 바뀐 것
+
+| 위치 | 내용 |
+|---|---|
+| `android/core/` | 새 모듈 `:core`. 순수 Java라서 `./gradlew :core:test`로 실기기 없이 시험한다(테스트 249개). 설명은 `android/core/README.md` |
+| `android/settings.gradle` | `include ':app', ':core'` |
+| `android/app/build.gradle` | `implementation project(':core')`, `play-services-location:21.3.0`(FusedLocationProviderClient) |
+| `android/app/src/main/AndroidManifest.xml` | BLE·위치·INTERNET 권한(아래 3절) |
+| `android/app/src/main/java/kr/ac/cbnu/senseloop/corebridge/` | Android 연결 코드 8개(아래 2절) |
+
+앱 동작은 바뀌지 않는다. `CoreIntegration.install()`을 아직 아무 곳에서도 부르지 않기 때문이다. 그래서 지금 앱은 기존 MOCK UI 그대로 실행된다.
+
+## 2. Android 연결 코드 (`corebridge`)
+
+| 클래스 | 하는 일 |
+|---|---|
+| `CoreIntegration` | 진입점. `CoreIntegration.install(this, coreServerApi, backendAdapter)` 한 줄로 `MainActivity`에 연결한다 |
+| `CoreUiAdapter` | `UiIntegrationContract` 구현. Core 이벤트 6개는 Core가 처리하고, 나머지는 Backend 어댑터로 넘긴다 |
+| `BleScannerManager` | 세션 대상 `bleName`으로 스캔하고 `ScanRecord.getBytes()`를 Core에 넘긴다. MAC은 기록만 한다 |
+| `FusedLocationSource` | FusedLocationProviderClient로 1초마다 위치 표본을 받는다. 표본 시각은 `Location.getElapsedRealtimeNanos()` |
+| `DeviceStateMonitor` | 전경·Bluetooth·권한·위치 서비스·스캔 상태를 모아 Core에 알린다 |
+| `CorePermissions` | 실행 중 권한 확인·요청 |
+| `PrefsKeyValueStore` | 시작 requestId와 미확인 원세션 ID를 SharedPreferences에 `commit()`으로 저장한다 |
+| `AndroidClock` | 단조 시계(`elapsedRealtimeNanos`)와 부팅 식별자(`Settings.Global.BOOT_COUNT`) |
+
+### Core가 처리하는 UI 이벤트
+
+| UI 이벤트 | Core 동작 | 근거 |
+|---|---|---|
+| `START_MISSION` | 권한·Bluetooth·위치 서비스를 먼저 확인한다. 그다음 `POST /attempts`를 보낸다. 응답이 유실되면 다음 클릭에서 UI의 새 UUID 대신 **원 requestId·같은 본문**을 보낸다. 성공하면 sessionId를 바로 저장하고 BLE 스캔·위치 구독을 켠다 | API §4 원세션 복구, F3 TC-07 |
+| `REQUEST_GPS_AUTH` | 일반 GPS 조건(50m·30m·30초)을 만족하는 최신 표본이 있으면 `POST /gps`를 보낸다. 0.5초 주기에서도 자동으로 보낸다. 응답을 모르면 같은 요청을 다시 보내고, 422면 다음 표본으로 새 requestId를 쓴다 | F3 FR-10, API §4 |
+| `REFRESH_ORIGINAL_SESSION` | `GET /attempts/{id}` 결과를 화면에 적용한다 | API §6 |
+| `SUBMIT_ORIGINAL_PROOF` | 이 단말에 정시 근거(FROZEN)가 있을 때만 저장된 JSON을 바이트 그대로 보낸다. 새 근거는 만들지 않는다 | F3 FR-64·66, API §6 |
+| `CANCEL_ORIGINAL_SESSION` | `POST /cancel`. 응답을 모르면 같은 requestId로 다시 보낸다. 화면은 서버가 확정한 상태만 보여 준다 | API §6 |
+| `RESTORE_SESSIONS` | `GET /me/game` 뒤 로컬 미확인 ID와 `activeSessionId`를 중복 없이 각각 조회한다. 서버가 아직 최초 수신 전이고 로컬 정시 근거가 있으면 같은 JSON을 제출한다. **채굴은 자동으로 다시 시작하지 않는다** | API §3·§4, F3 FR-68 |
+
+ACTIVE 중에는 광고마다 추가 타격을 판정하고 관측 A를 큐에 넣는다. 완료 조건이 성립하면 그 순간 완료 근거를 단말에 저장·동결한다. 그리고 스캔·위치를 끄고 제출한다. 503이나 응답 유실이면 원세션을 조회하고, 아직 최초 수신 전이면 같은 본문을 5초→30초→2분→5분 간격으로 다시 보낸다.
+
+화면에는 HP, 남은 시간, 일반 GPS 유효 여부, 대상 관측·파싱·측정 유효 여부만 보낸다. 엄격 GPS 수치와 GHOST 조건은 보내지 않는다(API §4, OP-12).
+
+## 3. 권한 (Manifest)
+
+| 권한 | 이유 |
+|---|---|
+| `BLUETOOTH_SCAN` | Android 12 이상 BLE 스캔. `neverForLocation`은 쓰지 않는다(F3 TC-13 "무조건 neverForLocation 금지") |
+| `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION` | GPS 판정에 정밀 위치가 필요하다. 근사 위치만 허용하면 권한 부족으로 본다(TC-12). Android 11 이하 스캔에도 필요하다 |
+| `BLUETOOTH`, `BLUETOOTH_ADMIN` (`maxSdkVersion=30`) | Android 11 이하 스캔 |
+| `INTERNET` | SenseLoop 서버, 연구실 Research 업로드(7단계) |
+
+`BLUETOOTH_CONNECT`와 `BLUETOOTH_ADVERTISE`는 쓰는 API가 없어서 넣지 않았다. 연구실 서버(`http://203.255.81.72:10021`)용 평문 HTTP 허용(`network_security_config`)은 Research 업로드(7단계)를 만들 때 추가한다.
+
+## 4. 남은 작업
+
+**필수**
+
+1. `CoreServerApi`의 HTTP 구현(Retrofit 등). 완료 근거와 관측 A는 Core가 만든 JSON 문자열을 바이트 그대로 보내야 한다. DTO로 다시 직렬화하면 재제출 본문이 달라질 수 있다(API §6).
+2. 관측 큐·완료 근거 저장소의 영속 구현(Room/SQLite). 지금 `CoreIntegration`은 메모리 구현을 쓴다. 그래서 앱 프로세스가 끝나면 근거가 사라진다. F3 FR-63·95는 프로세스 종료 뒤에도 남아야 한다고 요구한다.
+3. 실기기 확인: Android 16 폰에서 권한 요청, 스캔 필터, FusedLocation 갱신 주기, `ScanRecord.getBytes()` 모양.
+
+**Core 남은 단계**
+
+- 비정상 종료 보고(`POST /terminations`): 지금은 정지 원인을 기록만 하고 서버 판정(SUBMISSION_GRACE → EXPIRED)을 따른다.
+- 7단계 Research 큐: 완료 근거의 `researchUploads`는 지금 빈 배열이다.
+
+**UI 담당과 맞출 것(제안, 필수 아님)**
+
+- `showStartError()`에 Core 사전 확인 코드 `PERMISSION_REQUIRED`, `BLUETOOTH_OFF`, `LOCATION_SERVICE_OFF` 문구를 추가하면 좋다. 지금은 기본 문구가 대화상자에 나오고, Core가 Toast로 이유를 따로 보여 준다.
+- 미션 화면이 보이는지 알려 주는 연결점이 없다. 그래서 `missionScreenActive`를 지금은 전경 여부와 같은 값으로 보낸다.
+- `RewardSummary.displayName`: speciesId ↔ 이름 매핑표가 정해질 때까지 speciesId를 그대로 보낸다.
+
+## 5. 확실하지 않은 것
+
+- `play-services-location` 버전 21.3.0과 `LocationRequest.Builder` 사용법은 이 작업 공간에서 실제 Gradle 빌드로 확인하지 못했다. Android SDK가 없어서 `corebridge` 코드는 시그니처를 옮겨 적은 스텁으로 컴파일만 확인했다. 그래서 Android Studio에서 Sync·빌드를 꼭 확인해야 한다.
+- GPS 인증 요청의 `measuredAt`은 "추정 서버 시각 − 표본 나이"로 만든다. 단말 벽시계를 쓰지 않기 위한 Core 결정이며, 서버 검증 방식과 같은지는 연동 때 확인한다.
+- `Settings.Global.BOOT_COUNT`를 읽지 못하는 기기에서는 부팅 시각을 분 단위로 내린 값을 부팅 식별자로 쓴다. 사용자가 시계를 바꾸면 이 값이 달라질 수 있다.

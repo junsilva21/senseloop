@@ -1,0 +1,364 @@
+package com.senseloop.core.integration;
+
+import com.senseloop.core.ble.AdvertisementInput;
+import com.senseloop.core.integration.api.GpsAuthRequest;
+import com.senseloop.core.integration.api.SensorBindingDto;
+import com.senseloop.core.integration.api.SessionViewDto;
+import com.senseloop.core.integration.api.SettingsDto;
+import com.senseloop.core.session.CoreRules;
+import com.senseloop.core.session.DeviceState;
+import com.senseloop.core.session.DistanceCalculator;
+import com.senseloop.core.session.LocationSample;
+import com.senseloop.core.session.MiningEvaluation;
+import com.senseloop.core.session.ObservationOutcome;
+import com.senseloop.core.session.Phase;
+import com.senseloop.core.session.PhaseTimeline;
+import com.senseloop.core.session.queue.InMemoryObservationQueueStore;
+import com.senseloop.core.session.queue.ObservationQueue;
+import com.senseloop.core.session.queue.QueuedObservation;
+import com.senseloop.core.session.store.FreezeResult;
+import com.senseloop.core.session.store.InMemoryCompletionEvidenceStore;
+
+import org.junit.Before;
+import org.junit.Test;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+/**
+ * FieldSessionEngine: 시작 응답 → GPS_PENDING → GPS 인증 → ACTIVE → 완료 근거 동결 순서를 가짜 시계로 확인한다.
+ * 수치는 Backend API v1.3 §4 시작 응답 예시와 §6 완료 예시(s2 일반 관측 58초, s1 GHOST 75초)에 맞췄다.
+ */
+public class FieldSessionEngineTest {
+
+    static final String BOOT = "boot-1";
+    static final double LAT = 36.628, LON = 127.457;
+    /** 시험용 거리: 센서와 표본의 위도 차이(숫자)를 그대로 미터로 본다. 예를 들어 위도를 35만큼 옮긴 표본은 35m다. */
+    static final DistanceCalculator LAT_DIFF_METERS = new DistanceCalculator() {
+        @Override public double distanceMeters(double sLat, double sLon, double lat, double lon) {
+            return Math.abs(lat - sLat);
+        }
+    };
+
+    static final class FakeClock implements MonotonicClock {
+        long nanos = 50_000_000_000L;
+        String boot = BOOT;
+        @Override public long elapsedRealtimeNanos() { return nanos; }
+        @Override public String bootId() { return boot; }
+        void advanceMs(long ms) { nanos += ms * 1_000_000L; }
+    }
+
+    FakeClock clock;
+    ObservationQueue queue;
+    InMemoryCompletionEvidenceStore evidence;
+    int nextEvent;
+    final FieldSessionEngine.EventIds ids = new FieldSessionEngine.EventIds() {
+        @Override public String next() { return "ev-" + (++nextEvent); }
+    };
+
+    @Before
+    public void setUp() {
+        clock = new FakeClock();
+        evidence = new InMemoryCompletionEvidenceStore();
+        queue = new ObservationQueue(new InMemoryObservationQueueStore(), new ObservationQueue.Clock() {
+            @Override public long nowElapsedMs() { return clock.nanos / 1_000_000L; }
+            @Override public Long nowTrustedEpochMs() { return 1_795_327_200_000L; }
+        });
+    }
+
+    static SessionViewDto startView(String coreRuleVersion) {
+        SessionViewDto v = new SessionViewDto();
+        v.sessionId = "s1";
+        v.sensorId = "sensor 01";
+        v.status = "GPS_PENDING";
+        v.startedAt = "2026-11-22T05:59:50Z";
+        v.gpsDeadlineAt = "2026-11-22T06:02:50Z";
+        v.serverNow = "2026-11-22T05:59:50Z";
+        v.coreRuleVersion = coreRuleVersion;
+        SensorBindingDto b = new SensorBindingDto();
+        b.labId = "sensor 01";
+        b.bleName = "demo-sensor";
+        b.packetType = "GENERAL";
+        b.latitude = LAT;
+        b.longitude = LON;
+        v.sensorBinding = b;
+        SettingsDto s = new SettingsDto();
+        s.version = "cfg-1";
+        s.ruleVersion = "rule-1";
+        s.initialHp = 60;
+        s.baseDamagePerSecond = 1;
+        s.minBonusHitIntervalMs = 5000L;
+        s.pickaxeLevel = 1;
+        s.bonusHitDamage = 2;
+        v.settings = s;
+        return v;
+    }
+
+    static SessionViewDto activeView(String serverNow) {
+        SessionViewDto v = new SessionViewDto();
+        v.sessionId = "s1";
+        v.sensorId = "sensor 01";
+        v.status = "ACTIVE";
+        v.serverNow = serverNow;
+        v.coreRuleVersion = CoreRules.DEFAULT_VERSION;
+        return v;
+    }
+
+    FieldSessionEngine start() {
+        return FieldSessionEngine.start(startView(CoreRules.DEFAULT_VERSION), clock, CoreRules.defaults(),
+                LAT_DIFF_METERS, DeviceState.allOk(), queue, evidence, ids);
+    }
+
+    /** 지금보다 ageMs 전에 찍힌 표본. distance는 LAT_DIFF_METERS 기준 미터. */
+    LocationSample sample(double distance, double accuracy, long ageMs) {
+        return new LocationSample(LAT + distance, LON, accuracy, clock.nanos - ageMs * 1_000_000L, null);
+    }
+
+    /** Local Name + UUID 목록(181A) + Service Data(181A + 8바이트) 광고 전체 AD 바이트. */
+    static byte[] adBytes(String name, int co2, int tempX100, long ts) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] n = name.getBytes(StandardCharsets.UTF_8);
+        out.write(n.length + 1);
+        out.write(0x09);
+        out.write(n, 0, n.length);
+        out.write(3); out.write(0x03); out.write(0x1A); out.write(0x18);
+        out.write(11); out.write(0x16); out.write(0x1A); out.write(0x18);
+        out.write(co2 & 0xFF); out.write((co2 >> 8) & 0xFF);
+        out.write(tempX100 & 0xFF); out.write((tempX100 >> 8) & 0xFF);
+        for (int i = 0; i < 4; i++) out.write((int) ((ts >> (8 * i)) & 0xFF));
+        return out.toByteArray();
+    }
+
+    AdvertisementInput ad(String name) {
+        return AdvertisementInput.fromAdvertisingBytes(adBytes(name, 560, 1950, 1_795_327_229L),
+                "D8:3A:DD:00:00:01", -61, clock.nanos, 0L);
+    }
+
+    // ---------------------------------------------------------------- 시작·GPS_PENDING
+
+    @Test
+    public void unsupportedCoreRuleVersion_createsNoEngine() {
+        try {
+            FieldSessionEngine.start(startView("ghost-core-v0"), clock, CoreRules.defaults(), LAT_DIFF_METERS,
+                    DeviceState.allOk(), queue, evidence, ids);
+            fail();
+        } catch (FieldSessionEngine.UnsupportedCoreRuleVersionException expected) {
+            // §4: 지원하지 않는 버전이면 새 근거를 만들지 않는다
+        }
+    }
+
+    @Test
+    public void startRequiresGpsPendingAndBinding() {
+        SessionViewDto v = startView(CoreRules.DEFAULT_VERSION);
+        v.status = "ACTIVE";
+        try {
+            FieldSessionEngine.start(v, clock, CoreRules.defaults(), LAT_DIFF_METERS, DeviceState.allOk(), queue,
+                    evidence, ids);
+            fail();
+        } catch (IllegalArgumentException expected) { }
+        SessionViewDto w = startView(CoreRules.DEFAULT_VERSION);
+        w.sensorBinding.latitude = null;
+        try {
+            FieldSessionEngine.start(w, clock, CoreRules.defaults(), LAT_DIFF_METERS, DeviceState.allOk(), queue,
+                    evidence, ids);
+            fail();
+        } catch (IllegalArgumentException expected) { }
+    }
+
+    @Test
+    public void gpsCandidate_onlyForGeneralGpsSample() {
+        FieldSessionEngine e = start();
+        assertNull("표본 없음", e.gpsAuthCandidate("r1"));
+
+        e.onLocation(sample(20, 30.001, 1000));
+        assertNull("정확도 30m 초과", e.gpsAuthCandidate("r1"));
+
+        clock.advanceMs(10);
+        e.onLocation(sample(50.001, 10, 1000));
+        assertNull("거리 50m 초과", e.gpsAuthCandidate("r1"));
+
+        clock.advanceMs(10);
+        e.onLocation(sample(50.0, 30.0, 1000));
+        clock.advanceMs(9_000);
+        GpsAuthRequest r = e.gpsAuthCandidate("r1");
+        assertNotNull("경계 50m·30m 포함", r);
+        assertEquals("r1", r.requestId);
+        assertEquals(10_000L, r.fixAgeMs);
+        assertEquals(30.0, r.accuracyMeters, 0.0);
+        // 시작 응답 serverNow 05:59:50 + 경과 9.02초 − 나이 10초 = 05:59:49.020
+        assertEquals("2026-11-22T05:59:49.020Z", r.measuredAt);
+
+        clock.advanceMs(20_001);
+        assertNull("나이 30초 초과", e.gpsAuthCandidate("r1"));
+
+        // 나이는 ms로 올림한다(보수적): 1,000.5ms → 1,001ms
+        e.onLocation(new LocationSample(LAT + 10, LON, 10, clock.nanos - 1_000_500_000L, null));
+        assertEquals(1_001L, e.gpsAuthCandidate("r2").fixAgeMs);
+        assertEquals(Phase.GPS_PENDING, e.tick().phase);
+    }
+
+    @Test
+    public void pendingDisplay_showsGpsDeadlineAndFullHp() {
+        FieldSessionEngine e = start();
+        clock.advanceMs(10_000);
+        FieldSessionEngine.Display d = e.tick();
+        assertEquals(60, d.hp);
+        assertEquals(Long.valueOf(170_000L), d.remainingMs);
+        assertFalse(d.validGps);
+        assertNull(d.miningState);
+    }
+
+    @Test
+    public void pendingObservation_isQueuedAsPreActiveAndBlocksGhost() {
+        FieldSessionEngine e = start();
+        assertNull("다른 센서 광고", e.onAdvertisement(ad("other")));
+        FieldSessionEngine.AdResult r = e.onAdvertisement(ad("demo-sensor"));
+        assertNotNull(r);
+        assertEquals(Phase.GPS_PENDING, r.phase);
+        assertNull("GPS_PENDING 관측은 타격 판정을 하지 않는다", r.hitDecision);
+        assertEquals(1, queue.pendingPhaseEventIds("s1").size());
+        assertTrue(e.tick().targetObserved);
+
+        clock.advanceMs(5_000);
+        e.onActiveResponse(activeView("2026-11-22T06:00:00Z"));
+        // 엄격 표본만 75초 이상: 세션 전체 미관측이 아니므로 GHOST가 성립하면 안 된다(FR-96)
+        for (int t = 0; t <= 90; t += 10) {
+            e.onLocation(sample(0, 10, 1000));
+            FieldSessionEngine.Display d = e.tick();
+            assertFalse("t=" + t, d.miningState == MiningEvaluation.State.CONDITION_MET);
+            clock.advanceMs(10_000);
+        }
+        assertNull(e.getFreezeResult());
+    }
+
+    // ---------------------------------------------------------------- ACTIVE
+
+    @Test
+    public void duplicateActiveResponse_doesNotMoveAnchor() {
+        FieldSessionEngine e = start();
+        assertTrue(e.onActiveResponse(activeView("2026-11-22T06:00:00Z")));
+        clock.advanceMs(7_000);
+        assertFalse(e.onActiveResponse(activeView("2026-11-22T06:00:07Z")));
+        assertEquals(Long.valueOf(293_000L), e.tick().remainingMs);
+    }
+
+    @Test
+    public void activeResponse_reusesFreshPendingSampleAsFirstFix() {
+        FieldSessionEngine e = start();
+        e.onLocation(sample(35, 10, 1000));
+        e.onActiveResponse(activeView("2026-11-22T06:00:00Z"));
+        assertTrue(e.tick().validGps);
+    }
+
+    @Test
+    public void normalCompletion_freezesAtConditionAndStopsInput() {
+        FieldSessionEngine e = start();
+        e.onLocation(sample(35, 10, 1000));
+        e.onActiveResponse(activeView("2026-11-22T06:00:00Z")); // f0: offset 0, age 1000
+
+        for (int t = 15; t <= 45; t += 15) {
+            clock.advanceMs(15_000);
+            e.onLocation(sample(35, 10, 1000));
+            if (t == 30) {
+                FieldSessionEngine.AdResult hit = e.onAdvertisement(ad("demo-sensor"));
+                assertEquals(ObservationOutcome.HitDecision.ACCEPTED, hit.hitDecision);
+                assertEquals(2, hit.bonusHit.getDamage());
+            }
+            assertEquals(MiningEvaluation.State.MINING, e.tick().miningState);
+        }
+        clock.advanceMs(12_999); // offset 57,999
+        assertEquals(1, e.tick().hp);
+        assertNull(e.getFreezeResult());
+
+        clock.advanceMs(1); // offset 58,000: HP 0 + 30초 + 적격 관측
+        FieldSessionEngine.Display d = e.tick();
+        assertEquals(MiningEvaluation.State.CONDITION_MET, d.miningState);
+        assertTrue(d.activityEnded);
+        assertEquals(0, d.hp);
+        FreezeResult f = e.getFreezeResult();
+        assertEquals(FreezeResult.Status.FROZEN, f.getStatus());
+        assertTrue(f.getSubmissionJson().contains("\"conditionMetOffsetMs\":58000"));
+        assertTrue(f.getSubmissionJson().contains("\"outcomeClaim\":\"OBSERVED_COMPLETE\""));
+        assertTrue(f.getSubmissionJson().contains("\"bonusHits\":[{\"eventId\":\"ev-1\",\"offsetMs\":30000}]"));
+
+        clock.advanceMs(1_000);
+        assertNull("동결 뒤 광고는 받지 않는다", e.onAdvertisement(ad("demo-sensor")));
+        assertNull("동결 뒤 위치는 받지 않는다", e.onLocation(sample(35, 10, 0)));
+        assertEquals(1, queue.entries("s1").size());
+        assertEquals(QueuedObservation.State.PENDING, queue.entries("s1").get(0).getState());
+        assertTrue(queue.entries("s1").get(0).isActiveQualifiedCandidate());
+    }
+
+    @Test
+    public void advertisementAfterConditionBeforeTick_freezesFirstAndIsIgnored() {
+        FieldSessionEngine e = start();
+        e.onLocation(sample(10, 10, 1000));
+        e.onActiveResponse(activeView("2026-11-22T06:00:00Z"));
+        for (int t = 15; t <= 60; t += 15) {
+            clock.advanceMs(15_000);
+            e.onLocation(sample(10, 10, 1000));
+        }
+        assertNull(e.getFreezeResult());
+        clock.advanceMs(15_000);
+        // offset 75,000: 엄격 75초·HP 0·30초 → GHOST 조건 성립. tick·위치보다 대상 광고가 먼저 들어온다
+        assertNull(e.onAdvertisement(ad("demo-sensor")));
+        FreezeResult f = e.getFreezeResult();
+        assertNotNull(f);
+        assertEquals(FreezeResult.Status.FROZEN, f.getStatus());
+        assertTrue(f.getSubmissionJson().contains("\"outcomeClaim\":\"NEGATIVE_COMPLETE\""));
+        assertTrue(f.getSubmissionJson().contains("\"conditionMetOffsetMs\":75000"));
+        assertTrue("조건 뒤 광고는 큐에 넣지 않는다", queue.entries("s1").isEmpty());
+    }
+
+    @Test
+    public void deviceStop_endsActivityWithoutFreeze() {
+        FieldSessionEngine e = start();
+        e.onLocation(sample(10, 10, 1000));
+        e.onActiveResponse(activeView("2026-11-22T06:00:00Z"));
+        clock.advanceMs(10_000);
+        e.onDeviceState(new DeviceState(true, true, false, true, true, true)); // Bluetooth OFF
+        FieldSessionEngine.Display d = e.tick();
+        assertEquals(MiningEvaluation.State.STOPPED, d.miningState);
+        assertTrue(d.activityEnded);
+        assertNull(e.getFreezeResult());
+        assertNotNull(e.getStopReason());
+        assertNull(e.onAdvertisement(ad("demo-sensor")));
+    }
+
+    @Test
+    public void rebootDuringActive_endsActivityWithoutNewEvidence() {
+        FieldSessionEngine e = start();
+        e.onActiveResponse(activeView("2026-11-22T06:00:00Z"));
+        clock.boot = "boot-2";
+        FieldSessionEngine.Display d = e.tick();
+        assertTrue(d.activityEnded);
+        assertNull(d.remainingMs);
+    }
+
+    @Test
+    public void timeLimitWithoutCondition_endsActivity() {
+        FieldSessionEngine e = start();
+        e.onActiveResponse(activeView("2026-11-22T06:00:00Z"));
+        clock.advanceMs(300_001);
+        FieldSessionEngine.Display d = e.tick();
+        assertEquals(MiningEvaluation.State.TIME_LIMIT_REACHED, d.miningState);
+        assertEquals(Long.valueOf(0L), d.remainingMs);
+        assertTrue(d.activityEnded);
+        List<QueuedObservation> none = queue.entries("s1");
+        assertTrue(none.isEmpty());
+    }
+
+    @Test
+    public void locationRejectedResultIsReported() {
+        FieldSessionEngine e = start();
+        assertEquals(PhaseTimeline.FixResult.REJECTED_INVALID, e.onLocation(sample(Double.NaN, 10, 1000)));
+    }
+}
