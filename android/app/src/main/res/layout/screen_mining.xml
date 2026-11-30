@@ -1,0 +1,20 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:fillViewport="true">
+  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
+    <TextView style="@style/UiTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="몬스터 에그 채굴 · ACTIVE"/>
+    <TextView android:id="@+id/txtMiningSensor" style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="sensor 07 · 세션 시작 시 고정된 곡괭이 Lv.1"/>
+    <ImageView android:layout_width="match_parent" android:layout_height="220dp" android:scaleType="fitCenter" android:contentDescription="egg_0" android:src="@drawable/egg_0" android:layout_marginBottom="14dp" android:id="@+id/imgEgg"/>
+    <ImageView android:id="@+id/imgMiningPickaxe" android:layout_width="match_parent" android:layout_height="72dp" android:scaleType="fitCenter" android:contentDescription="세션 시작 곡괭이" android:src="@drawable/pickaxe_1" android:layout_marginBottom="8dp"/>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/bg_panel" android:padding="14dp" android:layout_marginBottom="16dp">
+      <TextView android:id="@+id/txtHp" style="@style/UiTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="HP 60 / 60"/>
+      <ProgressBar android:id="@+id/progressHp" android:layout_width="match_parent" android:layout_height="12dp" android:max="60" android:progress="60" android:progressTint="@color/primary" android:progressBackgroundTint="@color/surface_strong" android:layout_marginBottom="12dp" style="?android:attr/progressBarStyleHorizontal"/>
+      <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="남은 활동 시간 · 최대 300초 (데모)" android:id="@+id/txtActiveTimer"/>
+      <TextView android:id="@+id/txtGpsBle" style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="GPS 정상 · BLE 스캔 진행 중"/>
+      <TextView android:id="@+id/txtEvidence" style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="대상 광고 미관측 · 파싱 대기 · 측정 미확인"/>
+      <TextView android:id="@+id/txtResearchSummary" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="2dp" android:text="연구실 전송 · 성공 0건 / 대기 0건 / 불명 0건 (데모)" style="@style/UiNote"/>
+    </LinearLayout>
+    <Button android:id="@+id/btnDemoHit" style="@style/UiPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="데모: Core 타격 이벤트 표시"/>
+    <Button android:id="@+id/btnDemoPause" style="@style/UiSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="데모: GPS 품질 저하 토글"/>
+    <Button android:id="@+id/btnMiningCancel" style="@style/UiSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="미션 취소 요청"/>
+  </LinearLayout>
+</ScrollView>

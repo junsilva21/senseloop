@@ -1,0 +1,20 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:fillViewport="true">
+  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
+    <TextView style="@style/UiTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="상점 · 재화 정산·곡괭이"/>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/bg_panel" android:padding="14dp" android:layout_marginBottom="16dp">
+      <TextView style="@style/UiTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="서버 확정 잔액 · 1,200 재화" android:id="@+id/txtShopBalance"/>
+      <TextView style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="미정산 예상 생산액 · 73 재화" android:id="@+id/txtShopPending"/>
+      <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="마지막 정산 · 11/25 13:00 (예시)" android:id="@+id/txtShopSettledAt"/>
+      <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="0dp" android:text="최대 8시간 생산 누적 · 서버 값 기준"/>
+      <Button android:id="@+id/btnSettle" style="@style/UiPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="데모: 생산 재화 정산 요청"/>
+    </LinearLayout>
+    <ImageView android:layout_width="match_parent" android:layout_height="195dp" android:scaleType="fitCenter" android:contentDescription="pickaxe_2" android:src="@drawable/pickaxe_2" android:layout_marginBottom="14dp" android:id="@+id/imgShopPickaxe"/>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/bg_panel" android:padding="14dp" android:layout_marginBottom="16dp">
+      <TextView style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="현재 곡괭이 Lv.2 · BLE 추가 피해 4 HP" android:id="@+id/txtShopPickaxe"/>
+      <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="다음 단계 Lv.3 · 추가 피해 5 HP" android:id="@+id/txtShopNext"/>
+      <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="0dp" android:text="강화 비용 12,000 재화 · 서버 확정" android:id="@+id/txtShopCost"/>
+    </LinearLayout>
+    <Button android:id="@+id/btnUpgrade" style="@style/UiPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="데모: 곡괭이 강화 요청"/>
+  </LinearLayout>
+</ScrollView>

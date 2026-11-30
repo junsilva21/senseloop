@@ -1,0 +1,18 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:fillViewport="true">
+  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
+    <TextView style="@style/UiTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="미션 완료 · 서버 COMPLETED"/>
+    <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="최초 완료시 부화 연출 / 과거 완료 복원은 중복 연출 없음"/>
+    <ImageView android:layout_width="match_parent" android:layout_height="240dp" android:scaleType="fitCenter" android:contentDescription="monster_ice_epic" android:src="@drawable/monster_ice_epic" android:layout_marginBottom="14dp" android:id="@+id/imgRewardMonster"/>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/bg_panel" android:padding="14dp" android:layout_marginBottom="16dp">
+      <TextView style="@style/UiTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="빙화리 · EPIC · ICE" android:id="@+id/txtRewardMonster"/>
+      <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="NEW · 새로운 도감 발견" android:id="@+id/txtRewardNew"/>
+      <TextView style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="현장 공백 보너스 +250" android:id="@+id/txtRewardField"/>
+      <TextView style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="수집 성공 보너스 +50" android:id="@+id/txtRewardCollection"/>
+      <TextView style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="총 획득 +300 · 확정 잔액 1,200" android:id="@+id/txtRewardTotal"/>
+      <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="0dp" android:text="완료 확정 14:10 · 재참여 가능 20:10" android:id="@+id/txtRewardTimes"/>
+    </LinearLayout>
+    <Button android:id="@+id/btnRewardCollection" style="@style/UiPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="도감·보관함으로"/>
+    <Button android:id="@+id/btnRewardMissions" style="@style/UiSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="미션 목록으로"/>
+  </LinearLayout>
+</ScrollView>
