@@ -268,13 +268,15 @@ def apply_availability(db, item, user_id, stamp, occupied):
 
 def session_view(row, stamp):
     snapshot = json.loads(row["snapshot"])
+    completion = snapshot.get("completion", {})
     return {
         "sessionId": row["session_id"], "sensorId": row["sensor_id"],
         "status": row["status"], "reasonCode": row["reason"],
         "startedAt": row["started_at"], "gpsDeadlineAt": row["gps_deadline"],
         "gpsReceivedAt": row["gps_at"], "activeAt": row["gps_at"],
         "activeDeadlineAt": row["active_deadline"], "submissionDeadlineAt": row["submission_deadline"],
-        "receivedAt": None, "storedAt": None, "verifiedAt": None, "completedAt": None,
+        "receivedAt": completion.get("receivedAt"), "storedAt": completion.get("storedAt"),
+        "verifiedAt": completion.get("verifiedAt"), "completedAt": completion.get("completedAt"),
         "reward": None, "researchUploads": [], "coreRuleVersion": row["core_version"],
         "serverNow": stamp, "sensorBinding": snapshot["sensorBinding"],
         "settings": snapshot["settings"],
@@ -537,3 +539,190 @@ def submit_observations(sessionId: str, body: ObservationBatch, credentials=Depe
                 "reasonCode": reason, "qualification": qualification,
             })
     return {"results": results}
+
+
+class ScanInterval(BaseModel):
+    startOffsetMs: int = Field(ge=0)
+    endOffsetMs: int = Field(gt=0)
+    fixId: str
+
+
+class SubmissionFix(BaseModel):
+    fixId: str
+    sampledOffsetMs: int = Field(ge=0)
+    distanceMeters: float = Field(ge=0, allow_inf_nan=False)
+    accuracyMeters: float = Field(ge=0, allow_inf_nan=False)
+    fixAgeMs: int = Field(ge=0)
+
+
+class ObservationManifest(BaseModel):
+    complete: bool
+    eventIds: list[str]
+    sealedAtOffsetMs: int = Field(ge=0)
+
+
+class BonusHit(BaseModel):
+    eventId: str
+    offsetMs: int = Field(ge=0)
+
+
+class CompletionSubmission(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    settingsVersion: str
+    ruleVersion: str
+    coreRuleVersion: str
+    outcomeClaim: Literal["OBSERVED_COMPLETE"]
+    conditionMetOffsetMs: int = Field(ge=0)
+    evidencePersistedOffsetMs: int = Field(ge=0)
+    totalValidScanMs: int = Field(ge=0)
+    qualifiedNegativeScanMs: int = Field(ge=0)
+    miningActiveMs: int = Field(ge=0)
+    finalHp: Literal[0]
+    targetObserved: Literal[True]
+    observedEventIds: list[str] = Field(min_length=1)
+    gpsIntervals: list[ScanInterval] = Field(min_length=1)
+    gpsFixes: list[SubmissionFix] = Field(min_length=1)
+    deviceEvents: list[ObservationDeviceEvent] = Field(min_length=1)
+    observationManifest: ObservationManifest
+    bonusHits: list[BonusHit]
+    activeAnchorAt: AwareDatetime
+    preActiveTargetObserved: bool
+    activeQualifiedTargetObserved: Literal[True]
+    researchUploads: list[dict] = Field(default_factory=list)
+
+
+def valid_completion_scan(body, settings):
+    fixes = {fix.fixId: fix for fix in body.gpsFixes}
+    if len(fixes) != len(body.gpsFixes):
+        return False
+    end = 0
+    for interval in body.gpsIntervals:
+        fix = fixes.get(interval.fixId)
+        if (
+            fix is None
+            or interval.startOffsetMs != end
+            or not fix.sampledOffsetMs <= end < interval.endOffsetMs
+            or fix.fixAgeMs + interval.endOffsetMs - fix.sampledOffsetMs > settings["maxFixAgeMs"]
+            or fix.distanceMeters > settings["startRadiusMeters"]
+            or fix.accuracyMeters > settings["startAccuracyMeters"]
+        ):
+            return False
+        end = interval.endOffsetMs
+
+    offsets = [event.offsetMs for event in body.deviceEvents]
+    return (
+        end == body.conditionMetOffsetMs == body.totalValidScanMs == body.miningActiveMs
+        and end >= settings["minScanMs"]
+        and offsets[0] == 0
+        and offsets == sorted(set(offsets))
+        and offsets[-1] <= end
+        and all(
+            abs((event.observedAt - body.activeAnchorAt).total_seconds() * 1000 - event.offsetMs) <= 1
+            and event.foreground and event.missionScreenActive and event.bluetoothEnabled
+            and event.permissionsGranted and event.locationServiceEnabled and event.scanRunning
+            for event in body.deviceEvents
+        )
+    )
+
+
+def completion_error(db, row, body, received, settings):
+    anchor = datetime.fromisoformat(row["gps_at"])
+    active_ms = settings["activeLimitMs"]
+    elapsed_ms = (datetime.fromisoformat(received) - anchor).total_seconds() * 1000
+    manifest = body.observationManifest
+    if (
+        body.activeAnchorAt != anchor
+        or not body.conditionMetOffsetMs <= manifest.sealedAtOffsetMs <= body.evidencePersistedOffsetMs
+        or body.conditionMetOffsetMs > active_ms
+        or body.evidencePersistedOffsetMs > elapsed_ms
+        or not manifest.complete
+        or manifest.eventIds != body.observedEventIds
+        or len(set(manifest.eventIds)) != len(manifest.eventIds)
+        or not valid_completion_scan(body, settings)
+    ):
+        return "COMPLETION_EVIDENCE_INVALID"
+
+    # The observations table is created on first submission to the observation API.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observations'").fetchone():
+        return "OBSERVATION_EVIDENCE_INCOMPLETE"
+    rows = db.execute(
+        "SELECT event_id, qualification, payload FROM observations WHERE session_id=? AND reason IS NULL",
+        (row["session_id"],),
+    )
+    stored = {item["event_id"]: item for item in rows}
+    if any(event_id not in stored for event_id in manifest.eventIds):
+        return "OBSERVATION_EVIDENCE_INCOMPLETE"
+    eligible = {}
+    for item in stored.values():
+        if item["qualification"] == "ACTIVE_QUALIFIED":
+            event = json.loads(item["payload"])
+            if event["offsetMs"] <= body.conditionMetOffsetMs:
+                eligible[item["event_id"]] = event
+    if not eligible or not eligible.keys() <= set(manifest.eventIds):
+        return "COMPLETION_EVIDENCE_INVALID"
+
+    seen = set()
+    last_offset = -settings["minBonusHitIntervalMs"]
+    for hit in body.bonusHits:
+        event = eligible.get(hit.eventId)
+        if (
+            event is None or hit.eventId in seen or not event["packetParsed"]
+            or event["offsetMs"] != hit.offsetMs
+            or hit.offsetMs - last_offset < settings["minBonusHitIntervalMs"]
+        ):
+            return "COMPLETION_EVIDENCE_INVALID"
+        seen.add(hit.eventId)
+        last_offset = hit.offsetMs
+    damage = body.miningActiveMs * settings["baseDamagePerSecond"] // 1000
+    damage += len(seen) * settings["bonusHitDamage"]
+    if damage < settings["initialHp"]:
+        return "CONDITIONS_NOT_MET"
+    return None
+
+
+@app.post("/api/v1/attempts/{sessionId}/submissions")
+def submit_completion(sessionId: str, body: CompletionSubmission, credentials=Depends(bearer)):
+    received = now()
+    account = get_account(credentials)
+    if account is None:
+        return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
+
+    with closing(open_database()) as db, db:
+        prepare_attempts(db)
+        advance_attempts(db, received)
+        row = find_attempt(db, account["user_id"], sessionId)
+        if row is None:
+            return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
+
+        snapshot = json.loads(row["snapshot"])
+        payload = body.model_dump(mode="json")
+        existing = snapshot.get("completion")
+        if existing:
+            if existing["submission"] != payload:
+                return error(409, "IDEMPOTENCY_CONFLICT", "최초 완료 제출과 내용이 다릅니다.")
+            return session_view(row, now())
+        if row["status"] not in ("ACTIVE", "SUBMISSION_GRACE"):
+            return error(409, "SESSION_CLOSED", "완료 근거를 제출할 수 없는 세션입니다.")
+
+        settings = snapshot["settings"]
+        if (
+            body.coreRuleVersion != row["core_version"]
+            or body.settingsVersion != settings["version"]
+            or body.ruleVersion != settings["ruleVersion"]
+        ):
+            return error(409, "CONFIG_VERSION_MISMATCH", "세션의 설정 버전과 다릅니다.")
+        reason = completion_error(db, row, body, received, settings)
+        if reason:
+            return error(422, reason, "완료 근거를 확인하세요.")
+
+        stored = now()
+        snapshot["completion"] = {
+            "submission": payload, "receivedAt": received, "storedAt": stored,
+            "verifiedAt": stored, "completedAt": stored,
+        }
+        db.execute(
+            "UPDATE attempts SET status='COMPLETED', reason=NULL, snapshot=? WHERE session_id=?",
+            (json.dumps(snapshot), sessionId),
+        )
+        return session_view(find_attempt(db, account["user_id"], sessionId), now())
