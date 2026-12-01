@@ -66,6 +66,12 @@ public interface UiIntegrationContract {
         public final ProcessingPhase processingPhase;
         public final String gpsDeadlineAt, activeDeadlineAt, submissionDeadlineAt;
         public final String receivedAt, storedAt;
+        /**
+         * True only while this device's Core is collecting field input (BLE/GPS) for this session.
+         * False for restore lookups, sessions without a field engine, or after the field activity ended.
+         * When false, GPS_PENDING/ACTIVE must open a status lookup screen, never the GPS or mining screen.
+         */
+        public final boolean liveFieldSession;
 
         public SessionPresentation(String sessionId, UiSessionPolicy.Stage uiStage,
                                    StorageBoundary storageBoundary, boolean persistedTimelyProof,
@@ -79,6 +85,17 @@ public interface UiIntegrationContract {
                                    String reasonCode, ProcessingPhase processingPhase,
                                    String gpsDeadlineAt, String activeDeadlineAt,
                                    String submissionDeadlineAt, String receivedAt, String storedAt) {
+            this(sessionId, uiStage, storageBoundary, persistedTimelyProof, reasonCode, processingPhase,
+                    gpsDeadlineAt, activeDeadlineAt, submissionDeadlineAt, receivedAt, storedAt, true);
+        }
+
+        public SessionPresentation(String sessionId, UiSessionPolicy.Stage uiStage,
+                                   StorageBoundary storageBoundary, boolean persistedTimelyProof,
+                                   String reasonCode, ProcessingPhase processingPhase,
+                                   String gpsDeadlineAt, String activeDeadlineAt,
+                                   String submissionDeadlineAt, String receivedAt, String storedAt,
+                                   boolean liveFieldSession) {
+            this.liveFieldSession = liveFieldSession;
             this.sessionId = sessionId;
             this.uiStage = uiStage;
             this.storageBoundary = storageBoundary;
@@ -266,7 +283,10 @@ public interface UiIntegrationContract {
         public final boolean newDiscovery;
         public final long fieldGapBonusUnits;
         public final long collectionBonusUnits;
+        /** Meaningful only when balanceConfirmed is true. */
         public final long committedBalanceUnits;
+        /** False when the balance lookup failed or timed out. A real server 0 is (0, true). */
+        public final boolean balanceConfirmed;
         public final String completedAt;
         public final String cooldownUntil;
 
@@ -274,6 +294,16 @@ public interface UiIntegrationContract {
                              String grade, String element, boolean newDiscovery,
                              long fieldGapBonusUnits, long collectionBonusUnits,
                              long committedBalanceUnits, String completedAt, String cooldownUntil) {
+            this(sessionId, speciesId, displayName, grade, element, newDiscovery, fieldGapBonusUnits,
+                    collectionBonusUnits, committedBalanceUnits, true, completedAt, cooldownUntil);
+        }
+
+        public RewardSummary(String sessionId, String speciesId, String displayName,
+                             String grade, String element, boolean newDiscovery,
+                             long fieldGapBonusUnits, long collectionBonusUnits,
+                             long committedBalanceUnits, boolean balanceConfirmed,
+                             String completedAt, String cooldownUntil) {
+            this.balanceConfirmed = balanceConfirmed;
             this.sessionId = sessionId;
             this.speciesId = speciesId; this.displayName = displayName; this.grade = grade;
             this.element = element; this.newDiscovery = newDiscovery;

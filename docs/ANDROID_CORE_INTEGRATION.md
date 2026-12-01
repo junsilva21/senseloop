@@ -1,12 +1,12 @@
 # SenseLoop Android Core 연동 (01 Android Core / BLE·GPS)
 
-**기준:** 2026-11-24 핵심기능3 세부 명세 최종제출본(F3), 통합 요구사항 v1.8, Backend API v1.3, 센서 공용 API v4, `docs/ANDROID_UI_INTEGRATION.md`(UI 연동 계약). 기존 UI 코드(`MainActivity`, `UiIntegrationContract`, `UiSessionPolicy`)는 고치지 않았다.
+**기준:** 2026-11-24 핵심기능3 세부 명세 최종제출본(F3), 통합 요구사항 v1.8, Backend API v1.3, 센서 공용 API v4, `docs/ANDROID_UI_INTEGRATION.md`(UI 연동 계약). 처음 커밋에서는 기존 UI 코드를 고치지 않았다. PR #2 리뷰 반영 때 UI 연동에 필요한 값 두 개를 더했다(아래 "PR #2 리뷰 반영").
 
 ## 1. 이 브랜치에서 바뀐 것
 
 | 위치 | 내용 |
 |---|---|
-| `android/core/` | 새 모듈 `:core`. 순수 Java라서 `./gradlew :core:test`로 실기기 없이 시험한다(테스트 249개). 설명은 `android/core/README.md` |
+| `android/core/` | 새 모듈 `:core`. 순수 Java라서 `./gradlew :core:test`로 실기기 없이 시험한다(테스트 252개). 설명은 `android/core/README.md` |
 | `android/settings.gradle` | `include ':app', ':core'` |
 | `android/app/build.gradle` | `implementation project(':core')`, `play-services-location:21.3.0`(FusedLocationProviderClient) |
 | `android/app/src/main/AndroidManifest.xml` | BLE·위치·INTERNET 권한(아래 3절) |
@@ -41,6 +41,16 @@
 ACTIVE 중에는 광고마다 추가 타격을 판정하고 관측 A를 큐에 넣는다. 완료 조건이 성립하면 그 순간 완료 근거를 단말에 저장·동결한다. 그리고 스캔·위치를 끄고 제출한다. 503이나 응답 유실이면 원세션을 조회하고, 아직 최초 수신 전이면 같은 본문을 5초→30초→2분→5분 간격으로 다시 보낸다.
 
 화면에는 HP, 남은 시간, 일반 GPS 유효 여부, 대상 관측·파싱·측정 유효 여부만 보낸다. 엄격 GPS 수치와 GHOST 조건은 보내지 않는다(API §4, OP-12).
+
+### PR #2 리뷰 반영 (2026-12-01)
+
+| 리뷰 | 바뀐 동작 | 바뀐 곳 |
+|---|---|---|
+| HP 0 검증 전환 | Core가 HP 0을 확인 중이거나(`HP_ZERO_VERIFYING`) 조건 성립 뒤 서버 판정을 기다리면(`CONDITION_MET`), 같은 세션의 `SessionPresentation`을 `HP_ZERO_VERIFYING`으로 한 번 보낸다. 그래서 채굴 화면에 머물지 않고 검증 대기 화면이 열린다. 서버가 ACTIVE일 때만 이렇게 바꾸고, 서버가 접수·저장·보상 단계(RECEIVING·COMPLETION_PENDING 등)를 주면 서버 값을 그대로 쓴다. 정지·300초 초과로 활동이 끝나면 덧붙이지 않는다 | `CoreSessionController.present()`·`tick()` |
+| 재실행 복원 ACTIVE | `SessionPresentation.liveFieldSession`을 더했다. 이 단말이 지금 그 세션의 BLE·GPS 입력을 받을 때만 true다. 재실행 복원 조회, 지원하지 않는 규칙 버전, 활동 종료 뒤에는 false다. false인데 서버가 GPS_PENDING·ACTIVE면 `MainActivity`가 GPS·채굴 화면 대신 검증 화면을 "진행 중이던 미션 상태 확인"으로 연다(`UiSessionPolicy.needsLookupScreen`) | `Sink.onSession(…, liveField)`, `UiIntegrationContract`, `UiSessionPolicy`, `MainActivity` |
+| 잔액 조회 실패 | `RewardSummary.balanceConfirmed`를 더했다. `GET /me/game` 실패·타임아웃이면 false로 보내고, 보상 화면은 "잔액 미확인"을 표시한다. 서버가 실제로 준 0은 (0, true)다 | `CoreUiAdapter.onReward`, `UiIntegrationContract`, `MainActivity.bindReward` |
+
+`SessionPresentation`·`RewardSummary`의 기존 생성자는 그대로 두었다(기존 생성자는 `liveFieldSession=true`, `balanceConfirmed=true`). 그래서 다른 어댑터 코드는 고치지 않아도 컴파일된다.
 
 ## 3. 권한 (Manifest)
 

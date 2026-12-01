@@ -49,6 +49,22 @@ public final class UiSessionPolicy {
     /** Process or Activity recreation never authorizes automatic mining. */
     public static boolean canAutoResumeMining(Stage s) { return false; }
 
+    /**
+     * Server still says GPS_PENDING/ACTIVE but this device has no live Core field session
+     * (restore lookup, unsupported rule version, or field activity already ended).
+     * Show a status lookup screen instead of the GPS or mining screen.
+     */
+    public static boolean needsLookupScreen(Stage s, boolean liveFieldSession) {
+        return !liveFieldSession && (s == Stage.GPS_PENDING || s == Stage.ACTIVE);
+    }
+
+    public static String lookupHeading() { return "진행 중이던 미션 상태 확인"; }
+
+    public static String lookupGuidance() {
+        return "이 기기에서는 현장 확인이 이어지지 않습니다. 앱을 다시 실행해도 채굴을 자동으로 다시 시작하지 않습니다. "
+                + "서버 상태를 조회하세요. 이 기기에 정시 완료 근거가 보존돼 있으면 같은 근거만 다시 제출합니다.";
+    }
+
     public static String reasonLabel(String reasonCode) {
         if (reasonCode == null || reasonCode.isEmpty()) return "서버 종료 사유 확인 완료";
         switch (reasonCode) {

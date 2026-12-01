@@ -219,8 +219,12 @@ public final class CoreUiAdapter implements UiIntegrationContract, CoreSessionCo
 
     // ---------------------------------------------------------------- CoreSessionController.Sink (Core 스레드)
 
+    /**
+     * stage에는 Core 검증 상태(HP_ZERO_VERIFYING)가 이미 반영돼 있다. liveField=false면 재실행 복원 조회처럼
+     * 이 단말이 현장 입력을 받지 않는 세션이므로, UI가 GPS·채굴 화면 대신 상태 조회 화면을 연다.
+     */
     @Override public void onSession(String sessionId, SessionStageMapper.Stage stage, SessionStageMapper.Storage storage,
-                                    boolean hasTimelyProof, String reasonCode, SessionViewDto view) {
+                                    boolean hasTimelyProof, String reasonCode, SessionViewDto view, boolean liveField) {
         activity.applySessionPresentation(new SessionPresentation(sessionId,
                 UiSessionPolicy.Stage.valueOf(stage.name()), StorageBoundary.valueOf(storage.name()), hasTimelyProof,
                 reasonCode,
@@ -229,7 +233,8 @@ public final class CoreUiAdapter implements UiIntegrationContract, CoreSessionCo
                 view == null ? null : view.activeDeadlineAt,
                 view == null ? null : view.submissionDeadlineAt,
                 view == null ? null : view.receivedAt,
-                view == null ? null : view.storedAt));
+                view == null ? null : view.storedAt,
+                liveField));
     }
 
     @Override public void onMiningDisplay(String sessionId, FieldSessionEngine.Display d) {
@@ -266,7 +271,9 @@ public final class CoreUiAdapter implements UiIntegrationContract, CoreSessionCo
                 m == null ? null : m.element,
                 m != null && Boolean.TRUE.equals(m.isNew),
                 fieldGap, collection,
+                // 잔액 조회 실패(null)를 0으로 바꾸지 않는다. 서버가 실제로 준 0과 구분해 "미확인"으로 보낸다
                 committedBalanceUnits == null ? 0L : committedBalanceUnits,
+                committedBalanceUnits != null,
                 view.completedAt,
                 r == null ? null : r.cooldownUntil));
     }

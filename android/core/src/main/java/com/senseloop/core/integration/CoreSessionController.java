@@ -15,6 +15,7 @@ import com.senseloop.core.session.CoreRules;
 import com.senseloop.core.session.DeviceState;
 import com.senseloop.core.session.DistanceCalculator;
 import com.senseloop.core.session.LocationSample;
+import com.senseloop.core.session.MiningEvaluation;
 import com.senseloop.core.session.Phase;
 import com.senseloop.core.session.queue.EventResult;
 import com.senseloop.core.session.queue.ObservationBatch;
@@ -47,9 +48,17 @@ public final class CoreSessionController {
 
     /** 결과를 받는 쪽. Android 어댑터가 UI 스레드로 넘긴다. */
     public interface Sink {
-        /** 서버가 준 SessionView를 화면에 적용한다. hasTimelyProof: 이 단말에 정시 근거(FROZEN)가 있는가 */
+        /**
+         * 세션 단계를 화면에 적용한다. 단계는 서버 SessionView에서 정하고, Core 검증 상태(HP 0 확인 중)만 덧붙인다.
+         *
+         * @param stage          서버 단계. 단, 서버가 ACTIVE이고 이 단말의 Core가 HP 0을 확인 중이면 HP_ZERO_VERIFYING
+         * @param hasTimelyProof 이 단말에 정시 근거(FROZEN)가 있는가
+         * @param view           단계를 정한 서버 SessionView. SUBMISSION_UNCONFIRMED처럼 서버 응답이 없으면 null
+         * @param liveField      이 단말이 지금 이 세션의 현장 입력(BLE·GPS)을 받고 있는가. 재실행 복원·시작 실패·활동 종료 뒤에는
+         *                       false다. false인데 stage가 GPS_PENDING·ACTIVE이면 UI는 채굴·GPS 화면 대신 상태 조회 화면을 연다
+         */
         void onSession(String sessionId, Stage stage, Storage storage, boolean hasTimelyProof, String reasonCode,
-                       SessionViewDto view);
+                       SessionViewDto view, boolean liveField);
 
         /** Core 계산 값(HP·남은 시간·GPS·관측 상태) */
         void onMiningDisplay(String sessionId, FieldSessionEngine.Display display);
@@ -96,6 +105,12 @@ public final class CoreSessionController {
     private FieldSessionEngine engine;
     /** 이 engine의 활동 종료(정지·조건 성립·300초)를 이미 처리했는가. 종료는 tick 밖(광고·위치 입력)에서도 일어난다 */
     private boolean endHandled;
+    /** 이 engine의 마지막 tick에서 본 Core 로컬 진행 상태. GPS_PENDING이거나 아직 tick 전이면 null */
+    private MiningEvaluation.State lastMiningState;
+    /** 이 engine 세션의 HP 0 확인 화면을 이미 알렸는가(화면 전환은 한 번만 보낸다) */
+    private boolean hpZeroAnnounced;
+    /** 이 engine 세션에 대해 마지막으로 받은 서버 SessionView. HP 0 확인 화면을 알릴 때 마감 시각·저장 경계를 그대로 쓴다 */
+    private SessionViewDto lastEngineView;
     private GpsAuthRequest gpsInFlight;
     private long gpsNextAttemptMs;
     private int gpsFailures;
@@ -250,7 +265,14 @@ public final class CoreSessionController {
         if (engine != null) {
             FieldSessionEngine current = engine;
             FieldSessionEngine.Display d = current.tick();
+            lastMiningState = d.miningState;
             sink.onMiningDisplay(current.getSessionId(), d);
+            // HP 0이 되면 채굴 화면에 머물지 않고 검증 대기 화면으로 바꾼다(F2 FR-56, UI v1.8 HP_ZERO_VERIFYING).
+            // 조건 성립(CONDITION_MET)도 서버 판정 전이므로 같은 화면을 쓴다. 서버의 접수·저장·보상 상태가 오면 그 값이 우선한다(present).
+            if (!hpZeroAnnounced && isHpZeroState(d.miningState) && lastEngineView != null) {
+                hpZeroAnnounced = true;
+                present(lastEngineView, SessionStageMapper.stageOf(lastEngineView));
+            }
             if (d.activityEnded && !endHandled) {
                 endHandled = true;
                 onActivityEnded(current);
@@ -290,6 +312,9 @@ public final class CoreSessionController {
             engine = null; // 응답에 필요한 값이 없다. 세션은 서버 상태만 보여 준다
         }
         endHandled = false;
+        lastMiningState = null;
+        hpZeroAnnounced = false;
+        lastEngineView = null;
         gpsInFlight = null;
         gpsNextAttemptMs = 0;
         gpsFailures = 0;
@@ -347,7 +372,8 @@ public final class CoreSessionController {
         if (r.isOutcomeUnknown()) {
             // 503 SUBMISSION_UNCONFIRMED·응답 유실: 원세션을 먼저 조회하고, 아직 최초 수신 전이면 같은 본문을 다시 보낸다(§6)
             retry.nextAttemptMs = now + delay(retry.failures++);
-            sink.onSession(sessionId, Stage.SUBMISSION_UNCONFIRMED, Storage.UNKNOWN, true, null, null);
+            sink.onSession(sessionId, Stage.SUBMISSION_UNCONFIRMED, Storage.UNKNOWN, true, null, null,
+                    isLiveField(sessionId));
             ApiResult<SessionViewDto> check = api.getAttempt(sessionId);
             if (check.isSuccess() && check.getBody() != null && !SessionStageMapper.acceptsFirstSubmission(check.getBody())) {
                 submissions.remove(sessionId);
@@ -364,9 +390,11 @@ public final class CoreSessionController {
         Stage stage = SessionStageMapper.stageOf(view);
         if (stage == null || view.sessionId == null) return;
         serverTime.update(view.serverNow);
-        if (engine != null && view.sessionId.equals(engine.getSessionId())) engine.onServerTime(view.serverNow);
-        Storage storage = SessionStageMapper.storageOf(view, submissions.containsKey(view.sessionId));
-        sink.onSession(view.sessionId, stage, storage, hasTimelyProof(view.sessionId), view.reasonCode, view);
+        if (isEngineSession(view.sessionId)) {
+            engine.onServerTime(view.serverNow);
+            lastEngineView = view;
+        }
+        present(view, stage);
         if (!SessionStageMapper.isTerminal(stage)) return;
         if (engine != null && view.sessionId.equals(engine.getSessionId())) {
             if (!endHandled) io.stopFieldInputs();
@@ -379,6 +407,36 @@ public final class CoreSessionController {
             sink.onReward(view, balance);
         }
         originals.remove(view.sessionId); // 최종 결과를 화면에 반영한 뒤에만 지운다(§4)
+    }
+
+    /**
+     * 서버 단계에 Core 검증 상태를 덧붙여 Sink로 보낸다. 서버 시각은 갱신하지 않는다(예전 SessionView를 다시 보일 때도 쓰기 때문).
+     * 서버가 ACTIVE일 때만 HP_ZERO_VERIFYING으로 바꾼다. 서버가 그보다 뒤 단계(RECEIVING·COMPLETION_PENDING·보상 등)를 주면 서버 값을 그대로 쓴다.
+     */
+    private void present(SessionViewDto view, Stage serverStage) {
+        if (serverStage == null || view.sessionId == null) return;
+        Stage shown = serverStage == Stage.ACTIVE && isLocalHpZero(view.sessionId) ? Stage.HP_ZERO_VERIFYING : serverStage;
+        Storage storage = SessionStageMapper.storageOf(view, submissions.containsKey(view.sessionId));
+        sink.onSession(view.sessionId, shown, storage, hasTimelyProof(view.sessionId), view.reasonCode, view,
+                isLiveField(view.sessionId));
+    }
+
+    private boolean isEngineSession(String sessionId) {
+        return engine != null && sessionId != null && sessionId.equals(engine.getSessionId());
+    }
+
+    /** 이 단말이 지금 이 세션의 현장 입력을 받고 있는가(엔진이 있고 활동이 끝나지 않았다) */
+    private boolean isLiveField(String sessionId) {
+        return isEngineSession(sessionId) && !engine.isActivityEnded();
+    }
+
+    /** 이 세션의 Core가 HP 0을 확인 중이거나 조건 성립 뒤 서버 판정을 기다리는가 */
+    private boolean isLocalHpZero(String sessionId) {
+        return isEngineSession(sessionId) && isHpZeroState(lastMiningState);
+    }
+
+    private static boolean isHpZeroState(MiningEvaluation.State s) {
+        return s == MiningEvaluation.State.HP_ZERO_VERIFYING || s == MiningEvaluation.State.CONDITION_MET;
     }
 
     private void pumpObservations() {

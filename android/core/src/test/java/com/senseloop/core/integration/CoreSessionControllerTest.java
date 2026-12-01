@@ -82,12 +82,14 @@ public class CoreSessionControllerTest {
         final Stage stage;
         final Storage storage;
         final boolean proof;
+        final boolean live;
 
-        Recorded(String sessionId, Stage stage, Storage storage, boolean proof) {
+        Recorded(String sessionId, Stage stage, Storage storage, boolean proof, boolean live) {
             this.sessionId = sessionId;
             this.stage = stage;
             this.storage = storage;
             this.proof = proof;
+            this.live = live;
         }
     }
 
@@ -121,8 +123,8 @@ public class CoreSessionControllerTest {
     CoreSessionController newController() {
         return new CoreSessionController(server, new CoreSessionController.Sink() {
             @Override public void onSession(String id, Stage stage, Storage storage, boolean proof, String reason,
-                                            SessionViewDto view) {
-                sessions.add(new Recorded(id, stage, storage, proof));
+                                            SessionViewDto view, boolean live) {
+                sessions.add(new Recorded(id, stage, storage, proof, live));
             }
             @Override public void onMiningDisplay(String id, FieldSessionEngine.Display d) { lastDisplay = d; }
             @Override public void onStartError(String code) { startErrors.add(code); }
@@ -183,6 +185,7 @@ public class CoreSessionControllerTest {
         assertEquals(1, fieldStarts);
         assertSame(Stage.GPS_PENDING, last().stage);
         assertSame(Storage.CONFIRMED_NOT_STORED, last().storage);
+        assertTrue("현장 입력을 켠 세션이다", last().live);
         assertEquals(Collections.singletonList("s1"), new OriginalSessionRegistry(kv).list());
         assertEquals("s1", controller.getFieldSessionId());
         clock.advanceMs(1_500);
@@ -205,6 +208,7 @@ public class CoreSessionControllerTest {
         assertEquals(Collections.singletonList("SESSION_ALREADY_OCCUPIED"), startErrors);
         assertEquals(Collections.singletonList("s0"), server.attemptCalls);
         assertEquals("s0", last().sessionId);
+        assertFalse("복원 조회로 받은 ACTIVE다. UI는 채굴 화면을 열지 않는다", last().live);
         assertEquals("근거 없는 진행 세션은 채굴을 재개하지 않는다", 0, fieldStarts);
         assertNull(new PendingStartRegistry(kv).pending());
     }
@@ -214,6 +218,7 @@ public class CoreSessionControllerTest {
         server.start.add(ApiResult.success(201, FieldSessionEngineTest.startView("ghost-core-v0")));
         controller.startMission("sensor 01", "ui-1");
         assertSame(Stage.GPS_PENDING, last().stage);
+        assertFalse("현장 엔진이 없으므로 GPS 화면 대신 상태 조회 화면", last().live);
         assertEquals(0, fieldStarts);
         assertNull(controller.getFieldSessionId());
     }
@@ -291,6 +296,8 @@ public class CoreSessionControllerTest {
         controller.tick();
         assertEquals(1, server.submitCalls.size());
         assertEquals(1, fieldStops);
+        Recorded beforeSubmit = sessions.get(sessions.size() - 2);
+        assertSame("조건 성립 직후 제출 전에 검증 대기 화면을 연다", Stage.HP_ZERO_VERIFYING, beforeSubmit.stage);
         assertSame(Stage.SUBMISSION_UNCONFIRMED, last().stage);
         assertSame(Storage.UNKNOWN, last().storage);
         assertTrue(controller.hasTimelyProof("s1"));
@@ -357,6 +364,8 @@ public class CoreSessionControllerTest {
         assertTrue(server.submitCalls.isEmpty());
         assertEquals(Collections.singletonList("s1"), server.attemptCalls);
         assertNull(controller.getFieldSessionId());
+        assertSame(Stage.ACTIVE, last().stage);
+        assertFalse("활동이 끝났으므로 채굴 화면을 열지 않는다", last().live);
     }
 
     // ---------------------------------------------------------------- 재실행 복원·취소
@@ -434,5 +443,86 @@ public class CoreSessionControllerTest {
     public void submitOriginal_withoutProofDoesNothing() {
         controller.submitOriginal("s1");
         assertTrue(server.submitCalls.isEmpty());
+    }
+
+    // ---------------------------------------------------------------- HP 0 검증 화면 (PR #2 리뷰 1)
+
+    /** 신호 없이 GPS 일반 조건만 60초 유지한다. 35m 표본은 엄격 조건(d+accuracy ≤ 40m)을 넘어 GHOST 누적도 없다. */
+    void mineWithoutSignalUntilHpZero() {
+        startAndActivate();
+        for (int t = 15; t <= 60; t += 15) {
+            clock.advanceMs(15_000);
+            controller.onLocation(fix(35));
+            controller.tick();
+        }
+    }
+
+    @Test
+    public void hpZero_opensVerifyingOnceThenServerStageWins() {
+        mineWithoutSignalUntilHpZero();
+        assertEquals(0, lastDisplay.hp);
+        assertSame(com.senseloop.core.session.MiningEvaluation.State.HP_ZERO_VERIFYING, lastDisplay.miningState);
+        assertSame("HP 0이면 채굴 화면에 머물지 않는다", Stage.HP_ZERO_VERIFYING, last().stage);
+        assertSame("서버 ACTIVE·미수신이면 취소 가능 경계를 유지한다", Storage.CONFIRMED_NOT_STORED, last().storage);
+        assertTrue("HP 0 확인 중에도 현장 입력은 계속 받는다", last().live);
+        assertEquals(0, fieldStops);
+
+        int count = sessions.size();
+        clock.advanceMs(500);
+        controller.tick();
+        assertEquals("화면 전환은 한 번만 보낸다", count, sessions.size());
+
+        server.attempt.add(ApiResult.success(200, view("ACTIVE")));
+        controller.refresh("s1");
+        assertSame("서버가 아직 ACTIVE면 Core 검증 상태를 유지한다", Stage.HP_ZERO_VERIFYING, last().stage);
+
+        // 길들이는 중 신호가 들어오면 일반 완료 조건이 성립한다 → 제출 → 서버 상태가 우선
+        clock.advanceMs(4_500); // offset 65,000
+        controller.onLocation(fix(35));
+        controller.onAdvertisement(ad());
+        SessionViewDto pending = view("COMPLETION_PENDING");
+        pending.receivedAt = "2026-11-22T06:01:06Z";
+        pending.storedAt = "2026-11-22T06:01:06Z";
+        server.submit.add(ApiResult.success(202, pending));
+        controller.tick();
+        assertEquals(1, server.submitCalls.size());
+        assertSame("서버의 접수·저장 상태가 오면 그 값을 쓴다", Stage.COMPLETION_PENDING, last().stage);
+        assertSame(Storage.CONFIRMED_STORED, last().storage);
+    }
+
+    @Test
+    public void hpZeroThenStopped_doesNotKeepVerifyingOverlay() {
+        mineWithoutSignalUntilHpZero();
+        assertSame(Stage.HP_ZERO_VERIFYING, last().stage);
+        clock.advanceMs(1_000);
+        controller.onDeviceState(new DeviceState(true, true, true, false, true, true)); // 권한 철회
+        server.attempt.add(ApiResult.success(200, view("ACTIVE")));
+        controller.tick();
+        assertSame(com.senseloop.core.session.MiningEvaluation.State.STOPPED, lastDisplay.miningState);
+        assertSame("정지 뒤에는 검증 중으로 보이지 않고 서버 상태를 따른다", Stage.ACTIVE, last().stage);
+        assertFalse(last().live);
+    }
+
+    // ---------------------------------------------------------------- 재실행 복원 ACTIVE (PR #2 리뷰 2)
+
+    @Test
+    public void restoreActive_reportsLookupWithoutFieldEngine() {
+        new OriginalSessionRegistry(kv).add("s1");
+        GameStateDto g = new GameStateDto();
+        g.activeSessionId = "s1";
+        g.serverNow = "2026-11-22T06:00:00Z";
+        server.game.add(ApiResult.success(200, g));
+        server.attempt.add(ApiResult.success(200, view("ACTIVE")));
+
+        CoreSessionController restarted = newController();
+        restarted.restore();
+        assertSame(Stage.ACTIVE, last().stage);
+        assertFalse("현장 엔진이 없음을 UI에 알린다", last().live);
+        assertEquals("채굴을 다시 시작하지 않는다", 0, fieldStarts);
+        assertNull(restarted.getFieldSessionId());
+
+        server.attempt.add(ApiResult.success(200, view("ACTIVE")));
+        restarted.refresh("s1");
+        assertFalse("다시 조회해도 현장 엔진 없음", last().live);
     }
 }

@@ -3,7 +3,7 @@
 01 Android Core / BLE·GPS 담당 코드다. Android 클래스를 쓰지 않는 순수 Java 모듈이다. 그래서 실기기 없이 JVM에서 단위 테스트를 돌릴 수 있다.
 
 ```
-./gradlew :core:test      # android/ 폴더에서 실행. 테스트 249개
+./gradlew :core:test      # android/ 폴더에서 실행. 테스트 252개
 ```
 
 기준 문서: 핵심기능3 세부 요구사항 명세서 최종제출본(F3, 2026-11-24), 통합 요구사항 명세서 v1.8, Backend API 명세서 v1.3, 센서 공용 API v4.
@@ -44,6 +44,6 @@ Android 쪽 연결 코드는 `app/src/main/java/kr/ac/cbnu/senseloop/corebridge/
 | 5단계 HP·타격·완료 조건 | 32 |
 | 6단계 ① 완료 근거 동결 | 22 |
 | 6단계 ② 관측 A 큐 | 33 |
-| 연동(`integration`) | 36 |
+| 연동(`integration`) | 39 |
 
 기대값은 F3 TC와 API v1.3 예시(관측 A `ev-1`, 완료 `s1`·`s2`)다. 새 테스트가 실제로 오류를 잡는지 보려고 코드를 일부러 틀리게 바꿔 보는 확인도 했다.
