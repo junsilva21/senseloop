@@ -37,6 +37,14 @@ public class UiPolicySmokeTest {
                 "Only COMPLETED allows reward display");
         yes(!UiSessionPolicy.canAutoResumeMining(UiSessionPolicy.Stage.ACTIVE),
                 "Activity recreation cannot auto-resume ACTIVE mining");
+        yes(UiSessionPolicy.needsLookupScreen(UiSessionPolicy.Stage.ACTIVE, false),
+                "Restored ACTIVE without a live Core field engine opens the lookup screen");
+        yes(UiSessionPolicy.needsLookupScreen(UiSessionPolicy.Stage.GPS_PENDING, false),
+                "GPS_PENDING without a live field engine opens the lookup screen");
+        yes(!UiSessionPolicy.needsLookupScreen(UiSessionPolicy.Stage.ACTIVE, true),
+                "Live ACTIVE keeps the mining screen");
+        yes(!UiSessionPolicy.needsLookupScreen(UiSessionPolicy.Stage.HP_ZERO_VERIFYING, false),
+                "HP0 verification keeps its own verify screen");
         yes(UiSessionPolicy.reasonLabel("GPS_EXPIRED").contains("GPS"),
                 "GPS expiration has a specific user-facing reason");
         yes(UiSessionPolicy.reasonLabel("OBSERVATION_EVIDENCE_INCOMPLETE").contains("근거"),

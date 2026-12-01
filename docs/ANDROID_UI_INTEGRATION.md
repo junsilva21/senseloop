@@ -31,7 +31,7 @@
 |---|---|---|
 | `applyGameSummary` | `GameSummary` | 확정 잔액, 보유/예약 슬롯, 점유 세션 표시 |
 | `applyMissionList` | `List<MissionItem>`, manual 플래그 | 서버 정렬 순서 그대로 추천/수동 탭에 표시 |
-| `applySessionPresentation` | sessionId, UI stage, storage boundary, hasTimelyProof, reason | GPS/채굴/검증/종료 화면 전환 및 허용 버튼 갱신 |
+| `applySessionPresentation` | sessionId, UI stage, storage boundary, hasTimelyProof, reason, liveFieldSession | GPS/채굴/검증/종료 화면 전환 및 허용 버튼 갱신. `liveFieldSession=false`이고 stage가 GPS_PENDING·ACTIVE면 GPS·채굴 화면 대신 상태 조회 화면 |
 | `applyCoreMiningDisplay` | 현재 HP·유효 GPS·관측/파싱/측정 상태 설명 | Core 정보만 표시, UI가 HP/시간을 계산하지 않음 |
 | `applyWalletSummary` | WalletSummary | 확정 잔액과 미정산 예상 생산 구분 |
 | `applyPickaxeSummary` | PickaxeSummary | 실제 강화 단계·비용 표시, MAX_LEVEL 비활성 |
@@ -39,7 +39,7 @@
 | `applyInventorySnapshot` | `InventorySnapshot` | 실제 `instanceId`, 예약 여부, 생산률로 보관함 표시 |
 | `applySurfaceState` | Surface, LoadState, message | 로딩·빈 상태·오류를 명시적으로 표시하고 재시도 이벤트 제공 |
 | `applyMutationResult` | MutationResult | 방출·정산·강화 요청 잠금 해제; 성공 후 최신 서버 스냅샷 재조회 |
-| `applyCommittedReward` | RewardSummary with **sessionId** | 같은 세션의 `COMPLETED`에서만 확정 결과 표시 |
+| `applyCommittedReward` | RewardSummary with **sessionId**, balanceConfirmed | 같은 세션의 `COMPLETED`에서만 확정 결과 표시. `balanceConfirmed=false`면 잔액을 0으로 보이지 않고 미확인으로 표시 |
 | `showStartError` | API 오류 코드 | 상태별 사용자 안내 및 시작 버튼 복구 |
 
 ### 반드시 구분할 서버·Core 상태

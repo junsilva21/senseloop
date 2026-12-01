@@ -62,6 +62,7 @@ public class MainActivity extends Activity {
     private boolean hasCoreMiningState = false;
     private boolean hasTimelyPersistedProof = true; // mock scenario state, not real evidence
     private boolean knownNotStored = true; // false for unconfirmed/reconciled/processed states
+    private boolean liveFieldSession = true; // false: restore lookup / no Core field engine for this session
     private int demoHp = 60;
     private boolean isRenderingDemoSpinner = false;
     private boolean settlementPending = false;
@@ -106,10 +107,13 @@ public class MainActivity extends Activity {
             knownNotStored = viewState.storageBoundary ==
                     UiIntegrationContract.StorageBoundary.CONFIRMED_NOT_STORED;
             hasTimelyPersistedProof = viewState.persistedTimelyProof;
+            liveFieldSession = viewState.liveFieldSession;
             if (stage == UiSessionPolicy.Stage.COMPLETED && committedReward != null) {
                 show(Screen.REWARD);
             } else if (UiSessionPolicy.isTerminal(stage)) {
                 show(stage == UiSessionPolicy.Stage.COMPLETED ? Screen.VERIFY : Screen.ENDED);
+            } else if (UiSessionPolicy.needsLookupScreen(stage, liveFieldSession)) {
+                show(Screen.VERIFY); // no live field engine: never open GPS/mining screens
             } else if (stage == UiSessionPolicy.Stage.GPS_PENDING) {
                 show(Screen.GPS);
             } else if (stage == UiSessionPolicy.Stage.ACTIVE) {
@@ -576,7 +580,9 @@ public class MainActivity extends Activity {
     }
 
     private void bindVerify() {
-        if (stage == UiSessionPolicy.Stage.ACTIVE || stage == UiSessionPolicy.Stage.GPS_PENDING) {
+        // UI demo shortcut only. A live lookup must keep the server stage as it is.
+        if (integrations == null &&
+                (stage == UiSessionPolicy.Stage.ACTIVE || stage == UiSessionPolicy.Stage.GPS_PENDING)) {
             stage = UiSessionPolicy.Stage.HP_ZERO_VERIFYING;
         }
         Spinner choices = findViewById(R.id.spinnerDemoStages);
@@ -635,11 +641,12 @@ public class MainActivity extends Activity {
     }
 
     private void updateVerify() {
-        setText(R.id.txtVerifyHeading, UiSessionPolicy.heading(stage));
+        boolean lookup = integrations != null && UiSessionPolicy.needsLookupScreen(stage, liveFieldSession);
+        setText(R.id.txtVerifyHeading, lookup ? UiSessionPolicy.lookupHeading() : UiSessionPolicy.heading(stage));
         setText(R.id.txtVerifyStatus, integrations == null ?
                 "현재 UI 시나리오: " + stage + " · 실제 서버 조회 아님" :
-                "현재 서버·Core 표시 상태: " + stage);
-        setText(R.id.txtVerifyGuidance, UiSessionPolicy.guidance(stage));
+                "현재 서버·Core 표시 상태: " + stage + (lookup ? " · 이 기기 현장 확인 없음" : ""));
+        setText(R.id.txtVerifyGuidance, lookup ? UiSessionPolicy.lookupGuidance() : UiSessionPolicy.guidance(stage));
         boolean cancel = UiSessionPolicy.canRequestCancel(stage, knownNotStored);
         boolean submit = UiSessionPolicy.canSubmitOriginal(stage, hasTimelyPersistedProof);
         visibility(R.id.btnCancelVerify, cancel);
@@ -693,7 +700,9 @@ public class MainActivity extends Activity {
             setText(R.id.txtRewardField, "FIELD_GAP +" + CoinFormat.coinsFromUnits(r.fieldGapBonusUnits));
             setText(R.id.txtRewardCollection, "COLLECTION_SUCCESS +" + CoinFormat.coinsFromUnits(r.collectionBonusUnits));
             setText(R.id.txtRewardTotal, "총 획득 +" + CoinFormat.coinsFromUnits(r.fieldGapBonusUnits + r.collectionBonusUnits)
-                    + " · 확정 잔액 " + CoinFormat.coinsFromUnits(r.committedBalanceUnits));
+                    + (r.balanceConfirmed
+                        ? " · 확정 잔액 " + CoinFormat.coinsFromUnits(r.committedBalanceUnits)
+                        : " · 잔액 미확인(조회 실패) · 상점에서 다시 확인하세요"));
             setText(R.id.txtRewardTimes, "completedAt " + r.completedAt + " · cooldownUntil " + r.cooldownUntil);
         }
         click(R.id.btnRewardCollection, () -> show(Screen.COLLECTION));
