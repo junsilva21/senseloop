@@ -44,3 +44,44 @@ class HistorySyncTest(unittest.TestCase):
                 [([{"temp": 20}], "page-2"), ([{"temp": 21}], None)],
                 [(json.loads(rows), cursor) for rows, cursor in pages],
             )
+
+class HistoryClientTest(unittest.TestCase):
+    def test_uses_saved_cursor_for_the_next_http_request(self):
+        from functools import partial
+        from io import BytesIO
+        from unittest.mock import patch
+        from urllib.parse import parse_qs, urlsplit
+
+        from history_client import HistoryClient
+
+        client = HistoryClient("https://research.example", "test-key")
+        fetch_page = partial(
+            lambda cursor, **query: client.fetch_page(cursor=cursor, **query),
+            sensor="sensor 01",
+            start="2026-12-01T00:00:00+09:00",
+            end="2026-12-02T00:00:00+09:00",
+            mode="direct",
+        )
+
+        with TemporaryDirectory() as directory:
+            db_path = Path(directory) / "history.sqlite3"
+            with (
+                patch("history_client.urlopen") as open_url,
+                patch("history_client.sleep"),
+            ):
+                open_url.side_effect = [
+                    BytesIO(b'{"rows": [{"temp": 20}], "next_cursor": "page-2"}'),
+                    BytesIO(b'{"rows": [{"temp": 21}], "next_cursor": null}'),
+                ]
+                self.assertEqual("page-2", sync_next_page(db_path, "test-window", fetch_page))
+                self.assertIsNone(sync_next_page(db_path, "test-window", fetch_page))
+
+            first, second = [call.args[0] for call in open_url.call_args_list]
+            first_query = parse_qs(urlsplit(first.full_url).query)
+            second_query = parse_qs(urlsplit(second.full_url).query)
+
+            self.assertEqual("/sensor/api/history", urlsplit(first.full_url).path)
+            self.assertEqual(["sensor 01"], first_query["sensor"])
+            self.assertNotIn("cursor", first_query)
+            self.assertEqual(["page-2"], second_query["cursor"])
+            self.assertEqual("test-key", second.get_header("X-api-key"))
