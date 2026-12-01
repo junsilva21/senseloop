@@ -1,9 +1,12 @@
 import hashlib
 import hmac
+import json
+import math
+import secrets
 import os
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
@@ -12,7 +15,7 @@ from fastapi import Depends, FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 app = FastAPI(title="SenseLoop Day 1")
 bearer = HTTPBearer(auto_error=False)
@@ -71,7 +74,7 @@ async def validation_error(request: Request, exc: RequestValidationError):
 
 
 def now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 def open_database():
@@ -136,8 +139,15 @@ def game(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
     account = get_account(credentials)
     if account is None:
         return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
+    with closing(open_database()) as db, db:
+        prepare_attempts(db)
+        current = now()
+        advance_attempts(db, current)
+        active = occupied_attempt(db, account["user_id"])
     return GameState(
-        userId=account["user_id"], lastSettledAt=account["created_at"], serverNow=now()
+        userId=account["user_id"], lastSettledAt=account["created_at"], serverNow=current,
+        activeSessionId=active["session_id"] if active else None,
+        reservedCount=int(active is not None),
     )
 
 
@@ -164,9 +174,16 @@ def missions(
     view: View = "recommended",
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
 ):
-    if get_account(credentials) is None:
+    account = get_account(credentials)
+    if account is None:
         return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
-    items = demo_missions()
+    with closing(open_database()) as db, db:
+        prepare_attempts(db)
+        current = now()
+        advance_attempts(db, current)
+        occupied = occupied_attempt(db, account["user_id"]) is not None
+        items = [apply_availability(db, item, account["user_id"], current, occupied)
+                 for item in demo_missions()]
     recommended = sorted(
         (item for item in items if item.participationMode == "RECOMMENDED"),
         key=lambda item: (-(item.recommendationScore or 0), int(item.sensorId.split()[-1])),
@@ -175,3 +192,348 @@ def missions(
     unavailable = [item for item in items if item.participationMode == "UNAVAILABLE"]
     views = {"recommended": recommended, "manual": manual, "all": recommended + manual + unavailable}
     return MissionList(items=views[view], view=view)
+
+
+class AttemptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sensorId: str
+    requestId: UUID
+    coreRuleVersion: str
+
+
+class GpsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    requestId: UUID
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    accuracyMeters: float = Field(ge=0, allow_inf_nan=False)
+    measuredAt: AwareDatetime
+    fixAgeMs: int = Field(ge=0)
+
+
+CORE_VERSION = "ghost-core-v1"
+GPS_MS = 180_000
+ACTIVE_MS = 300_000
+GRACE_MS = 600_000
+FIX_AGE_MS = 30_000
+
+
+def prepare_attempts(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS attempts (
+        session_id TEXT PRIMARY KEY, user_id TEXT NOT NULL,
+        sensor_id TEXT NOT NULL, request_id TEXT NOT NULL, core_version TEXT NOT NULL,
+        status TEXT NOT NULL, reason TEXT, started_at TEXT NOT NULL,
+        gps_deadline TEXT NOT NULL, gps_at TEXT, active_deadline TEXT,
+        submission_deadline TEXT, snapshot TEXT NOT NULL, gps_request TEXT,
+        UNIQUE(user_id, request_id)
+    )""")
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_open_attempt_per_user
+        ON attempts(user_id) WHERE status IN ('GPS_PENDING','ACTIVE','SUBMISSION_GRACE')""")
+    db.execute("BEGIN IMMEDIATE")
+
+
+def add_ms(stamp, ms):
+    return (datetime.fromisoformat(stamp) + timedelta(milliseconds=ms)).isoformat(timespec="microseconds")
+
+
+def advance_attempts(db, stamp):
+    db.execute("""UPDATE attempts SET status='FAILED', reason='GPS_EXPIRED'
+        WHERE status='GPS_PENDING' AND gps_deadline < ?""", (stamp,))
+    db.execute("""UPDATE attempts SET status='SUBMISSION_GRACE'
+        WHERE status='ACTIVE' AND active_deadline < ?""", (stamp,))
+    db.execute("""UPDATE attempts SET status='EXPIRED'
+        WHERE status='SUBMISSION_GRACE' AND submission_deadline < ?""", (stamp,))
+
+
+def occupied_attempt(db, user_id):
+    return db.execute("""SELECT session_id FROM attempts WHERE user_id=?
+        AND status IN ('GPS_PENDING','ACTIVE','SUBMISSION_GRACE')""", (user_id,)).fetchone()
+
+
+def apply_availability(db, item, user_id, stamp, occupied):
+    if not item.eligible:
+        return item
+    last = db.execute("""SELECT MAX(gps_deadline) FROM attempts
+        WHERE user_id=? AND sensor_id=? AND reason='GPS_EXPIRED'""",
+        (user_id, item.sensorId)).fetchone()[0]
+    remaining = 0
+    if last:
+        delta = datetime.fromisoformat(add_ms(last, 300_000)) - datetime.fromisoformat(stamp)
+        remaining = max(0, math.ceil(delta.total_seconds() * 1_000))
+    reason = "MISSION_COOLDOWN" if remaining else "SESSION_ALREADY_OCCUPIED" if occupied else None
+    return item.model_copy(update=dict(
+        eligible=reason is None, unavailableReason=reason, cooldownRemainingMs=remaining,
+    ))
+
+
+def session_view(row, stamp):
+    snapshot = json.loads(row["snapshot"])
+    return {
+        "sessionId": row["session_id"], "sensorId": row["sensor_id"],
+        "status": row["status"], "reasonCode": row["reason"],
+        "startedAt": row["started_at"], "gpsDeadlineAt": row["gps_deadline"],
+        "gpsReceivedAt": row["gps_at"], "activeAt": row["gps_at"],
+        "activeDeadlineAt": row["active_deadline"], "submissionDeadlineAt": row["submission_deadline"],
+        "receivedAt": None, "storedAt": None, "verifiedAt": None, "completedAt": None,
+        "reward": None, "researchUploads": [], "coreRuleVersion": row["core_version"],
+        "serverNow": stamp, "sensorBinding": snapshot["sensorBinding"],
+        "settings": snapshot["settings"],
+    }
+
+
+def find_attempt(db, user_id, session_id):
+    return db.execute("SELECT * FROM attempts WHERE user_id=? AND session_id=?",
+                      (user_id, session_id)).fetchone()
+
+
+@app.post("/api/v1/attempts", status_code=201)
+def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
+    account = get_account(credentials)
+    if account is None:
+        return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
+    user_id = account["user_id"]
+    with closing(open_database()) as db, db:
+        prepare_attempts(db)
+        stamp = now()
+        advance_attempts(db, stamp)
+        prior = db.execute("SELECT * FROM attempts WHERE user_id=? AND request_id=?",
+                           (user_id, str(body.requestId))).fetchone()
+        if prior:
+            if (prior["sensor_id"], prior["core_version"]) != (body.sensorId, body.coreRuleVersion):
+                return error(409, "IDEMPOTENCY_CONFLICT", "요청 ID의 내용이 달라졌습니다.")
+            return session_view(prior, stamp)
+        if body.coreRuleVersion != os.environ.get("SENSELOOP_CORE_RULE_VERSION", CORE_VERSION):
+            return error(409, "CONFIG_VERSION_MISMATCH", "Core 규칙 버전을 확인하세요.")
+        sensor = next((s for s in demo_missions() if s.sensorId == body.sensorId), None)
+        if not sensor or not sensor.eligible:
+            return error(409, "MISSION_UNAVAILABLE", "미션을 시작할 수 없습니다.")
+        sensor = apply_availability(db, sensor, user_id, stamp, occupied_attempt(db, user_id))
+        if not sensor.eligible:
+            return error(409, sensor.unavailableReason, "미션을 시작할 수 없습니다.")
+        session_id = str(uuid4())
+        score = sensor.recommendationScore or 0
+        draw = secrets.randbelow(1000)
+        grade = "NORMAL"
+        if sensor.participationMode != "MANUAL_ONLY":
+            if draw >= 990 - score:
+                grade = "LEGEND"
+            elif draw >= 850 - 2 * score:
+                grade = "EPIC"
+        snapshot = {
+            "grade": grade, "recommendationScore": score,
+            "sensorBinding": {"labId": sensor.sensorId, "bleName": sensor.sensorId,
+                              "packetType": "GENERAL", "latitude": sensor.latitude,
+                              "longitude": sensor.longitude},
+            "settings": {"version": "cfg-1", "ruleVersion": "rule-1", "gpsDeadlineMs": GPS_MS,
+                         "activeLimitMs": ACTIVE_MS, "submissionGraceMs": GRACE_MS,
+                         "startRadiusMeters": 50, "startAccuracyMeters": 30,
+                         "maxFixAgeMs": FIX_AGE_MS, "minScanMs": 30_000, "initialHp": 60,
+                         "baseDamagePerSecond": 1, "minBonusHitIntervalMs": 5000,
+                         "pickaxeLevel": 1, "bonusHitDamage": 2},
+        }
+        db.execute("""INSERT INTO attempts (
+            session_id,user_id,sensor_id,request_id,core_version,status,started_at,
+            gps_deadline,snapshot) VALUES (?,?,?,?,?,'GPS_PENDING',?,?,?)""",
+            (session_id, user_id, body.sensorId, str(body.requestId), body.coreRuleVersion,
+             stamp, add_ms(stamp, GPS_MS), json.dumps(snapshot)))
+        return session_view(find_attempt(db, user_id, session_id), stamp)
+
+
+@app.get("/api/v1/attempts/{sessionId}")
+def get_attempt(sessionId: str, credentials=Depends(bearer)):
+    account = get_account(credentials)
+    if account is None:
+        return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
+    with closing(open_database()) as db, db:
+        prepare_attempts(db)
+        stamp = now()
+        advance_attempts(db, stamp)
+        row = find_attempt(db, account["user_id"], sessionId)
+        if row is None:
+            return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
+        return session_view(row, stamp)
+
+
+def distance_m(body, binding):
+    lat1 = math.radians(body.latitude)
+    lat2 = math.radians(binding["latitude"])
+    dlon = math.radians(binding["longitude"] - body.longitude)
+    a = math.sin((lat2 - lat1) / 2)**2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2)**2
+    return 12_742_000 * math.asin(math.sqrt(min(1.0, a)))
+
+
+@app.post("/api/v1/attempts/{sessionId}/gps")
+def authenticate_gps(sessionId: str, body: GpsRequest, credentials=Depends(bearer)):
+    received = now()
+    account = get_account(credentials)
+    if account is None:
+        return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
+    user_id = account["user_id"]
+    with closing(open_database()) as db, db:
+        prepare_attempts(db)
+        advance_attempts(db, received)
+        row = find_attempt(db, user_id, sessionId)
+        if row is None:
+            return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
+        canonical = body.model_dump_json()
+        if row["gps_request"]:
+            if row["gps_request"] == canonical:
+                return session_view(row, now())
+            if json.loads(row["gps_request"])["requestId"] == str(body.requestId):
+                return error(409, "IDEMPOTENCY_CONFLICT", "요청 ID의 내용이 달라졌습니다.")
+        if row["reason"] == "GPS_EXPIRED":
+            return session_view(row, now())
+        if row["status"] != "GPS_PENDING":
+            return error(409, "SESSION_CLOSED", "GPS 인증 대기 상태가 아닙니다.")
+        snapshot = json.loads(row["snapshot"])
+        settings = snapshot["settings"]
+        age_ms = (datetime.fromisoformat(received) - body.measuredAt).total_seconds() * 1000
+        if (body.fixAgeMs > settings["maxFixAgeMs"] or not 0 <= age_ms <= settings["maxFixAgeMs"]
+                or body.accuracyMeters > settings["startAccuracyMeters"]
+                or distance_m(body, snapshot["sensorBinding"]) > settings["startRadiusMeters"]):
+            return error(422, "GPS_FIX_INVALID", "위치 거리, 정확도 또는 측정 시각을 확인하세요.")
+        active_deadline = add_ms(received, settings["activeLimitMs"])
+        db.execute("""UPDATE attempts SET status='ACTIVE',gps_at=?,active_deadline=?,
+            submission_deadline=?,gps_request=? WHERE session_id=?""",
+            (received, active_deadline, add_ms(active_deadline, settings["submissionGraceMs"]),
+             canonical, sessionId))
+        return session_view(find_attempt(db, user_id, sessionId), now())
+
+
+class ObservationFix(BaseModel):
+    fixId: str
+    sampledOffsetMs: int = Field(ge=0)
+    sampledAt: AwareDatetime
+    distanceMeters: float = Field(ge=0, allow_inf_nan=False)
+    accuracyMeters: float = Field(ge=0, allow_inf_nan=False)
+    fixAgeMs: int = Field(ge=0)
+
+
+class ObservationDeviceEvent(BaseModel):
+    offsetMs: int = Field(ge=0)
+    observedAt: AwareDatetime
+    foreground: bool
+    missionScreenActive: bool
+    bluetoothEnabled: bool
+    permissionsGranted: bool
+    locationServiceEnabled: bool
+    scanRunning: bool
+
+
+class Observation(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    eventId: str = Field(min_length=1)
+    sensorId: str
+    ruleVersion: str
+    observedAt: AwareDatetime
+    measuredAt: AwareDatetime
+    phase: Literal["ACTIVE", "GPS_PENDING"]
+    phaseAnchorAt: AwareDatetime
+    offsetMs: int = Field(ge=0)
+    targetObserved: bool
+    packetParsed: bool
+    distanceMeters: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    accuracyMeters: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    fixAgeMs: int | None = Field(default=None, ge=0)
+    advertisement: dict
+    gpsFix: ObservationFix | None = None
+    deviceEvent: ObservationDeviceEvent | None = None
+
+
+class ObservationBatch(BaseModel):
+    events: list[Observation] = Field(min_length=1)
+
+
+def qualify_observation(event, row, snapshot, received):
+    settings = snapshot["settings"]
+    if event.sensorId != row["sensor_id"] or (
+        event.targetObserved and
+        event.advertisement.get("bleName") != snapshot["sensorBinding"]["bleName"]
+    ):
+        return None, "SENSOR_MISMATCH"
+    if event.ruleVersion != settings["ruleVersion"]:
+        return None, "RULE_VERSION_MISMATCH"
+
+    active = event.phase == "ACTIVE"
+    anchor = row["gps_at"] if active else row["started_at"]
+    deadline = row["active_deadline"] if active else row["gps_at"] or row["gps_deadline"]
+    if not anchor or not deadline or event.phaseAnchorAt != datetime.fromisoformat(anchor):
+        return None, "OBSERVATION_TIME_INVALID"
+    elapsed_ms = (event.observedAt - event.phaseAnchorAt).total_seconds() * 1000
+    if (
+        abs(elapsed_ms - event.offsetMs) > 1
+        or event.observedAt > min(received, datetime.fromisoformat(deadline))
+        or event.measuredAt > event.observedAt
+        or received - event.observedAt > timedelta(days=7)
+    ):
+        return None, "OBSERVATION_TIME_INVALID"
+    if not event.targetObserved:
+        return "UNQUALIFIED", None
+    if not active:
+        return "PRE_ACTIVE_GHOST_EXCLUSION", None
+
+    fix = event.gpsFix
+    device = event.deviceEvent
+    if fix is None or device is None:
+        return "SESSION_ONLY", None
+    fix_age = fix.fixAgeMs + event.offsetMs - fix.sampledOffsetMs
+    valid = (
+        fix.sampledOffsetMs <= event.offsetMs
+        and fix.sampledAt <= event.observedAt
+        and event.fixAgeMs == fix_age <= settings["maxFixAgeMs"]
+        and event.distanceMeters == fix.distanceMeters <= settings["startRadiusMeters"]
+        and event.accuracyMeters == fix.accuracyMeters <= settings["startAccuracyMeters"]
+        and device.offsetMs == event.offsetMs
+        and device.observedAt == event.observedAt
+        and device.foreground and device.missionScreenActive and device.bluetoothEnabled
+        and device.permissionsGranted and device.locationServiceEnabled and device.scanRunning
+    )
+    return ("ACTIVE_QUALIFIED" if valid else "SESSION_ONLY"), None
+
+
+@app.post("/api/v1/attempts/{sessionId}/observations")
+def submit_observations(sessionId: str, body: ObservationBatch, credentials=Depends(bearer)):
+    received = datetime.fromisoformat(now())
+    account = get_account(credentials)
+    if account is None:
+        return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
+
+    results = []
+    with closing(open_database()) as db, db:
+        prepare_attempts(db)
+        row = find_attempt(db, account["user_id"], sessionId)
+        if row is None:
+            return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
+
+        db.execute("""CREATE TABLE IF NOT EXISTS observations (
+            session_id TEXT NOT NULL, event_id TEXT NOT NULL, payload TEXT NOT NULL,
+            qualification TEXT, reason TEXT,
+            PRIMARY KEY (session_id, event_id)
+        )""")
+        snapshot = json.loads(row["snapshot"])
+        for event in body.events:
+            key = (sessionId, event.eventId)
+            payload = json.dumps(event.model_dump(mode="json"), sort_keys=True)
+            prior = db.execute(
+                "SELECT payload, qualification, reason FROM observations WHERE session_id=? AND event_id=?",
+                key,
+            ).fetchone()
+            if prior is None:
+                qualification, reason = qualify_observation(event, row, snapshot, received)
+                db.execute(
+                    "INSERT INTO observations (session_id,event_id,payload,qualification,reason) VALUES (?,?,?,?,?)",
+                    (*key, payload, qualification, reason),
+                )
+                result = "REJECTED" if reason else "STORED"
+            elif prior["payload"] != payload:
+                result, qualification, reason = "CONFLICT", None, "IDEMPOTENCY_CONFLICT"
+            else:
+                qualification, reason = prior["qualification"], prior["reason"]
+                result = "REJECTED" if reason else "REPLAYED"
+
+            results.append({
+                "eventId": event.eventId, "status": result,
+                "reasonCode": reason, "qualification": qualification,
+            })
+    return {"results": results}
