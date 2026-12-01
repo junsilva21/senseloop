@@ -11,7 +11,6 @@ import com.senseloop.core.integration.api.GpsAuthRequest;
 import com.senseloop.core.integration.api.SensorBindingDto;
 import com.senseloop.core.integration.api.SessionViewDto;
 import com.senseloop.core.integration.api.SettingsDto;
-import com.senseloop.core.session.BonusHit;
 import com.senseloop.core.session.CoreRules;
 import com.senseloop.core.session.DeviceState;
 import com.senseloop.core.session.DistanceCalculator;
@@ -28,6 +27,7 @@ import com.senseloop.core.session.PhaseTimeline;
 import com.senseloop.core.session.ResearchUploadState;
 import com.senseloop.core.session.SessionContext;
 import com.senseloop.core.session.StopReason;
+import com.senseloop.core.session.StrikeCue;
 import com.senseloop.core.session.api.ObservationDto;
 import com.senseloop.core.session.api.SessionDtoMapper;
 import com.senseloop.core.session.queue.ObservationQueue;
@@ -78,14 +78,14 @@ public final class FieldSessionEngine {
         public final Phase phase;
         /** GPS_PENDING 관측이면 null */
         public final ObservationOutcome.HitDecision hitDecision;
-        /** 인정된 타격. 없으면 null */
-        public final BonusHit bonusHit;
+        /** 재생할 타격 연출. 피해는 없다. 없으면 null */
+        public final StrikeCue strikeCue;
 
-        AdResult(String eventId, Phase phase, ObservationOutcome.HitDecision hitDecision, BonusHit bonusHit) {
+        AdResult(String eventId, Phase phase, ObservationOutcome.HitDecision hitDecision, StrikeCue strikeCue) {
             this.eventId = eventId;
             this.phase = phase;
             this.hitDecision = hitDecision;
-            this.bonusHit = bonusHit;
+            this.strikeCue = strikeCue;
         }
     }
 
@@ -208,8 +208,8 @@ public final class FieldSessionEngine {
             throw new IllegalArgumentException("sensorBinding 누락");
         }
         if (s == null || s.version == null || s.ruleVersion == null || s.initialHp == null
-                || s.baseDamagePerSecond == null || s.minBonusHitIntervalMs == null || s.pickaxeLevel == null
-                || s.bonusHitDamage == null) {
+                || s.miningDamageUnitsPerMs == null || s.minBleAnimationIntervalMs == null
+                || s.pickaxeLevel == null) {
             throw new IllegalArgumentException("settings 누락");
         }
         if (view.sessionId == null || view.sensorId == null) throw new IllegalArgumentException("sessionId·sensorId");
@@ -219,8 +219,8 @@ public final class FieldSessionEngine {
         SessionContext ctx = new SessionContext(view.sessionId, view.sensorId, s.version, s.ruleVersion,
                 view.coreRuleVersion);
         SensorTarget target = new SensorTarget(b.labId, b.bleName, PacketType.valueOf(b.packetType));
-        MiningRules mining = MiningRules.fromSettings(s.initialHp, s.baseDamagePerSecond, s.minBonusHitIntervalMs,
-                s.pickaxeLevel, s.bonusHitDamage);
+        MiningRules mining = MiningRules.fromSettings(s.initialHp, s.miningDamageUnitsPerMs,
+                s.minBleAnimationIntervalMs, s.pickaxeLevel);
         return new FieldSessionEngine(clock, rules, distance, ctx, target, b.latitude, b.longitude, s, mining,
                 queue, evidenceStore, eventIds, Rfc3339.parseEpochMs(view.gpsDeadlineAt), ref, initialState);
     }
@@ -296,9 +296,13 @@ public final class FieldSessionEngine {
     public AdResult onAdvertisement(AdvertisementInput input) {
         if (input == null) throw new IllegalArgumentException("input");
         if (activityEnded) return null;
-        if (activeTimeline != null && endIfConditionMet()) return null;
         long now = clock.elapsedRealtimeNanos();
         String boot = clock.bootId();
+        Long reflectAtOffset = null;
+        if (activeTimeline != null) {
+            reflectAtOffset = sameOrEarlierThanCondition(input, now, boot);
+            if (reflectAtOffset == null && endIfConditionMet()) return null;
+        }
         BleObservation obs = AdvertisementProcessor.process(target, input, serverTime.estimateServerNowMs(now, boot));
         if (!obs.isTargetObserved()) return null;
         String eventId = eventIds.next();
@@ -313,7 +317,9 @@ public final class FieldSessionEngine {
         if (out == null || out.getContext() == null) return null;
         lastTargetObservation = obs;
         enqueue(eventId, obs, out.getContext());
-        return new AdResult(eventId, Phase.ACTIVE, out.getHitDecision(), out.getBonusHit());
+        // 조건 성립 시각까지의 관측을 반영했으니 바로 다시 판정해 동결한다. GHOST였다면 이 관측 때문에 제외될 수 있다.
+        if (reflectAtOffset != null) evaluateAndMaybeFreeze(reflectAtOffset);
+        return new AdResult(eventId, Phase.ACTIVE, out.getHitDecision(), out.getStrikeCue());
     }
 
     // ---------------------------------------------------------------- 판단
@@ -389,6 +395,22 @@ public final class FieldSessionEngine {
 
     private PhaseTimeline current() {
         return activeTimeline != null ? activeTimeline : pendingTimeline;
+    }
+
+    /**
+     * 완료 조건이 이미 성립했는데, 이 광고의 스캔 시각이 조건 성립 시각과 같거나 이른가.
+     * 그렇다면 동결 전에 이 관측을 먼저 반영해야 한다(API v1.3 §6 "분기 판정 전에 같은 밀리초의 대상 실관측까지 반영").
+     * BLE 콜백은 스캔 시각보다 늦게 도착할 수 있어서, 조건 성립 직후 도착한 광고가 실제로는 그 전에 관측된 것일 수 있다.
+     *
+     * @return 반영해야 하면 지금 오프셋(이 시각으로 다시 판정한다). 아니면 null
+     */
+    private Long sameOrEarlierThanCondition(AdvertisementInput input, long nowNanos, String boot) {
+        Long now = activeClock.offsetMs(nowNanos, boot);
+        Long adAt = activeClock.offsetMs(input.getElapsedRealtimeNanos(), boot);
+        if (now == null || adAt == null) return null;
+        MiningEvaluation ev = mining.evaluate(now);
+        if (!ev.isConditionMet() || adAt > ev.getConditionMetOffsetMs()) return null;
+        return now;
     }
 
     /** 입력을 받기 전에 확인한다. 조건이 이미 성립했으면 먼저 동결하고, 그 입력은 받지 않는다. */

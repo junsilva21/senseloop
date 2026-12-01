@@ -48,8 +48,8 @@ public class PhaseTimelineTest {
         ScanTotals s = t.totalsAt(105_000);
         assertEquals(105_000, s.getTotalValidScanMs());
         assertEquals(75_000, s.getQualifiedNegativeScanMs());
-        assertTrue(s.meetsMinNegativeScan());
-        assertFalse(t.totalsAt(104_999).meetsMinNegativeScan());
+        assertTrue(t.totalsAt(100_000).meetsMinNegativeScan()); // 엄격 70초 = 20 + (100 − 50)
+        assertFalse(t.totalsAt(99_999).meetsMinNegativeScan());
     }
 
     @Test
@@ -61,12 +61,12 @@ public class PhaseTimelineTest {
     }
 
     @Test
-    public void tc27_minNegative75sBoundary() {
+    public void tc27_minNegative70sBoundary() {
         PhaseTimeline t = active();
         for (long at = 0; at <= 80_000; at += 20_000) strictFix(t, at);
-        assertEquals(74_999, t.totalsAt(74_999).getQualifiedNegativeScanMs());
-        assertFalse(t.totalsAt(74_999).meetsMinNegativeScan());
-        assertTrue(t.totalsAt(75_000).meetsMinNegativeScan());
+        assertEquals(69_999, t.totalsAt(69_999).getQualifiedNegativeScanMs());
+        assertFalse(t.totalsAt(69_999).meetsMinNegativeScan());
+        assertTrue(t.totalsAt(70_000).meetsMinNegativeScan());
     }
 
     @Test

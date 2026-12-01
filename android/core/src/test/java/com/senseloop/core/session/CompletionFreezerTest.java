@@ -32,7 +32,7 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 /**
- * 6단계 첫 부분: 완료 근거 동결과 제출 본문 (F3 FR-63·66, TC-31·68·97, Backend API v1.3 §6 예시 s1·s2).
+ * 6단계 첫 부분: 완료 근거 동결과 제출 본문 (F3 FR-63·66, TC-31·68·97, Backend Backend API §6 예시 s1·s2(2026-12-01 개정)).
  * 시간은 모두 ACTIVE 기준점부터의 ms다.
  */
 public class CompletionFreezerTest {
@@ -41,54 +41,64 @@ public class CompletionFreezerTest {
     private static final List<ResearchUploadState> NO_UPLOADS = Collections.<ResearchUploadState>emptyList();
     private static final DeviceState LOCATION_OFF = state(true, true, true, true, false, true);
 
-    /** API v1.3 §6 일반 관측 완료 요청 예시(s2). 문서의 JSON을 그대로 옮겼다. */
+    /** Backend API §6 일반 관측 완료 요청 예시(s2, 2026-12-01 개정). 문서의 JSON을 그대로 옮겼다. */
     static final String API_S2 = "{"
-            + "\"settingsVersion\":\"cfg-1\",\"ruleVersion\":\"rule-1\",\"outcomeClaim\":\"OBSERVED_COMPLETE\","
-            + "\"conditionMetOffsetMs\":58000,\"evidencePersistedOffsetMs\":59000,\"totalValidScanMs\":58000,"
-            + "\"qualifiedNegativeScanMs\":0,\"miningActiveMs\":58000,\"finalHp\":0,\"targetObserved\":true,"
+            + "\"settingsVersion\":\"cfg-2\",\"ruleVersion\":\"rule-2\",\"outcomeClaim\":\"OBSERVED_COMPLETE\","
+            + "\"conditionMetOffsetMs\":75000,\"evidencePersistedOffsetMs\":76000,\"totalValidScanMs\":75000,"
+            + "\"qualifiedNegativeScanMs\":0,\"miningActiveMs\":75000,\"finalHp\":0,\"targetObserved\":true,"
             + "\"observedEventIds\":[\"ev-1\"],"
-            + "\"gpsIntervals\":[{\"startOffsetMs\":0,\"endOffsetMs\":15000,\"fixId\":\"f0\"},"
+            + "\"gpsIntervals\":["
+            + "{\"startOffsetMs\":0,\"endOffsetMs\":15000,\"fixId\":\"f0\"},"
             + "{\"startOffsetMs\":15000,\"endOffsetMs\":30000,\"fixId\":\"f1\"},"
             + "{\"startOffsetMs\":30000,\"endOffsetMs\":45000,\"fixId\":\"f2\"},"
-            + "{\"startOffsetMs\":45000,\"endOffsetMs\":58000,\"fixId\":\"f3\"}],"
-            + "\"observationManifest\":{\"complete\":true,\"eventIds\":[\"ev-1\"],\"sealedAtOffsetMs\":58000},"
-            + "\"bonusHits\":[{\"eventId\":\"ev-1\",\"offsetMs\":30000}],"
-            + "\"gpsFixes\":[{\"fixId\":\"f0\",\"sampledOffsetMs\":0,\"distanceMeters\":35,\"accuracyMeters\":10,\"fixAgeMs\":1000},"
+            + "{\"startOffsetMs\":45000,\"endOffsetMs\":60000,\"fixId\":\"f3\"},"
+            + "{\"startOffsetMs\":60000,\"endOffsetMs\":75000,\"fixId\":\"f4\"}"
+            + "],"
+            + "\"observationManifest\":{\"complete\":true,\"targetEventCount\":1,\"eventIds\":[\"ev-1\"],"
+            + "\"sealedAtOffsetMs\":75000},"
+            + "\"gpsFixes\":["
+            + "{\"fixId\":\"f0\",\"sampledOffsetMs\":0,\"distanceMeters\":35,\"accuracyMeters\":10,\"fixAgeMs\":1000},"
             + "{\"fixId\":\"f1\",\"sampledOffsetMs\":15000,\"distanceMeters\":35,\"accuracyMeters\":10,\"fixAgeMs\":1000},"
             + "{\"fixId\":\"f2\",\"sampledOffsetMs\":30000,\"distanceMeters\":35,\"accuracyMeters\":10,\"fixAgeMs\":1000},"
-            + "{\"fixId\":\"f3\",\"sampledOffsetMs\":45000,\"distanceMeters\":35,\"accuracyMeters\":10,\"fixAgeMs\":1000}],"
+            + "{\"fixId\":\"f3\",\"sampledOffsetMs\":45000,\"distanceMeters\":35,\"accuracyMeters\":10,\"fixAgeMs\":1000},"
+            + "{\"fixId\":\"f4\",\"sampledOffsetMs\":60000,\"distanceMeters\":35,\"accuracyMeters\":10,\"fixAgeMs\":1000}"
+            + "],"
             + "\"deviceEvents\":[{\"offsetMs\":0,\"observedAt\":\"2026-11-22T06:00:00Z\",\"foreground\":true,"
             + "\"missionScreenActive\":true,\"bluetoothEnabled\":true,\"permissionsGranted\":true,\"scanRunning\":true,"
             + "\"locationServiceEnabled\":true}],"
             + "\"researchUploads\":[{\"clientUploadId\":\"upl-s2-ev1\",\"status\":\"PENDING\","
-            + "\"reportedAt\":\"2026-11-22T06:00:59Z\",\"recordId\":null,\"measurementId\":\"sample-1\","
+            + "\"reportedAt\":\"2026-11-22T06:01:16Z\",\"recordId\":null,\"measurementId\":\"sample-1\","
             + "\"measuredAt\":\"2026-11-22T06:00:29Z\",\"statusRevision\":0}],"
-            + "\"coreRuleVersion\":\"ghost-core-v1\",\"activeAnchorAt\":\"2026-11-22T06:00:00Z\","
+            + "\"coreRuleVersion\":\"ghost-core-v2\",\"activeAnchorAt\":\"2026-11-22T06:00:00Z\","
             + "\"preActiveTargetObserved\":false,\"activeQualifiedTargetObserved\":true}";
 
-    /** API v1.3 §6 인정 미수신(GHOST) 완료 요청 예시(s1). */
+    /** Backend API §6 인정 미수신(GHOST) 완료 요청 예시(s1, Lv.3, 2026-12-01 개정). */
     static final String API_S1 = "{"
-            + "\"settingsVersion\":\"cfg-1\",\"ruleVersion\":\"rule-1\",\"outcomeClaim\":\"NEGATIVE_COMPLETE\","
-            + "\"conditionMetOffsetMs\":75000,\"evidencePersistedOffsetMs\":76000,\"totalValidScanMs\":75000,"
-            + "\"qualifiedNegativeScanMs\":75000,\"miningActiveMs\":60000,\"finalHp\":0,\"targetObserved\":false,"
+            + "\"settingsVersion\":\"cfg-2\",\"ruleVersion\":\"rule-2\",\"outcomeClaim\":\"NEGATIVE_COMPLETE\","
+            + "\"conditionMetOffsetMs\":70000,\"evidencePersistedOffsetMs\":71000,\"totalValidScanMs\":70000,"
+            + "\"qualifiedNegativeScanMs\":70000,\"miningActiveMs\":53572,\"finalHp\":0,\"targetObserved\":false,"
             + "\"observedEventIds\":[],"
-            + "\"gpsIntervals\":[{\"startOffsetMs\":0,\"endOffsetMs\":15000,\"fixId\":\"f0\"},"
+            + "\"gpsIntervals\":["
+            + "{\"startOffsetMs\":0,\"endOffsetMs\":15000,\"fixId\":\"f0\"},"
             + "{\"startOffsetMs\":15000,\"endOffsetMs\":30000,\"fixId\":\"f1\"},"
             + "{\"startOffsetMs\":30000,\"endOffsetMs\":45000,\"fixId\":\"f2\"},"
             + "{\"startOffsetMs\":45000,\"endOffsetMs\":60000,\"fixId\":\"f3\"},"
-            + "{\"startOffsetMs\":60000,\"endOffsetMs\":75000,\"fixId\":\"f4\"}],"
-            + "\"observationManifest\":{\"complete\":true,\"eventIds\":[],\"sealedAtOffsetMs\":75000},"
-            + "\"bonusHits\":[],"
-            + "\"gpsFixes\":[{\"fixId\":\"f0\",\"sampledOffsetMs\":0,\"distanceMeters\":20,\"accuracyMeters\":10,\"fixAgeMs\":1000},"
+            + "{\"startOffsetMs\":60000,\"endOffsetMs\":70000,\"fixId\":\"f4\"}"
+            + "],"
+            + "\"observationManifest\":{\"complete\":true,\"targetEventCount\":0,\"eventIds\":[],"
+            + "\"sealedAtOffsetMs\":70000},"
+            + "\"gpsFixes\":["
+            + "{\"fixId\":\"f0\",\"sampledOffsetMs\":0,\"distanceMeters\":20,\"accuracyMeters\":10,\"fixAgeMs\":1000},"
             + "{\"fixId\":\"f1\",\"sampledOffsetMs\":15000,\"distanceMeters\":20,\"accuracyMeters\":10,\"fixAgeMs\":1000},"
             + "{\"fixId\":\"f2\",\"sampledOffsetMs\":30000,\"distanceMeters\":20,\"accuracyMeters\":10,\"fixAgeMs\":1000},"
             + "{\"fixId\":\"f3\",\"sampledOffsetMs\":45000,\"distanceMeters\":20,\"accuracyMeters\":10,\"fixAgeMs\":1000},"
-            + "{\"fixId\":\"f4\",\"sampledOffsetMs\":60000,\"distanceMeters\":20,\"accuracyMeters\":10,\"fixAgeMs\":1000}],"
+            + "{\"fixId\":\"f4\",\"sampledOffsetMs\":60000,\"distanceMeters\":20,\"accuracyMeters\":10,\"fixAgeMs\":1000}"
+            + "],"
             + "\"deviceEvents\":[{\"offsetMs\":0,\"observedAt\":\"2026-11-22T06:00:00Z\",\"foreground\":true,"
             + "\"missionScreenActive\":true,\"bluetoothEnabled\":true,\"permissionsGranted\":true,\"scanRunning\":true,"
             + "\"locationServiceEnabled\":true}],"
             + "\"researchUploads\":[],"
-            + "\"coreRuleVersion\":\"ghost-core-v1\",\"activeAnchorAt\":\"2026-11-22T06:00:00Z\","
+            + "\"coreRuleVersion\":\"ghost-core-v2\",\"activeAnchorAt\":\"2026-11-22T06:00:00Z\","
             + "\"preActiveTargetObserved\":false,\"activeQualifiedTargetObserved\":false}";
 
     // ---------------------------------------------------------------- 도우미
@@ -117,7 +127,7 @@ public class CompletionFreezerTest {
     };
 
     private static SessionContext ctx(String sessionId) {
-        return new SessionContext(sessionId, "sensor 01", "cfg-1", "rule-1", CoreRules.DEFAULT_VERSION);
+        return new SessionContext(sessionId, "sensor 01", "cfg-2", "rule-2", CoreRules.DEFAULT_VERSION);
     }
 
     private static CompletionFreezer freezer(String sessionId, CompletionEvidenceStore store,
@@ -133,19 +143,20 @@ public class CompletionFreezerTest {
         fix(t, 30_000, 35, 10, 1000);
         assertTrue(s.onAdvertisement("ev-1", Ads.parsed(), ns(30_000), BOOT).isHitAccepted());
         fix(t, 45_000, 35, 10, 1000);
+        fix(t, 60_000, 35, 10, 1000);
         return s;
     }
 
     private static MiningSession apiS1() {
-        MiningSession s = new MiningSession(Timelines.active(), MiningRules.defaults(1));
+        MiningSession s = new MiningSession(Timelines.active(), MiningRules.defaults(3));
         for (long at = 0; at <= 60_000; at += 15_000) fix(s.getTimeline(), at, 20, 10, 1000);
         return s;
     }
 
-    /** s2 예시의 Research 항목: 06:00:29Z 측정, 06:00:59Z 보고, PENDING, revision 0. */
+    /** s2 예시의 Research 항목: 06:00:29Z 측정, 06:01:16Z 보고, PENDING, revision 0. */
     private static ResearchUploadState s2Upload() {
         return new ResearchUploadState("upl-s2-ev1", "sample-1", Ads.TS * 1000L, 0,
-                ResearchUploadState.Status.PENDING, ANCHOR_AT_MS + 59_000, null);
+                ResearchUploadState.Status.PENDING, ANCHOR_AT_MS + 76_000, null);
     }
 
     private static ResearchUploadState upload(String id, long measuredAtMs) {
@@ -176,23 +187,23 @@ public class CompletionFreezerTest {
     // ---------------------------------------------------------------- API v1.3 예시 재현
 
     @Test
-    public void apiV13_observedExampleS2_submissionJsonEqualsDocument() {
+    public void api_observedExampleS2_submissionJsonEqualsDocument() {
         InMemoryCompletionEvidenceStore store = new InMemoryCompletionEvidenceStore();
-        ScriptedClock clock = new ScriptedClock(58_500L, 59_000L); // 58.5초에 조건 성립을 확인, 59초에 저장 완료
+        ScriptedClock clock = new ScriptedClock(75_500L, 76_000L); // 75.5초에 조건 성립을 확인, 76초에 저장 완료
         FreezeResult r = freezer("s2", store, clock).freeze(apiS2(), NO_PENDING, Collections.singletonList(s2Upload()));
 
         assertEquals(FreezeResult.Status.FROZEN, r.getStatus());
         assertTrue(r.isSubmittable());
-        assertEquals(Long.valueOf(59_000), r.getEvidencePersistedOffsetMs());
+        assertEquals(Long.valueOf(76_000), r.getEvidencePersistedOffsetMs());
         assertEquals(json(API_S2), json(r.getSubmissionJson()));
         assertEquals(StoredCompletion.State.FROZEN, store.load("s2").getState());
         assertEquals(r.getSubmissionJson(), store.load("s2").getSubmissionJson());
     }
 
     @Test
-    public void apiV13_ghostExampleS1_submissionJsonEqualsDocument() {
+    public void api_ghostExampleS1_submissionJsonEqualsDocument() {
         InMemoryCompletionEvidenceStore store = new InMemoryCompletionEvidenceStore();
-        FreezeResult r = freezer("s1", store, new ScriptedClock(75_000L, 76_000L))
+        FreezeResult r = freezer("s1", store, new ScriptedClock(70_000L, 71_000L))
                 .freeze(apiS1(), NO_PENDING, NO_UPLOADS);
 
         assertEquals(FreezeResult.Status.FROZEN, r.getStatus());
@@ -204,14 +215,14 @@ public class CompletionFreezerTest {
     @Test
     public void sealedRecordHasNoPersistedOffset_frozenRecordHasIt() {
         InMemoryCompletionEvidenceStore store = new InMemoryCompletionEvidenceStore();
-        freezer("s2", store, new ScriptedClock(58_000L, 58_004L)).freeze(apiS2(), NO_PENDING, NO_UPLOADS);
+        freezer("s2", store, new ScriptedClock(75_000L, 75_004L)).freeze(apiS2(), NO_PENDING, NO_UPLOADS);
 
         StoredCompletion rec = store.load("s2");
         Map<String, Object> sealed = json(rec.getSealedJson());
         Map<String, Object> frozen = json(rec.getSubmissionJson());
         assertFalse(sealed.containsKey("evidencePersistedOffsetMs"));
-        assertEquals(num(58_004), frozen.get("evidencePersistedOffsetMs"));
-        assertEquals(Long.valueOf(58_004), rec.getEvidencePersistedOffsetMs());
+        assertEquals(num(75_004), frozen.get("evidencePersistedOffsetMs"));
+        assertEquals(Long.valueOf(75_004), rec.getEvidencePersistedOffsetMs());
         // 두 문서는 그 키 하나만 다르다
         frozen.remove("evidencePersistedOffsetMs");
         assertEquals(sealed, frozen);
@@ -220,13 +231,13 @@ public class CompletionFreezerTest {
     @Test
     public void secondFreezeReturnsStoredBytes_evenIfSessionChangedAfterwards() {
         InMemoryCompletionEvidenceStore store = new InMemoryCompletionEvidenceStore();
-        ScriptedClock clock = new ScriptedClock(75_000L, 76_000L);
+        ScriptedClock clock = new ScriptedClock(70_000L, 71_000L);
         CompletionFreezer f = freezer("s1", store, clock);
         MiningSession s = apiS1();
         String first = f.freeze(s, NO_PENDING, NO_UPLOADS).getSubmissionJson();
 
-        // 동결 뒤에 대상 광고가 기록되면 MiningSession은 GHOST 주장을 거둔다(5단계의 보수적 처리).
-        s.onAdvertisement("late", Ads.parsed(), ns(77_000), BOOT);
+        // 동결 뒤에 조건 성립 전 시각(69초)의 광고가 기록되면 MiningSession의 판정은 일반 완료로 바뀐다.
+        s.onAdvertisement("late", Ads.parsed(), ns(69_000), BOOT);
         assertEquals(OutcomeClaim.OBSERVED_COMPLETE, s.evaluate(80_000).getClaim());
 
         FreezeResult again = f.freeze(s, NO_PENDING, NO_UPLOADS);
@@ -264,20 +275,19 @@ public class CompletionFreezerTest {
         assertEquals(FreezeResult.Status.LATE, f.freeze(conditionAt300000(), NO_PENDING, NO_UPLOADS).getStatus());
     }
 
-    /** Lv.3, 270초부터 엄격 표본과 5초마다 타격 → 정확히 300.000초에 HP 0·조건 성립(MiningSessionTest와 같은 시나리오). */
+    /** Lv.3, 246.428초부터 엄격 표본, 250초에 적격 관측 → 정확히 300.000초에 HP 0·조건 성립(MiningSessionTest와 같은 시나리오). */
     private static MiningSession conditionAt300000() {
         MiningSession s = new MiningSession(Timelines.active(), MiningRules.defaults(3));
+        strictFix(s.getTimeline(), 246_428);
         strictFix(s.getTimeline(), 270_000);
-        for (long at = 270_000; at <= 295_000; at += 5_000) {
-            assertTrue(s.onAdvertisement("e" + at, Ads.parsed(), ns(at), BOOT).isHitAccepted());
-        }
+        assertTrue(s.onAdvertisement("e250000", Ads.parsed(), ns(250_000), BOOT).isHitAccepted());
         return s;
     }
 
     @Test
     public void notReady_storesNothing() {
         InMemoryCompletionEvidenceStore store = new InMemoryCompletionEvidenceStore();
-        FreezeResult r = freezer("s2", store, new ScriptedClock(57_999L)).freeze(apiS2(), NO_PENDING, NO_UPLOADS);
+        FreezeResult r = freezer("s2", store, new ScriptedClock(74_999L)).freeze(apiS2(), NO_PENDING, NO_UPLOADS);
         assertEquals(FreezeResult.Status.NOT_READY, r.getStatus());
         assertNull(store.load("s2"));
         assertNull(freezer("s2", store, NULL_CLOCK).loadExisting());
@@ -302,7 +312,7 @@ public class CompletionFreezerTest {
             @Override public StoredCompletion load(String id) { return inner.load(id); }
         };
         try {
-            freezer("s2", failingFrozen, new ScriptedClock(58_000L, 59_000L)).freeze(apiS2(), NO_PENDING, NO_UPLOADS);
+            freezer("s2", failingFrozen, new ScriptedClock(75_000L, 76_000L)).freeze(apiS2(), NO_PENDING, NO_UPLOADS);
             fail("저장 실패는 예외로 드러나야 한다");
         } catch (IllegalStateException expected) {
             // ok
@@ -317,7 +327,7 @@ public class CompletionFreezerTest {
 
     @Test
     public void unsupportedCoreRuleVersion_createsNoEvidence() {
-        SessionContext other = new SessionContext("s9", "sensor 01", "cfg-1", "rule-1", "ghost-core-v0");
+        SessionContext other = new SessionContext("s9", "sensor 01", "cfg-2", "rule-2", "ghost-core-v1");
         try {
             new CompletionFreezer(other, Timelines.RULES, new InMemoryCompletionEvidenceStore(), NULL_CLOCK);
             fail("지원하지 않는 coreRuleVersion이면 새 근거를 만들지 않는다(API v1.3 §4)");
@@ -362,7 +372,7 @@ public class CompletionFreezerTest {
     @Test
     public void pendingIdsWithoutPreActiveObservation_andDuplicateIds_areRejected() {
         try {
-            freezer("x", new InMemoryCompletionEvidenceStore(), new ScriptedClock(58_000L))
+            freezer("x", new InMemoryCompletionEvidenceStore(), new ScriptedClock(75_000L))
                     .freeze(apiS2(), Collections.singletonList("pend-1"), NO_UPLOADS);
             fail("타임라인이 모르는 GPS_PENDING 관측");
         } catch (IllegalArgumentException expected) {
@@ -392,24 +402,24 @@ public class CompletionFreezerTest {
         fix(t, 40_000, 35, 10, 1000);
         assertTrue(s.onAdvertisement("ev-1", Ads.parsed(), ns(40_000), BOOT).isHitAccepted());
         fix(t, 60_000, 35, 10, 1000);
-        // 조건: total = 10 + (t − 12) ≥ … HP 0: 60 − total − 2 = 0 → total 58 → t = 60초
-        t.applyDeviceState(LOCATION_OFF, ns(60_000), BOOT);      // 조건 성립과 같은 시각: 포함한다
-        assertEquals(Long.valueOf(60_000), s.evaluate(60_000).getConditionMetOffsetMs());
-        t.applyDeviceState(DeviceState.allOk(), ns(60_500), BOOT); // 조건 뒤 기기 상태 변화
-        fix(t, 61_000, 35, 10, 1000);                             // 조건 뒤 표본
+        // 조건: HP 0은 total 75초. total = 10 + (t − 12) = 75 → t = 77초
+        t.applyDeviceState(LOCATION_OFF, ns(77_000), BOOT);      // 조건 성립과 같은 시각: 포함한다
+        assertEquals(Long.valueOf(77_000), s.evaluate(77_000).getConditionMetOffsetMs());
+        t.applyDeviceState(DeviceState.allOk(), ns(77_500), BOOT); // 조건 뒤 기기 상태 변화
+        fix(t, 78_000, 35, 10, 1000);                             // 조건 뒤 표본
 
-        FreezeResult r = freezer("cut", new InMemoryCompletionEvidenceStore(), new ScriptedClock(61_000L, 61_002L))
+        FreezeResult r = freezer("cut", new InMemoryCompletionEvidenceStore(), new ScriptedClock(78_000L, 78_002L))
                 .freeze(s, NO_PENDING, NO_UPLOADS);
         Map<String, Object> body = json(r.getSubmissionJson());
         List<Object> fixes = list(body, "gpsFixes");
-        assertEquals(5, fixes.size()); // f0(0), f1(10 품질 불량), f2(12), f3(40), f4(60). f5(61)는 제외
+        assertEquals(5, fixes.size()); // f0(0), f1(10 품질 불량), f2(12), f3(40), f4(60). f5(78)는 제외
         assertEquals("f1", obj(fixes.get(1)).get("fixId"));
         assertEquals("f4", obj(fixes.get(4)).get("fixId"));
         List<Object> devices = list(body, "deviceEvents");
-        assertEquals(2, devices.size()); // 0초 초기 상태, 60초 변화. 60.5초 변화는 제외
-        assertEquals(num(60_000), obj(devices.get(1)).get("offsetMs"));
+        assertEquals(2, devices.size()); // 0초 초기 상태, 77초 변화. 77.5초 변화는 제외
+        assertEquals(num(77_000), obj(devices.get(1)).get("offsetMs"));
         assertEquals(Boolean.FALSE, obj(devices.get(1)).get("locationServiceEnabled"));
-        assertEquals(num(60_000), obj(body.get("observationManifest")).get("sealedAtOffsetMs"));
+        assertEquals(num(77_000), obj(body.get("observationManifest")).get("sealedAtOffsetMs"));
     }
 
     @Test
@@ -422,9 +432,10 @@ public class CompletionFreezerTest {
         fix(t, 30_000, 35, 10, 1000);
         s.onAdvertisement("ev-1", Ads.parsed(), ns(30_000), BOOT);
         fix(t, 45_000, 35, 10, 1000);
+        fix(t, 60_000, 35, 10, 1000);
 
         Map<String, Object> body = json(freezer("t", new InMemoryCompletionEvidenceStore(),
-                new ScriptedClock(58_000L, 58_001L)).freeze(s, NO_PENDING, NO_UPLOADS).getSubmissionJson());
+                new ScriptedClock(75_000L, 75_001L)).freeze(s, NO_PENDING, NO_UPLOADS).getSubmissionJson());
         List<Object> fixes = list(body, "gpsFixes");
         assertEquals("2026-11-22T05:59:59.250Z", obj(fixes.get(0)).get("sampledAt"));
         assertFalse(obj(fixes.get(1)).containsKey("sampledAt")); // `?` 필드는 null 대신 키를 뺀다
@@ -441,7 +452,7 @@ public class CompletionFreezerTest {
                 upload("a", t29),        // …29Z, 같은 시각이면 id 순
                 upload("z", t29 - 1_000));
         Map<String, Object> body = json(freezer("r", new InMemoryCompletionEvidenceStore(),
-                new ScriptedClock(58_000L, 58_001L)).freeze(apiS2(), NO_PENDING, uploads).getSubmissionJson());
+                new ScriptedClock(75_000L, 75_001L)).freeze(apiS2(), NO_PENDING, uploads).getSubmissionJson());
         List<Object> out = list(body, "researchUploads");
         String[] ids = new String[out.size()];
         for (int i = 0; i < ids.length; i++) ids[i] = (String) obj(out.get(i)).get("clientUploadId");
@@ -454,7 +465,7 @@ public class CompletionFreezerTest {
     @Test
     public void researchUploads_duplicateClientUploadIdIsRejected() {
         try {
-            freezer("r", new InMemoryCompletionEvidenceStore(), new ScriptedClock(58_000L))
+            freezer("r", new InMemoryCompletionEvidenceStore(), new ScriptedClock(75_000L))
                     .freeze(apiS2(), NO_PENDING, Arrays.asList(upload("a", 1L), upload("a", 2L)));
             fail("같은 clientUploadId는 한 번만 넣는다(API v1.3 §6)");
         } catch (IllegalArgumentException expected) {
@@ -487,13 +498,13 @@ public class CompletionFreezerTest {
     @Test
     public void mapper_rejectsPersistedBeforeCondition_andForeignTimeline() {
         MiningSession s = apiS2();
-        CompletionSnapshot snap = s.completionSnapshot(58_000);
+        CompletionSnapshot snap = s.completionSnapshot(75_000);
         SessionContext c = ctx("s2");
-        CompletionSubmissionDto ok = CompletionSubmissionMapper.toDto(c, snap, s.getTimeline(), NO_PENDING, NO_UPLOADS, 58_000L);
-        assertEquals(Long.valueOf(58_000), ok.evidencePersistedOffsetMs);
+        CompletionSubmissionDto ok = CompletionSubmissionMapper.toDto(c, snap, s.getTimeline(), NO_PENDING, NO_UPLOADS, 75_000L);
+        assertEquals(Long.valueOf(75_000), ok.evidencePersistedOffsetMs);
         assertTrue(CompletionSubmissionMapper.toDto(c, snap, s.getTimeline(), NO_PENDING, NO_UPLOADS, null).isSealedOnly());
         try {
-            CompletionSubmissionMapper.toDto(c, snap, s.getTimeline(), NO_PENDING, NO_UPLOADS, 57_999L);
+            CompletionSubmissionMapper.toDto(c, snap, s.getTimeline(), NO_PENDING, NO_UPLOADS, 74_999L);
             fail("저장 완료가 조건 성립보다 이를 수 없다");
         } catch (IllegalArgumentException expected) {
             // ok
@@ -501,7 +512,7 @@ public class CompletionFreezerTest {
         PhaseTimeline foreign = new PhaseTimeline(new PhaseClock(Phase.ACTIVE, Timelines.ANCHOR_NS, BOOT, ANCHOR_AT_MS + 1),
                 Timelines.RULES, 0, 0, Timelines.LAT_AS_DISTANCE, DeviceState.allOk(), false);
         try {
-            CompletionSubmissionMapper.toDto(c, snap, foreign, NO_PENDING, NO_UPLOADS, 58_000L);
+            CompletionSubmissionMapper.toDto(c, snap, foreign, NO_PENDING, NO_UPLOADS, 75_000L);
             fail("다른 기준점의 타임라인");
         } catch (IllegalArgumentException expected) {
             // ok

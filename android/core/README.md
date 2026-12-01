@@ -14,7 +14,7 @@
 |---|---|---|
 | `com.senseloop.core.ble` | 광고 전체 AD 바이트 해석, 대상 식별(Local Name 정확 일치 + UUID 0x181A, MAC 미사용), 일반 8바이트·opensrc 13바이트 파싱, 항목 유효성(온도·CO₂ 범위, timestamp 부호·미래 +30초) | F3 FR-33~48 |
 | `com.senseloop.core.ble.api` | 관측 A의 BLE 필드를 API 형식으로 변환 | API v1.3 §5 |
-| `com.senseloop.core.session` | GPS 일반·엄격 판정, 단계 기준점(`PhaseClock`), 두 누적시간(`PhaseTimeline`), HP·추가 타격·완료 조건(`MiningSession`) | F3 FR-15~31·51~59·96 |
+| `com.senseloop.core.session` | GPS 일반·엄격 판정, 단계 기준점(`PhaseClock`), 두 누적시간(`PhaseTimeline`), HP(곡괭이 DPS)·타격 연출·완료 조건(`MiningSession`) | F3 FR-15~31·51~59·96 |
 | `com.senseloop.core.session.api` | 관측 A 한 건과 완료 근거 본문 DTO, JSON 직렬화 | API v1.3 §5·§6 |
 | `com.senseloop.core.session.store` | 완료 근거 2단계 영속 저장과 동결(`CompletionFreezer`). 같은 세션은 항상 같은 JSON 바이트를 제출한다 | F3 FR-63·64, API §6 |
 | `com.senseloop.core.session.queue` | 관측 A 영속 큐: 첫 적격 관측 즉시, 후속 10초 배치, 원 eventId 재시도, 7일 | F3 FR-92~95, API §5 |

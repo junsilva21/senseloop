@@ -52,20 +52,10 @@ public final class SubmissionJson {
 
         Obj m = new Obj();
         m.bool("complete", d.observationManifest.complete);
+        m.num("targetEventCount", d.observationManifest.targetEventCount);
         m.raw("eventIds", strings(d.observationManifest.eventIds));
         m.num("sealedAtOffsetMs", d.observationManifest.sealedAtOffsetMs);
         o.raw("observationManifest", m.close());
-
-        StringBuilder hits = new StringBuilder("[");
-        for (int i = 0; i < d.bonusHits.size(); i++) {
-            BonusHitDto h = d.bonusHits.get(i);
-            if (i > 0) hits.append(',');
-            Obj x = new Obj();
-            x.str("eventId", h.eventId);
-            x.num("offsetMs", h.offsetMs);
-            hits.append(x.close());
-        }
-        o.raw("bonusHits", hits.append(']').toString());
 
         StringBuilder uploads = new StringBuilder("[");
         for (int i = 0; i < d.researchUploads.size(); i++) {

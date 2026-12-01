@@ -25,6 +25,6 @@ public final class ScanTotals {
     /** total ≥ 30.000초 (FR-26). 29.999초는 미달이다. */
     public boolean meetsMinScan() { return totalValidScanMs >= minScanMs; }
 
-    /** negative ≥ 75.000초 (FR-27). 비공개 수치라 UI에 이 판정 이유를 그대로 보여 주지 않는다. */
+    /** negative ≥ 70.000초 (CoreRules, API §6). 비공개 수치라 UI에 이 판정 이유를 그대로 보여 주지 않는다. */
     public boolean meetsMinNegativeScan() { return qualifiedNegativeScanMs >= minNegativeScanMs; }
 }

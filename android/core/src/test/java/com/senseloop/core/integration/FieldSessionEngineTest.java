@@ -91,13 +91,12 @@ public class FieldSessionEngineTest {
         b.longitude = LON;
         v.sensorBinding = b;
         SettingsDto s = new SettingsDto();
-        s.version = "cfg-1";
-        s.ruleVersion = "rule-1";
-        s.initialHp = 60;
-        s.baseDamagePerSecond = 1;
-        s.minBonusHitIntervalMs = 5000L;
+        s.version = "cfg-2";
+        s.ruleVersion = "rule-2";
+        s.initialHp = 75;
         s.pickaxeLevel = 1;
-        s.bonusHitDamage = 2;
+        s.miningDamageUnitsPerMs = 10;
+        s.minBleAnimationIntervalMs = 5000L;
         v.settings = s;
         return v;
     }
@@ -138,8 +137,13 @@ public class FieldSessionEngineTest {
     }
 
     AdvertisementInput ad(String name) {
+        return ad(name, clock.nanos);
+    }
+
+    /** 스캔 시각(scanNanos)이 지금과 다른 광고. BLE 콜백이 늦게 도착한 경우를 흉내 낸다. */
+    AdvertisementInput ad(String name, long scanNanos) {
         return AdvertisementInput.fromAdvertisingBytes(adBytes(name, 560, 1950, 1_795_327_229L),
-                "D8:3A:DD:00:00:01", -61, clock.nanos, 0L);
+                "D8:3A:DD:00:00:01", -61, scanNanos, 0L);
     }
 
     // ---------------------------------------------------------------- 시작·GPS_PENDING
@@ -210,7 +214,8 @@ public class FieldSessionEngineTest {
         FieldSessionEngine e = start();
         clock.advanceMs(10_000);
         FieldSessionEngine.Display d = e.tick();
-        assertEquals(60, d.hp);
+        assertEquals(75, d.hp);
+        assertEquals(75, d.maxHp);
         assertEquals(Long.valueOf(170_000L), d.remainingMs);
         assertFalse(d.validGps);
         assertNull(d.miningState);
@@ -264,30 +269,34 @@ public class FieldSessionEngineTest {
         e.onLocation(sample(35, 10, 1000));
         e.onActiveResponse(activeView("2026-11-22T06:00:00Z")); // f0: offset 0, age 1000
 
-        for (int t = 15; t <= 45; t += 15) {
+        for (int t = 15; t <= 60; t += 15) {
             clock.advanceMs(15_000);
             e.onLocation(sample(35, 10, 1000));
             if (t == 30) {
                 FieldSessionEngine.AdResult hit = e.onAdvertisement(ad("demo-sensor"));
                 assertEquals(ObservationOutcome.HitDecision.ACCEPTED, hit.hitDecision);
-                assertEquals(2, hit.bonusHit.getDamage());
+                assertEquals("ev-1", hit.strikeCue.getEventId()); // 연출만 재생하고 피해는 없다
+                assertEquals(45, e.tick().hp);                    // 75 − 30초 × 1.0
             }
             assertEquals(MiningEvaluation.State.MINING, e.tick().miningState);
         }
-        clock.advanceMs(12_999); // offset 57,999
+        assertEquals(75, e.tick().maxHp);
+        clock.advanceMs(14_999); // offset 74,999
         assertEquals(1, e.tick().hp);
         assertNull(e.getFreezeResult());
 
-        clock.advanceMs(1); // offset 58,000: HP 0 + 30초 + 적격 관측
+        clock.advanceMs(1); // offset 75,000: HP 0 + 30초 + 적격 관측
         FieldSessionEngine.Display d = e.tick();
         assertEquals(MiningEvaluation.State.CONDITION_MET, d.miningState);
         assertTrue(d.activityEnded);
         assertEquals(0, d.hp);
         FreezeResult f = e.getFreezeResult();
         assertEquals(FreezeResult.Status.FROZEN, f.getStatus());
-        assertTrue(f.getSubmissionJson().contains("\"conditionMetOffsetMs\":58000"));
+        assertTrue(f.getSubmissionJson().contains("\"conditionMetOffsetMs\":75000"));
         assertTrue(f.getSubmissionJson().contains("\"outcomeClaim\":\"OBSERVED_COMPLETE\""));
-        assertTrue(f.getSubmissionJson().contains("\"bonusHits\":[{\"eventId\":\"ev-1\",\"offsetMs\":30000}]"));
+        assertTrue(f.getSubmissionJson().contains("\"miningActiveMs\":75000"));
+        assertTrue(f.getSubmissionJson().contains("\"targetEventCount\":1"));
+        assertFalse("bonusHits는 완료 요청에서 없어졌다", f.getSubmissionJson().contains("bonusHits"));
 
         clock.advanceMs(1_000);
         assertNull("동결 뒤 광고는 받지 않는다", e.onAdvertisement(ad("demo-sensor")));
@@ -297,8 +306,8 @@ public class FieldSessionEngineTest {
         assertTrue(queue.entries("s1").get(0).isActiveQualifiedCandidate());
     }
 
-    @Test
-    public void advertisementAfterConditionBeforeTick_freezesFirstAndIsIgnored() {
+    /** 엄격 표본(d10·acc10)을 15초마다 0~60초 넣고, ACTIVE 75초 직전까지 진행한 엔진. Lv.1이라 GHOST 조건은 75초에 성립한다. */
+    FieldSessionEngine ghostReadyEngine() {
         FieldSessionEngine e = start();
         e.onLocation(sample(10, 10, 1000));
         e.onActiveResponse(activeView("2026-11-22T06:00:00Z"));
@@ -307,15 +316,41 @@ public class FieldSessionEngineTest {
             e.onLocation(sample(10, 10, 1000));
         }
         assertNull(e.getFreezeResult());
-        clock.advanceMs(15_000);
-        // offset 75,000: 엄격 75초·HP 0·30초 → GHOST 조건 성립. tick·위치보다 대상 광고가 먼저 들어온다
+        return e;
+    }
+
+    @Test
+    public void advertisementScannedAfterCondition_freezesGhostFirstAndIsIgnored() {
+        FieldSessionEngine e = ghostReadyEngine();
+        clock.advanceMs(15_500);
+        // offset 75,500: 75초에 GHOST 조건이 이미 성립했다. tick·위치보다 75.5초에 스캔한 대상 광고가 먼저 들어온다
         assertNull(e.onAdvertisement(ad("demo-sensor")));
         FreezeResult f = e.getFreezeResult();
         assertNotNull(f);
         assertEquals(FreezeResult.Status.FROZEN, f.getStatus());
         assertTrue(f.getSubmissionJson().contains("\"outcomeClaim\":\"NEGATIVE_COMPLETE\""));
         assertTrue(f.getSubmissionJson().contains("\"conditionMetOffsetMs\":75000"));
+        assertTrue(f.getSubmissionJson().contains("\"targetEventCount\":0"));
         assertTrue("조건 뒤 광고는 큐에 넣지 않는다", queue.entries("s1").isEmpty());
+    }
+
+    @Test
+    public void lateCallbackScannedAtConditionMillisecond_isReflectedBeforeFreeze() {
+        FieldSessionEngine e = ghostReadyEngine();
+        clock.advanceMs(15_000);
+        long scannedAt75000 = clock.nanos;
+        clock.advanceMs(500);
+        // 75초에 스캔했지만 콜백은 75.5초에 도착했다. 같은 밀리초 관측이므로 동결 전에 반영한다(API §6).
+        FieldSessionEngine.AdResult r = e.onAdvertisement(ad("demo-sensor", scannedAt75000));
+        assertNotNull(r);
+        assertEquals(ObservationOutcome.HitDecision.HP_ZERO, r.hitDecision); // HP 0이라 연출은 없다
+        FreezeResult f = e.getFreezeResult();
+        assertNotNull(f);
+        assertTrue("GHOST가 아니라 일반 완료", f.getSubmissionJson().contains("\"outcomeClaim\":\"OBSERVED_COMPLETE\""));
+        assertTrue(f.getSubmissionJson().contains("\"conditionMetOffsetMs\":75000"));
+        assertTrue(f.getSubmissionJson().contains("\"targetObserved\":true"));
+        assertEquals(1, queue.entries("s1").size());
+        assertTrue(e.isActivityEnded());
     }
 
     @Test
