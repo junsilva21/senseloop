@@ -228,9 +228,15 @@ FIX_AGE_MS = 30_000
 COLLECTION_SUCCESS_UNITS = 5_000_000
 MONSTER_CAPACITY = 20
 COMPLETION_COOLDOWN_MS = 6 * 60 * 60 * 1000
+GHOST_SCAN_REQUIRED_MS = 70_000
 
 
 def prepare_attempts(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS observations (
+        session_id TEXT NOT NULL, event_id TEXT NOT NULL, payload TEXT NOT NULL,
+        qualification TEXT, reason TEXT,
+        PRIMARY KEY (session_id, event_id)
+    )""")
     db.execute("""CREATE TABLE IF NOT EXISTS mission_monsters (
         session_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL UNIQUE,
         user_id TEXT NOT NULL, sensor_id TEXT NOT NULL,
@@ -607,11 +613,6 @@ def submit_observations(sessionId: str, body: ObservationBatch, credentials=Depe
         if row is None:
             return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
 
-        db.execute("""CREATE TABLE IF NOT EXISTS observations (
-            session_id TEXT NOT NULL, event_id TEXT NOT NULL, payload TEXT NOT NULL,
-            qualification TEXT, reason TEXT,
-            PRIMARY KEY (session_id, event_id)
-        )""")
         snapshot = json.loads(row["snapshot"])
         for event in body.events:
             key = (sessionId, event.eventId)
@@ -671,15 +672,15 @@ class CompletionSubmission(BaseModel):
     settingsVersion: str
     ruleVersion: str
     coreRuleVersion: str
-    outcomeClaim: Literal["OBSERVED_COMPLETE"]
+    outcomeClaim: Literal["OBSERVED_COMPLETE", "NEGATIVE_COMPLETE"]
     conditionMetOffsetMs: int = Field(ge=0)
     evidencePersistedOffsetMs: int = Field(ge=0)
     totalValidScanMs: int = Field(ge=0)
     qualifiedNegativeScanMs: int = Field(ge=0)
     miningActiveMs: int = Field(ge=0)
     finalHp: Literal[0]
-    targetObserved: Literal[True]
-    observedEventIds: list[str] = Field(min_length=1)
+    targetObserved: bool
+    observedEventIds: list[str]
     gpsIntervals: list[ScanInterval] = Field(min_length=1)
     gpsFixes: list[SubmissionFix] = Field(min_length=1)
     deviceEvents: list[ObservationDeviceEvent] = Field(min_length=1)
@@ -687,7 +688,7 @@ class CompletionSubmission(BaseModel):
     bonusHits: list[BonusHit] = Field(default_factory=list)
     activeAnchorAt: AwareDatetime
     preActiveTargetObserved: bool
-    activeQualifiedTargetObserved: Literal[True]
+    activeQualifiedTargetObserved: bool
     researchUploads: list[dict] = Field(default_factory=list)
 
 
@@ -726,6 +727,37 @@ def valid_completion_scan(body, settings):
     )
 
 
+def ghost_completion_error(body, stored, settings):
+    if (
+        "miningDamageUnitsPerMs" not in settings
+        or body.targetObserved
+        or body.preActiveTargetObserved
+        or body.activeQualifiedTargetObserved
+    ):
+        return "COMPLETION_EVIDENCE_INVALID"
+    for item in stored.values():
+        if item["qualification"] not in (
+            "PRE_ACTIVE_GHOST_EXCLUSION", "SESSION_ONLY", "ACTIVE_QUALIFIED",
+        ):
+            continue
+        event = json.loads(item["payload"])
+        if event["phase"] == "GPS_PENDING" or event["offsetMs"] <= body.observationManifest.sealedAtOffsetMs:
+            return "COMPLETION_EVIDENCE_INVALID"
+
+    fixes = {fix.fixId: fix for fix in body.gpsFixes}
+    strict_ms = sum(
+        interval.endOffsetMs - interval.startOffsetMs
+        for interval in body.gpsIntervals
+        if (fix := fixes[interval.fixId]).accuracyMeters <= 20
+        and fix.distanceMeters + fix.accuracyMeters <= 40
+    )
+    if body.qualifiedNegativeScanMs != strict_ms:
+        return "COMPLETION_EVIDENCE_INVALID"
+    if strict_ms < GHOST_SCAN_REQUIRED_MS:
+        return "CONDITIONS_NOT_MET"
+    return None
+
+
 def completion_error(db, row, body, received, settings):
     anchor = datetime.fromisoformat(row["gps_at"])
     active_ms = settings["activeLimitMs"]
@@ -743,9 +775,6 @@ def completion_error(db, row, body, received, settings):
     ):
         return "COMPLETION_EVIDENCE_INVALID"
 
-    # The observations table is created on first submission to the observation API.
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observations'").fetchone():
-        return "OBSERVATION_EVIDENCE_INCOMPLETE"
     rows = db.execute(
         "SELECT event_id, qualification, payload FROM observations WHERE session_id=? AND reason IS NULL",
         (row["session_id"],),
@@ -759,7 +788,19 @@ def completion_error(db, row, body, received, settings):
             event = json.loads(item["payload"])
             if event["offsetMs"] <= body.conditionMetOffsetMs:
                 eligible[item["event_id"]] = event
-    if not eligible or not eligible.keys() <= set(manifest.eventIds):
+    ghost = body.outcomeClaim == "NEGATIVE_COMPLETE"
+    if ghost:
+        if body.evidencePersistedOffsetMs > active_ms:
+            return "COMPLETION_EVIDENCE_INVALID"
+        reason = ghost_completion_error(body, stored, settings)
+        if reason:
+            return reason
+    elif (
+        not body.targetObserved
+        or not body.activeQualifiedTargetObserved
+        or not eligible
+        or not eligible.keys() <= set(manifest.eventIds)
+    ):
         return "COMPLETION_EVIDENCE_INVALID"
 
     damage_per_ms = settings.get("miningDamageUnitsPerMs")
@@ -857,7 +898,7 @@ def submit_completion(sessionId: str, body: CompletionSubmission, credentials=De
             return error(422, reason, "완료 근거를 확인하세요.")
 
         grants = []
-        if has_collection_success(db, row, body, snapshot):
+        if body.outcomeClaim == "OBSERVED_COMPLETE" and has_collection_success(db, row, body, snapshot):
             db.execute(
                 "INSERT INTO mission_collection_grants (session_id, user_id, amount_units) VALUES (?, ?, ?)",
                 (sessionId, account["user_id"], COLLECTION_SUCCESS_UNITS),
@@ -867,7 +908,7 @@ def submit_completion(sessionId: str, body: CompletionSubmission, credentials=De
         stored = now()
         # Demo missions have no temperature basis, so use the specified fallback.
         grade = snapshot["grade"]
-        element = "EARTH"
+        element = "GHOST" if body.outcomeClaim == "NEGATIVE_COMPLETE" else "EARTH"
         species_id = f"{grade.lower()}-{element.lower()}"
         instance_id = str(uuid4())
         cooldown_until = add_ms(stored, COMPLETION_COOLDOWN_MS)
