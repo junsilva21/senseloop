@@ -229,6 +229,7 @@ COLLECTION_SUCCESS_UNITS = 5_000_000
 MONSTER_CAPACITY = 20
 COMPLETION_COOLDOWN_MS = 6 * 60 * 60 * 1000
 GHOST_SCAN_REQUIRED_MS = 70_000
+OBSERVATION_RECONCILIATION_MS = 3_600_000
 
 
 def prepare_attempts(db):
@@ -260,8 +261,9 @@ def prepare_attempts(db):
         submission_deadline TEXT, snapshot TEXT NOT NULL, gps_request TEXT,
         UNIQUE(user_id, request_id)
     )""")
-    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_open_attempt_per_user
-        ON attempts(user_id) WHERE status IN ('GPS_PENDING','ACTIVE','SUBMISSION_GRACE')""")
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_open_or_pending_attempt_per_user
+        ON attempts(user_id)
+        WHERE status IN ('GPS_PENDING','ACTIVE','SUBMISSION_GRACE','COMPLETION_PENDING')""")
     db.execute("BEGIN IMMEDIATE")
 
 
@@ -276,11 +278,14 @@ def advance_attempts(db, stamp):
         WHERE status='ACTIVE' AND active_deadline < ?""", (stamp,))
     db.execute("""UPDATE attempts SET status='EXPIRED'
         WHERE status='SUBMISSION_GRACE' AND submission_deadline < ?""", (stamp,))
+    db.execute("""UPDATE attempts SET status='FAILED', reason='OBSERVATION_EVIDENCE_INCOMPLETE'
+        WHERE status='COMPLETION_PENDING'
+          AND json_extract(snapshot, '$.completion.reconciliationDeadlineAt') < ?""", (stamp,))
 
 
 def occupied_attempt(db, user_id):
     return db.execute("""SELECT session_id FROM attempts WHERE user_id=?
-        AND status IN ('GPS_PENDING','ACTIVE','SUBMISSION_GRACE')""", (user_id,)).fetchone()
+        AND status IN ('GPS_PENDING','ACTIVE','SUBMISSION_GRACE','COMPLETION_PENDING')""", (user_id,)).fetchone()
 
 
 def owned_monster_count(db, user_id):
@@ -328,6 +333,7 @@ def session_view(row, stamp):
         "activeDeadlineAt": row["active_deadline"], "submissionDeadlineAt": row["submission_deadline"],
         "receivedAt": completion.get("receivedAt"), "storedAt": completion.get("storedAt"),
         "verifiedAt": completion.get("verifiedAt"), "completedAt": completion.get("completedAt"),
+        "reconciliationDeadlineAt": completion.get("reconciliationDeadlineAt"),
         "reward": completion.get("reward") if row["status"] == "COMPLETED" else None,
         "researchUploads": [], "coreRuleVersion": row["core_version"],
         "serverNow": stamp, "sensorBinding": snapshot["sensorBinding"],
@@ -609,6 +615,7 @@ def submit_observations(sessionId: str, body: ObservationBatch, credentials=Depe
     results = []
     with closing(open_database()) as db, db:
         prepare_attempts(db)
+        advance_attempts(db, now())
         row = find_attempt(db, account["user_id"], sessionId)
         if row is None:
             return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
@@ -638,6 +645,8 @@ def submit_observations(sessionId: str, body: ObservationBatch, credentials=Depe
                 "eventId": event.eventId, "status": result,
                 "reasonCode": reason, "qualification": qualification,
             })
+        if row["status"] == "COMPLETION_PENDING":
+            reconcile_pending_completion(db, row)
     return {"results": results}
 
 
@@ -880,8 +889,14 @@ def submit_completion(sessionId: str, body: CompletionSubmission, credentials=De
         payload = body.model_dump(mode="json")
         existing = snapshot.get("completion")
         if existing:
-            if existing["submission"] != payload:
+            if (
+                existing["submission"] != payload
+                or existing.get("bonusHitsProvided", "bonusHits" in body.model_fields_set)
+                != ("bonusHits" in body.model_fields_set)
+            ):
                 return error(409, "IDEMPOTENCY_CONFLICT", "최초 완료 제출과 내용이 다릅니다.")
+            if row["status"] == "COMPLETION_PENDING":
+                return JSONResponse(status_code=202, content=session_view(row, now()))
             return session_view(row, now())
         if row["status"] not in ("ACTIVE", "SUBMISSION_GRACE"):
             return error(409, "SESSION_CLOSED", "완료 근거를 제출할 수 없는 세션입니다.")
@@ -894,50 +909,99 @@ def submit_completion(sessionId: str, body: CompletionSubmission, credentials=De
         ):
             return error(409, "CONFIG_VERSION_MISMATCH", "세션의 설정 버전과 다릅니다.")
         reason = completion_error(db, row, body, received, settings)
+        if reason == "OBSERVATION_EVIDENCE_INCOMPLETE":
+            stored = now()
+            snapshot["completion"] = {
+                "submission": payload, "receivedAt": received, "storedAt": stored,
+                "bonusHitsProvided": "bonusHits" in body.model_fields_set,
+                "reconciliationDeadlineAt": add_ms(stored, OBSERVATION_RECONCILIATION_MS),
+            }
+            db.execute(
+                "UPDATE attempts SET status='COMPLETION_PENDING', reason=?, snapshot=? WHERE session_id=?",
+                ("OBSERVATION_RECONCILIATION_PENDING", json.dumps(snapshot), sessionId),
+            )
+            pending = find_attempt(db, account["user_id"], sessionId)
+            return JSONResponse(status_code=202, content=session_view(pending, now()))
         if reason:
             return error(422, reason, "완료 근거를 확인하세요.")
 
-        grants = []
-        if body.outcomeClaim == "OBSERVED_COMPLETE" and has_collection_success(db, row, body, snapshot):
-            db.execute(
-                "INSERT INTO mission_collection_grants (session_id, user_id, amount_units) VALUES (?, ?, ?)",
-                (sessionId, account["user_id"], COLLECTION_SUCCESS_UNITS),
-            )
-            grants.append({"type": "COLLECTION_SUCCESS", "amountUnits": COLLECTION_SUCCESS_UNITS})
+        return finalize_completion(db, row, body, snapshot, payload, received, now())
 
-        stored = now()
-        # Demo missions have no temperature basis, so use the specified fallback.
-        grade = snapshot["grade"]
-        element = "GHOST" if body.outcomeClaim == "NEGATIVE_COMPLETE" else "EARTH"
-        species_id = f"{grade.lower()}-{element.lower()}"
-        instance_id = str(uuid4())
-        cooldown_until = add_ms(stored, COMPLETION_COOLDOWN_MS)
-        is_new = db.execute(
-            "SELECT 1 FROM mission_monsters WHERE user_id=? AND species_id=? LIMIT 1",
-            (account["user_id"], species_id),
-        ).fetchone() is None
+
+def reconcile_pending_completion(db, row):
+    snapshot = json.loads(row["snapshot"])
+    pending = snapshot["completion"]
+    stamp = now()
+    if stamp > pending["reconciliationDeadlineAt"]:
+        advance_attempts(db, stamp)
+        return
+
+    submitted = pending["submission"].copy()
+    if not pending["bonusHitsProvided"]:
+        submitted.pop("bonusHits", None)
+    body = CompletionSubmission.model_validate(submitted)
+    reason = completion_error(db, row, body, pending["receivedAt"], snapshot["settings"])
+    if reason == "OBSERVATION_EVIDENCE_INCOMPLETE":
+        return
+    if reason:
         db.execute(
-            """INSERT INTO mission_monsters (
-                session_id, instance_id, user_id, sensor_id, species_id, grade, element,
-                acquired_at, cooldown_until
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (sessionId, instance_id, account["user_id"], row["sensor_id"], species_id,
-             grade, element, stored, cooldown_until),
+            "UPDATE attempts SET status='FAILED', reason=? WHERE session_id=?",
+            (reason, row["session_id"]),
         )
-        snapshot["completion"] = {
-            "reward": {
-                "monster": {
-                    "instanceId": instance_id, "speciesId": species_id,
-                    "grade": grade, "element": element, "isNew": is_new,
-                },
-                "grants": grants,
-                "cooldownUntil": cooldown_until,
+        return
+
+    finalize_completion(db, row, body, snapshot, pending["submission"],
+                        pending["receivedAt"], pending["storedAt"])
+
+
+def finalize_completion(db, row, body, snapshot, payload, received, stored):
+    user_id = row["user_id"]
+    sessionId = row["session_id"]
+    grants = []
+    if body.outcomeClaim == "OBSERVED_COMPLETE" and has_collection_success(db, row, body, snapshot):
+        db.execute(
+            "INSERT INTO mission_collection_grants (session_id, user_id, amount_units) VALUES (?, ?, ?)",
+            (sessionId, user_id, COLLECTION_SUCCESS_UNITS),
+        )
+        grants.append({"type": "COLLECTION_SUCCESS", "amountUnits": COLLECTION_SUCCESS_UNITS})
+
+    completed = now()
+    # Demo missions have no temperature basis, so use the specified fallback.
+    grade = snapshot["grade"]
+    element = "GHOST" if body.outcomeClaim == "NEGATIVE_COMPLETE" else "EARTH"
+    species_id = f"{grade.lower()}-{element.lower()}"
+    instance_id = str(uuid4())
+    cooldown_until = add_ms(completed, COMPLETION_COOLDOWN_MS)
+    is_new = db.execute(
+        "SELECT 1 FROM mission_monsters WHERE user_id=? AND species_id=? LIMIT 1",
+        (user_id, species_id),
+    ).fetchone() is None
+    db.execute(
+        """INSERT INTO mission_monsters (
+            session_id, instance_id, user_id, sensor_id, species_id, grade, element,
+            acquired_at, cooldown_until
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (sessionId, instance_id, user_id, row["sensor_id"], species_id,
+         grade, element, completed, cooldown_until),
+    )
+    snapshot["completion"] = {
+        "reward": {
+            "monster": {
+                "instanceId": instance_id, "speciesId": species_id,
+                "grade": grade, "element": element, "isNew": is_new,
             },
-            "submission": payload, "receivedAt": received, "storedAt": stored,
-            "verifiedAt": stored, "completedAt": stored,
-        }
-        db.execute(
-            "UPDATE attempts SET status='COMPLETED', reason=NULL, snapshot=? WHERE session_id=?",
-            (json.dumps(snapshot), sessionId),
-        )
-        return session_view(find_attempt(db, account["user_id"], sessionId), now())
+            "grants": grants,
+            "cooldownUntil": cooldown_until,
+        },
+        "submission": payload, "receivedAt": received, "storedAt": stored,
+        "bonusHitsProvided": "bonusHits" in body.model_fields_set,
+        "verifiedAt": completed, "completedAt": completed,
+    }
+    db.execute(
+        "UPDATE attempts SET status='COMPLETED', reason=NULL, snapshot=? WHERE session_id=?",
+        (json.dumps(snapshot), sessionId),
+    )
+    return session_view(find_attempt(db, user_id, sessionId), now())
+
+
+
