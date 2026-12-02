@@ -144,12 +144,13 @@ def game(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
         current = now()
         advance_attempts(db, current)
         active = occupied_attempt(db, account["user_id"])
+        owned = owned_monster_count(db, account["user_id"])
         balance = db.execute(
             "SELECT COALESCE(SUM(amount_units), 0) FROM mission_collection_grants WHERE user_id=?",
             (account["user_id"],),
         ).fetchone()[0]
     return GameState(
-        balanceUnits=balance,
+        balanceUnits=balance, ownedCount=owned,
         userId=account["user_id"], lastSettledAt=account["created_at"], serverNow=current,
         activeSessionId=active["session_id"] if active else None,
         reservedCount=int(active is not None),
@@ -225,9 +226,19 @@ FIX_AGE_MS = 30_000
 
 
 COLLECTION_SUCCESS_UNITS = 5_000_000
+MONSTER_CAPACITY = 20
+COMPLETION_COOLDOWN_MS = 6 * 60 * 60 * 1000
 
 
 def prepare_attempts(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS mission_monsters (
+        session_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL UNIQUE,
+        user_id TEXT NOT NULL, sensor_id TEXT NOT NULL,
+        species_id TEXT NOT NULL, grade TEXT NOT NULL, element TEXT NOT NULL,
+        acquired_at TEXT NOT NULL, cooldown_until TEXT NOT NULL
+    )""")
+    db.execute("""CREATE INDEX IF NOT EXISTS mission_monsters_user_sensor
+        ON mission_monsters(user_id, sensor_id, cooldown_until)""")
     db.execute("""CREATE TABLE IF NOT EXISTS mission_collection_grants (
         session_id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
@@ -266,17 +277,35 @@ def occupied_attempt(db, user_id):
         AND status IN ('GPS_PENDING','ACTIVE','SUBMISSION_GRACE')""", (user_id,)).fetchone()
 
 
+def owned_monster_count(db, user_id):
+    return db.execute(
+        "SELECT COUNT(*) FROM mission_monsters WHERE user_id=?", (user_id,)
+    ).fetchone()[0]
+
+
 def apply_availability(db, item, user_id, stamp, occupied):
     if not item.eligible:
         return item
     last = db.execute("""SELECT MAX(gps_deadline) FROM attempts
         WHERE user_id=? AND sensor_id=? AND reason='GPS_EXPIRED'""",
         (user_id, item.sensorId)).fetchone()[0]
+    completed_until = db.execute(
+        "SELECT MAX(cooldown_until) FROM mission_monsters WHERE user_id=? AND sensor_id=?",
+        (user_id, item.sensorId),
+    ).fetchone()[0]
+    deadline = max(filter(None, (add_ms(last, 300_000) if last else None, completed_until)), default=None)
     remaining = 0
-    if last:
-        delta = datetime.fromisoformat(add_ms(last, 300_000)) - datetime.fromisoformat(stamp)
+    if deadline:
+        delta = datetime.fromisoformat(deadline) - datetime.fromisoformat(stamp)
         remaining = max(0, math.ceil(delta.total_seconds() * 1_000))
-    reason = "MISSION_COOLDOWN" if remaining else "SESSION_ALREADY_OCCUPIED" if occupied else None
+
+    reason = None
+    if remaining:
+        reason = "MISSION_COOLDOWN"
+    elif occupied:
+        reason = "SESSION_ALREADY_OCCUPIED"
+    elif owned_monster_count(db, user_id) >= MONSTER_CAPACITY:
+        reason = "MONSTER_CAPACITY_REACHED"
     return item.model_copy(update=dict(
         eligible=reason is None, unavailableReason=reason, cooldownRemainingMs=remaining,
     ))
@@ -510,7 +539,7 @@ def has_valid_general_measurement(event: Observation) -> bool:
 
     co2_ppm = int.from_bytes(service_data[:2], "little")
     temperature_hundredths = int.from_bytes(service_data[2:4], "little", signed=True)
-    return 400 <= co2_ppm <= 64_999 or -4_000 <= temperature_hundredths <= 8_500
+    return 400 <= co2_ppm <= 64_999 and -4_000 <= temperature_hundredths <= 8_500
 
 
 class ObservationBatch(BaseModel):
@@ -827,21 +856,42 @@ def submit_completion(sessionId: str, body: CompletionSubmission, credentials=De
         if reason:
             return error(422, reason, "완료 근거를 확인하세요.")
 
-        reward = None
+        grants = []
         if has_collection_success(db, row, body, snapshot):
             db.execute(
                 "INSERT INTO mission_collection_grants (session_id, user_id, amount_units) VALUES (?, ?, ?)",
                 (sessionId, account["user_id"], COLLECTION_SUCCESS_UNITS),
             )
-            reward = {
-                "monster": None,
-                "grants": [{"type": "COLLECTION_SUCCESS", "amountUnits": COLLECTION_SUCCESS_UNITS}],
-                "cooldownUntil": None,
-            }
+            grants.append({"type": "COLLECTION_SUCCESS", "amountUnits": COLLECTION_SUCCESS_UNITS})
 
         stored = now()
+        # Demo missions have no temperature basis, so use the specified fallback.
+        grade = snapshot["grade"]
+        element = "EARTH"
+        species_id = f"{grade.lower()}-{element.lower()}"
+        instance_id = str(uuid4())
+        cooldown_until = add_ms(stored, COMPLETION_COOLDOWN_MS)
+        is_new = db.execute(
+            "SELECT 1 FROM mission_monsters WHERE user_id=? AND species_id=? LIMIT 1",
+            (account["user_id"], species_id),
+        ).fetchone() is None
+        db.execute(
+            """INSERT INTO mission_monsters (
+                session_id, instance_id, user_id, sensor_id, species_id, grade, element,
+                acquired_at, cooldown_until
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (sessionId, instance_id, account["user_id"], row["sensor_id"], species_id,
+             grade, element, stored, cooldown_until),
+        )
         snapshot["completion"] = {
-            "reward": reward,
+            "reward": {
+                "monster": {
+                    "instanceId": instance_id, "speciesId": species_id,
+                    "grade": grade, "element": element, "isNew": is_new,
+                },
+                "grants": grants,
+                "cooldownUntil": cooldown_until,
+            },
             "submission": payload, "receivedAt": received, "storedAt": stored,
             "verifiedAt": stored, "completedAt": stored,
         }
