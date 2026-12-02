@@ -211,7 +211,8 @@ class GpsRequest(BaseModel):
     fixAgeMs: int = Field(ge=0)
 
 
-CORE_VERSION = "ghost-core-v1"
+CORE_VERSION = "ghost-core-v2"
+MINING_DAMAGE_UNITS_PER_MS = {1: 10, 2: 12, 3: 14}
 GPS_MS = 180_000
 ACTIVE_MS = 300_000
 GRACE_MS = 600_000
@@ -329,9 +330,9 @@ def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
             "settings": {"version": "cfg-1", "ruleVersion": "rule-1", "gpsDeadlineMs": GPS_MS,
                          "activeLimitMs": ACTIVE_MS, "submissionGraceMs": GRACE_MS,
                          "startRadiusMeters": 50, "startAccuracyMeters": 30,
-                         "maxFixAgeMs": FIX_AGE_MS, "minScanMs": 30_000, "initialHp": 60,
-                         "baseDamagePerSecond": 1, "minBonusHitIntervalMs": 5000,
-                         "pickaxeLevel": 1, "bonusHitDamage": 2},
+                         "maxFixAgeMs": FIX_AGE_MS, "minScanMs": 30_000, "initialHp": 75,
+                         "pickaxeLevel": 1,
+                         "miningDamageUnitsPerMs": MINING_DAMAGE_UNITS_PER_MS[1]},
         }
         db.execute("""INSERT INTO attempts (
             session_id,user_id,sensor_id,request_id,core_version,status,started_at,
@@ -585,7 +586,7 @@ class CompletionSubmission(BaseModel):
     gpsFixes: list[SubmissionFix] = Field(min_length=1)
     deviceEvents: list[ObservationDeviceEvent] = Field(min_length=1)
     observationManifest: ObservationManifest
-    bonusHits: list[BonusHit]
+    bonusHits: list[BonusHit] = Field(default_factory=list)
     activeAnchorAt: AwareDatetime
     preActiveTargetObserved: bool
     activeQualifiedTargetObserved: Literal[True]
@@ -612,7 +613,8 @@ def valid_completion_scan(body, settings):
 
     offsets = [event.offsetMs for event in body.deviceEvents]
     return (
-        end == body.conditionMetOffsetMs == body.totalValidScanMs == body.miningActiveMs
+        end == body.conditionMetOffsetMs == body.totalValidScanMs
+        and body.miningActiveMs <= end
         and end >= settings["minScanMs"]
         and offsets[0] == 0
         and offsets == sorted(set(offsets))
@@ -662,6 +664,20 @@ def completion_error(db, row, body, received, settings):
     if not eligible or not eligible.keys() <= set(manifest.eventIds):
         return "COMPLETION_EVIDENCE_INVALID"
 
+    damage_per_ms = settings.get("miningDamageUnitsPerMs")
+    if damage_per_ms is not None:
+        if "bonusHits" in body.model_fields_set:
+            return "COMPLETION_EVIDENCE_INVALID"
+        initial_hp_units = settings["initialHp"] * 10_000
+        required_mining_ms = (initial_hp_units + damage_per_ms - 1) // damage_per_ms
+        if body.miningActiveMs < required_mining_ms:
+            return "CONDITIONS_NOT_MET"
+        if body.miningActiveMs > required_mining_ms:
+            return "COMPLETION_EVIDENCE_INVALID"
+        return None
+
+    if "bonusHits" not in body.model_fields_set or body.miningActiveMs != body.totalValidScanMs:
+        return "COMPLETION_EVIDENCE_INVALID"
     seen = set()
     last_offset = -settings["minBonusHitIntervalMs"]
     for hit in body.bonusHits:
