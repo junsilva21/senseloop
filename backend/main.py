@@ -146,8 +146,11 @@ def game(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
         active = occupied_attempt(db, account["user_id"])
         owned = owned_monster_count(db, account["user_id"])
         balance = db.execute(
-            "SELECT COALESCE(SUM(amount_units), 0) FROM mission_collection_grants WHERE user_id=?",
-            (account["user_id"],),
+            """SELECT
+                COALESCE((SELECT SUM(amount_units) FROM mission_collection_grants WHERE user_id=?), 0)
+                + COALESCE((SELECT SUM(amount_units) FROM mission_field_gap_grants WHERE user_id=?), 0)
+            """,
+            (account["user_id"], account["user_id"]),
         ).fetchone()[0]
     return GameState(
         balanceUnits=balance, ownedCount=owned,
@@ -226,6 +229,10 @@ FIX_AGE_MS = 30_000
 
 
 COLLECTION_SUCCESS_UNITS = 5_000_000
+FIELD_GAP_POLICY_VERSION = "field-gap-v1"
+FIELD_GAP_POLICIES = {
+    "field-gap-v1": (timedelta(hours=48), (0, 25_000_000, 50_000_000, 80_000_000)),
+}
 MONSTER_CAPACITY = 20
 COMPLETION_COOLDOWN_MS = 6 * 60 * 60 * 1000
 GHOST_SCAN_REQUIRED_MS = 70_000
@@ -233,6 +240,12 @@ OBSERVATION_RECONCILIATION_MS = 3_600_000
 
 
 def prepare_attempts(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS mission_field_gap_grants (
+        session_id TEXT PRIMARY KEY, user_id TEXT NOT NULL,
+        amount_units INTEGER NOT NULL CHECK (amount_units > 0)
+    )""")
+    db.execute("""CREATE INDEX IF NOT EXISTS mission_field_gap_grants_user
+        ON mission_field_gap_grants(user_id)""")
     db.execute("""CREATE TABLE IF NOT EXISTS observations (
         session_id TEXT NOT NULL, event_id TEXT NOT NULL, payload TEXT NOT NULL,
         qualification TEXT, reason TEXT,
@@ -264,6 +277,8 @@ def prepare_attempts(db):
     db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_open_or_pending_attempt_per_user
         ON attempts(user_id)
         WHERE status IN ('GPS_PENDING','ACTIVE','SUBMISSION_GRACE','COMPLETION_PENDING')""")
+    db.execute("""CREATE INDEX IF NOT EXISTS completed_attempts_by_sensor
+        ON attempts(sensor_id) WHERE status='COMPLETED'""")
     db.execute("BEGIN IMMEDIATE")
 
 
@@ -381,6 +396,7 @@ def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
                 grade = "EPIC"
         snapshot = {
             "grade": grade, "recommendationScore": score,
+            "gapPolicyVersion": FIELD_GAP_POLICY_VERSION,
             "sensorBinding": {"labId": sensor.sensorId, "bleName": sensor.sensorId,
                               "packetType": "GENERAL", "latitude": sensor.latitude,
                               "longitude": sensor.longitude},
@@ -954,6 +970,21 @@ def reconcile_pending_completion(db, row):
                         pending["receivedAt"], pending["storedAt"])
 
 
+def field_gap_amount_units(db, sensor_id, completed, policy_version):
+    threshold, amounts = FIELD_GAP_POLICIES[policy_version]
+    prior = db.execute(
+        """SELECT MAX(json_extract(snapshot, '$.completion.completedAt'))
+           FROM attempts WHERE sensor_id=? AND status='COMPLETED'""",
+        (sensor_id,),
+    ).fetchone()[0]
+    if prior is None:
+        return amounts[-1]
+
+    gap = datetime.fromisoformat(completed) - datetime.fromisoformat(prior)
+    tier = max(0, min(len(amounts) - 1, gap // threshold))
+    return amounts[tier]
+
+
 def finalize_completion(db, row, body, snapshot, payload, received, stored):
     user_id = row["user_id"]
     sessionId = row["session_id"]
@@ -966,6 +997,16 @@ def finalize_completion(db, row, body, snapshot, payload, received, stored):
         grants.append({"type": "COLLECTION_SUCCESS", "amountUnits": COLLECTION_SUCCESS_UNITS})
 
     completed = now()
+    amount = field_gap_amount_units(
+        db, row["sensor_id"], completed, snapshot.get("gapPolicyVersion", "field-gap-v1")
+    )
+    if amount:
+        db.execute(
+            "INSERT INTO mission_field_gap_grants (session_id, user_id, amount_units) VALUES (?, ?, ?)",
+            (sessionId, user_id, amount),
+        )
+        grants.append({"type": "FIELD_GAP", "amountUnits": amount})
+
     # Demo missions have no temperature basis, so use the specified fallback.
     grade = snapshot["grade"]
     element = "GHOST" if body.outcomeClaim == "NEGATIVE_COMPLETE" else "EARTH"
