@@ -144,7 +144,12 @@ def game(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
         current = now()
         advance_attempts(db, current)
         active = occupied_attempt(db, account["user_id"])
+        balance = db.execute(
+            "SELECT COALESCE(SUM(amount_units), 0) FROM mission_collection_grants WHERE user_id=?",
+            (account["user_id"],),
+        ).fetchone()[0]
     return GameState(
+        balanceUnits=balance,
         userId=account["user_id"], lastSettledAt=account["created_at"], serverNow=current,
         activeSessionId=active["session_id"] if active else None,
         reservedCount=int(active is not None),
@@ -219,7 +224,17 @@ GRACE_MS = 600_000
 FIX_AGE_MS = 30_000
 
 
+COLLECTION_SUCCESS_UNITS = 5_000_000
+
+
 def prepare_attempts(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS mission_collection_grants (
+        session_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        amount_units INTEGER NOT NULL CHECK (amount_units > 0)
+    )""")
+    db.execute("""CREATE INDEX IF NOT EXISTS mission_collection_grants_user
+        ON mission_collection_grants(user_id)""")
     db.execute("""CREATE TABLE IF NOT EXISTS attempts (
         session_id TEXT PRIMARY KEY, user_id TEXT NOT NULL,
         sensor_id TEXT NOT NULL, request_id TEXT NOT NULL, core_version TEXT NOT NULL,
@@ -278,7 +293,8 @@ def session_view(row, stamp):
         "activeDeadlineAt": row["active_deadline"], "submissionDeadlineAt": row["submission_deadline"],
         "receivedAt": completion.get("receivedAt"), "storedAt": completion.get("storedAt"),
         "verifiedAt": completion.get("verifiedAt"), "completedAt": completion.get("completedAt"),
-        "reward": None, "researchUploads": [], "coreRuleVersion": row["core_version"],
+        "reward": completion.get("reward") if row["status"] == "COMPLETED" else None,
+        "researchUploads": [], "coreRuleVersion": row["core_version"],
         "serverNow": stamp, "sensorBinding": snapshot["sensorBinding"],
         "settings": snapshot["settings"],
     }
@@ -442,6 +458,59 @@ class Observation(BaseModel):
     advertisement: dict
     gpsFix: ObservationFix | None = None
     deviceEvent: ObservationDeviceEvent | None = None
+def general_service_data(event: Observation) -> bytes | None:
+    """GENERAL 광고에서 측정 시각이 일치하는 서비스 데이터 8바이트를 찾는다."""
+    from base64 import b64decode
+    from binascii import Error as Base64Error
+
+    advertisement = event.advertisement
+    raw_data = advertisement.get("rawData")
+    if advertisement.get("rawEncoding") != "BASE64" or not isinstance(raw_data, str):
+        return None
+
+    try:
+        raw = b64decode(raw_data, validate=True)
+    except (Base64Error, ValueError):
+        return None
+
+    offset = 0
+    service_data = None
+    while offset < len(raw):
+        length = raw[offset]
+        end = offset + 1 + length
+        if length == 0:
+            if any(raw[offset + 1:]):
+                return None
+            break
+        if end > len(raw):
+            return None
+
+        field = raw[offset + 1:end]
+        # 0x16은 16비트 Service Data, 0x181A는 리틀엔디언으로 1A 18.
+        if field.startswith(b"\x16\x1a\x18"):
+            if length != 11 or service_data is not None:
+                return None
+            service_data = field[3:]
+        offset = end
+
+    if service_data is None:
+        return None
+
+    epoch_seconds = int.from_bytes(service_data[4:8], "little", signed=True)
+    if epoch_seconds < 0 or event.measuredAt.timestamp() != epoch_seconds:
+        return None
+
+    return service_data
+
+
+def has_valid_general_measurement(event: Observation) -> bool:
+    service_data = general_service_data(event)
+    if service_data is None:
+        return False
+
+    co2_ppm = int.from_bytes(service_data[:2], "little")
+    temperature_hundredths = int.from_bytes(service_data[2:4], "little", signed=True)
+    return 400 <= co2_ppm <= 64_999 or -4_000 <= temperature_hundredths <= 8_500
 
 
 class ObservationBatch(BaseModel):
@@ -697,6 +766,32 @@ def completion_error(db, row, body, received, settings):
     return None
 
 
+def has_collection_success(db, row, body: CompletionSubmission, snapshot: dict) -> bool:
+    if snapshot["sensorBinding"]["packetType"] != "GENERAL":
+        return False
+
+    included_ids = set(body.observedEventIds)
+    observations = db.execute(
+        """SELECT event_id, payload
+           FROM observations
+           WHERE session_id=? AND qualification='ACTIVE_QUALIFIED' AND reason IS NULL""",
+        (row["session_id"],),
+    )
+    for observation in observations:
+        if observation["event_id"] not in included_ids:
+            continue
+        event = Observation.model_validate_json(observation["payload"])
+        if (
+            event.phase == "ACTIVE"
+            and event.targetObserved
+            and event.packetParsed
+            and event.offsetMs <= body.conditionMetOffsetMs
+            and has_valid_general_measurement(event)
+        ):
+            return True
+    return False
+
+
 @app.post("/api/v1/attempts/{sessionId}/submissions")
 def submit_completion(sessionId: str, body: CompletionSubmission, credentials=Depends(bearer)):
     received = now()
@@ -732,8 +827,21 @@ def submit_completion(sessionId: str, body: CompletionSubmission, credentials=De
         if reason:
             return error(422, reason, "완료 근거를 확인하세요.")
 
+        reward = None
+        if has_collection_success(db, row, body, snapshot):
+            db.execute(
+                "INSERT INTO mission_collection_grants (session_id, user_id, amount_units) VALUES (?, ?, ?)",
+                (sessionId, account["user_id"], COLLECTION_SUCCESS_UNITS),
+            )
+            reward = {
+                "monster": None,
+                "grants": [{"type": "COLLECTION_SUCCESS", "amountUnits": COLLECTION_SUCCESS_UNITS}],
+                "cooldownUntil": None,
+            }
+
         stored = now()
         snapshot["completion"] = {
+            "reward": reward,
             "submission": payload, "receivedAt": received, "storedAt": stored,
             "verifiedAt": stored, "completedAt": stored,
         }
