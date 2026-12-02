@@ -240,6 +240,11 @@ OBSERVATION_RECONCILIATION_MS = 3_600_000
 
 
 def prepare_attempts(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS attempt_cancellations (
+        user_id TEXT NOT NULL, request_id TEXT NOT NULL,
+        session_id TEXT NOT NULL, reason TEXT NOT NULL,
+        PRIMARY KEY (user_id, request_id)
+    )""")
     db.execute("""CREATE TABLE IF NOT EXISTS mission_field_gap_grants (
         session_id TEXT PRIMARY KEY, user_id TEXT NOT NULL,
         amount_units INTEGER NOT NULL CHECK (amount_units > 0)
@@ -1046,3 +1051,49 @@ def finalize_completion(db, row, body, snapshot, payload, received, stored):
 
 
 
+class CancelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    requestId: UUID
+    reasonCode: Literal["USER_CANCELLED"]
+
+
+@app.post("/api/v1/attempts/{sessionId}/cancel")
+def cancel_attempt(sessionId: str, body: CancelRequest, credentials=Depends(bearer)):
+    account = get_account(credentials)
+    if account is None:
+        return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
+
+    user_id = account["user_id"]
+    request_id = str(body.requestId)
+    with closing(open_database()) as db, db:
+        prepare_attempts(db)
+        stamp = now()
+        advance_attempts(db, stamp)
+        row = find_attempt(db, user_id, sessionId)
+        if row is None:
+            return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
+
+        previous = db.execute(
+            "SELECT session_id, reason FROM attempt_cancellations WHERE user_id=? AND request_id=?",
+            (user_id, request_id),
+        ).fetchone()
+        if previous:
+            if (previous["session_id"], previous["reason"]) != (sessionId, body.reasonCode):
+                return error(409, "IDEMPOTENCY_CONFLICT", "요청 ID의 내용이 달라졌습니다.")
+            return session_view(row, stamp)
+
+        if json.loads(row["snapshot"]).get("completion"):
+            return error(409, "COMPLETION_ALREADY_STORED", "이미 완료 근거가 저장됐습니다.")
+        if row["status"] not in ("GPS_PENDING", "ACTIVE", "SUBMISSION_GRACE"):
+            return error(409, "SESSION_CLOSED", "취소할 수 없는 세션입니다.")
+
+        db.execute(
+            "INSERT INTO attempt_cancellations (user_id, request_id, session_id, reason) VALUES (?, ?, ?, ?)",
+            (user_id, request_id, sessionId, body.reasonCode),
+        )
+        db.execute(
+            "UPDATE attempts SET status='CANCELLED', reason=? WHERE session_id=?",
+            (body.reasonCode, sessionId),
+        )
+        return session_view(find_attempt(db, user_id, sessionId), stamp)
