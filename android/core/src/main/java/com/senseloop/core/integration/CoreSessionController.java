@@ -1,0 +1,466 @@
+package com.senseloop.core.integration;
+
+import com.senseloop.core.ble.AdvertisementInput;
+import com.senseloop.core.ble.SensorTarget;
+import com.senseloop.core.integration.SessionStageMapper.Stage;
+import com.senseloop.core.integration.SessionStageMapper.Storage;
+import com.senseloop.core.integration.api.ApiResult;
+import com.senseloop.core.integration.api.CancelRequest;
+import com.senseloop.core.integration.api.CoreServerApi;
+import com.senseloop.core.integration.api.GameStateDto;
+import com.senseloop.core.integration.api.GpsAuthRequest;
+import com.senseloop.core.integration.api.SessionViewDto;
+import com.senseloop.core.integration.api.StartAttemptRequest;
+import com.senseloop.core.session.CoreRules;
+import com.senseloop.core.session.DeviceState;
+import com.senseloop.core.session.DistanceCalculator;
+import com.senseloop.core.session.LocationSample;
+import com.senseloop.core.session.MiningEvaluation;
+import com.senseloop.core.session.Phase;
+import com.senseloop.core.session.queue.EventResult;
+import com.senseloop.core.session.queue.ObservationBatch;
+import com.senseloop.core.session.queue.ObservationQueue;
+import com.senseloop.core.session.store.CompletionEvidenceStore;
+import com.senseloop.core.session.store.FreezeResult;
+import com.senseloop.core.session.store.StoredCompletion;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * UI 요청과 서버 응답, 현장 입력을 이어 주는 Core 흐름 관리자.
+ *
+ * 무엇인지: UiIntegrationContract의 Core 몫 이벤트(미션 시작, GPS 인증, 원세션 조회, 기존 근거 제출, 취소, 재실행 복원)를
+ *   처리하고, 그 결과를 Sink로 알린다. Android 어댑터(app 모듈)는 이 클래스를 감싸 UI 형식으로 바꾸기만 한다.
+ * 왜 순수 Java로 두는지: 시작 응답 유실·GPS 재전송·완료 제출 503·재실행 복원 같은 흐름을 가짜 서버로 JVM에서 시험하기 위해서다.
+ * 근거: Backend API v1.3 §1(멱등 키)·§3(activeSessionId=null의 뜻)·§4(시작·GPS·원세션 복구·상태별 복구)·§5(관측 큐)·§6(제출·503·취소),
+ *   F3 FR-63~68, docs/ANDROID_UI_INTEGRATION.md.
+ *
+ * 서버 시각: 응답의 serverNow마다 ServerTimeTracker를 갱신한다. 관측 큐의 Clock.nowTrustedEpochMs()는 이 값을 쓴다.
+ *
+ * 스레드: 모든 메서드를 한 작업 스레드에서 부른다. 서버 호출이 동기라서 UI 스레드에서 부르면 안 된다.
+ *   tick()은 0.5초 정도마다 부른다. 여기서 화면 값 갱신, GPS 인증 자동 전송, 완료 근거 제출, 관측 큐 전송, 재시도를 한다.
+ *
+ * 하지 않는 일(남은 작업): 비정상 종료 보고(/terminations), Research 큐(7단계), 진행 중 세션의 자동 채굴 재개(금지, FR-68).
+ */
+public final class CoreSessionController {
+
+    /** 결과를 받는 쪽. Android 어댑터가 UI 스레드로 넘긴다. */
+    public interface Sink {
+        /**
+         * 세션 단계를 화면에 적용한다. 단계는 서버 SessionView에서 정하고, Core 검증 상태(HP 0 확인 중)만 덧붙인다.
+         *
+         * @param stage          서버 단계. 단, 서버가 ACTIVE이고 이 단말의 Core가 HP 0을 확인 중이면 HP_ZERO_VERIFYING
+         * @param hasTimelyProof 이 단말에 정시 근거(FROZEN)가 있는가
+         * @param view           단계를 정한 서버 SessionView. SUBMISSION_UNCONFIRMED처럼 서버 응답이 없으면 null
+         * @param liveField      이 단말이 지금 이 세션의 현장 입력(BLE·GPS)을 받고 있는가. 재실행 복원·시작 실패·활동 종료 뒤에는
+         *                       false다. false인데 stage가 GPS_PENDING·ACTIVE이면 UI는 채굴·GPS 화면 대신 상태 조회 화면을 연다
+         */
+        void onSession(String sessionId, Stage stage, Storage storage, boolean hasTimelyProof, String reasonCode,
+                       SessionViewDto view, boolean liveField);
+
+        /** Core 계산 값(HP·남은 시간·GPS·관측 상태) */
+        void onMiningDisplay(String sessionId, FieldSessionEngine.Display display);
+
+        /** 시작 요청이 세션을 만들지 못했다. errorCode가 null이면 결과를 모른다(같은 requestId로 다시 보낼 수 있다) */
+        void onStartError(String errorCode);
+
+        /** COMPLETED의 실제 지급 결과. committedBalanceUnits는 GET /me/game의 잔액(조회 실패면 null) */
+        void onReward(SessionViewDto view, Long committedBalanceUnits);
+    }
+
+    /** 현장 입력(BLE 스캔·위치 구독)을 켜고 끄는 Android 쪽 기능 */
+    public interface FieldIo {
+        void startFieldInputs(SensorTarget target);
+
+        void stopFieldInputs();
+
+        DeviceState currentDeviceState();
+    }
+
+    /** 새 UUID(requestId·eventId) */
+    public interface Ids {
+        String newUuid();
+    }
+
+    /** 확실하지 않은 서버 결과 뒤 다시 시도하는 간격(§5·통합 FR-F15와 같은 값을 쓴다. 제출·GPS·취소에 쓰는 것은 Core 결정) */
+    static final long[] RETRY_DELAYS_MS = {5_000L, 30_000L, 120_000L, 300_000L};
+    /** GPS 인증을 422 뒤 새 표본으로 다시 보낼 때 최소 간격(Core 결정, 서버 요청 폭주 방지) */
+    static final long GPS_RETRY_MIN_INTERVAL_MS = 2_000L;
+
+    private final CoreServerApi api;
+    private final Sink sink;
+    private final FieldIo io;
+    private final Ids ids;
+    private final MonotonicClock clock;
+    private final CoreRules rules;
+    private final DistanceCalculator distance;
+    private final ObservationQueue queue;
+    private final CompletionEvidenceStore evidence;
+    private final PendingStartRegistry pendingStart;
+    private final OriginalSessionRegistry originals;
+    private final ServerTimeTracker serverTime;
+
+    private FieldSessionEngine engine;
+    /** 이 engine의 활동 종료(정지·조건 성립·300초)를 이미 처리했는가. 종료는 tick 밖(광고·위치 입력)에서도 일어난다 */
+    private boolean endHandled;
+    /** 이 engine의 마지막 tick에서 본 Core 로컬 진행 상태. GPS_PENDING이거나 아직 tick 전이면 null */
+    private MiningEvaluation.State lastMiningState;
+    /** 이 engine 세션의 HP 0 확인 화면을 이미 알렸는가(화면 전환은 한 번만 보낸다) */
+    private boolean hpZeroAnnounced;
+    /** 이 engine 세션에 대해 마지막으로 받은 서버 SessionView. HP 0 확인 화면을 알릴 때 마감 시각·저장 경계를 그대로 쓴다 */
+    private SessionViewDto lastEngineView;
+    private GpsAuthRequest gpsInFlight;
+    private long gpsNextAttemptMs;
+    private int gpsFailures;
+    private final Map<String, Retry> submissions = new HashMap<String, Retry>();
+    private final Map<String, CancelRequest> cancels = new HashMap<String, CancelRequest>();
+
+    private static final class Retry {
+        final String json;
+        int failures;
+        long nextAttemptMs;
+
+        Retry(String json) { this.json = json; }
+    }
+
+    public CoreSessionController(CoreServerApi api, Sink sink, FieldIo io, Ids ids, MonotonicClock clock,
+                                 CoreRules rules, DistanceCalculator distance, ObservationQueue queue,
+                                 CompletionEvidenceStore evidence, KeyValueStore keyValues,
+                                 ServerTimeTracker serverTime) {
+        if (api == null || sink == null || io == null || ids == null || clock == null || rules == null
+                || distance == null || queue == null || evidence == null || keyValues == null || serverTime == null) {
+            throw new IllegalArgumentException("필수 인자 누락");
+        }
+        this.api = api;
+        this.sink = sink;
+        this.io = io;
+        this.ids = ids;
+        this.clock = clock;
+        this.rules = rules;
+        this.distance = distance;
+        this.queue = queue;
+        this.evidence = evidence;
+        this.pendingStart = new PendingStartRegistry(keyValues);
+        this.originals = new OriginalSessionRegistry(keyValues);
+        this.serverTime = serverTime;
+    }
+
+    // ---------------------------------------------------------------- UI 이벤트
+
+    /**
+     * START_MISSION. 결과를 모르는 옛 시작 요청이 있으면 UI의 requestId 대신 옛 요청을 같은 본문으로 다시 보낸다.
+     * 진행 중인 현장 세션이 있으면 아무것도 하지 않는다(UI가 이미 시작 버튼을 막는다).
+     */
+    public void startMission(String sensorId, String uiRequestId) {
+        if (engine != null && !engine.isActivityEnded()) return;
+        StartAttemptRequest req = pendingStart.prepare(sensorId, uiRequestId, rules.getVersion());
+        ApiResult<SessionViewDto> r = api.startAttempt(req);
+        pendingStart.onResult(req, r);
+        if (r.isSuccess() && r.getBody() != null && r.getBody().sessionId != null) {
+            SessionViewDto view = r.getBody();
+            originals.add(view.sessionId); // 시작 승인 즉시 영속(§4 원세션 복구)
+            beginFieldSession(view);
+            return;
+        }
+        if (r.isOutcomeUnknown() || r.isSuccess()) {
+            sink.onStartError(null);
+            return;
+        }
+        sink.onStartError(r.getErrorCode());
+        if ("SESSION_ALREADY_OCCUPIED".equals(r.getErrorCode())) restore();
+    }
+
+    /** REQUEST_GPS_AUTH. 조건을 만족하는 표본이 있으면 바로 보낸다(tick에서도 자동으로 보낸다). */
+    public void requestGpsAuth() {
+        gpsNextAttemptMs = 0;
+        maybeSendGps(nowMs());
+    }
+
+    /** REFRESH_ORIGINAL_SESSION */
+    public void refresh(String sessionId) {
+        if (isBlank(sessionId)) return;
+        ApiResult<SessionViewDto> r = api.getAttempt(sessionId);
+        if (r.isSuccess() && r.getBody() != null) applyView(r.getBody());
+    }
+
+    /** SUBMIT_ORIGINAL_PROOF. 이 단말에 정시 근거(FROZEN)가 있을 때만 같은 JSON을 보낸다. 새 근거는 만들지 않는다. */
+    public void submitOriginal(String sessionId) {
+        if (isBlank(sessionId)) return;
+        StoredCompletion stored = evidence.load(sessionId);
+        if (stored == null || stored.getState() != StoredCompletion.State.FROZEN) return;
+        Retry retry = submissions.get(sessionId);
+        if (retry == null) {
+            retry = new Retry(stored.getSubmissionJson());
+            submissions.put(sessionId, retry);
+        }
+        retry.nextAttemptMs = 0;
+        sendSubmission(sessionId, retry, nowMs());
+    }
+
+    /** CANCEL_ORIGINAL_SESSION. 응답을 모르면 같은 requestId로 다시 보낸다. 결과는 서버 확정 상태로만 표시한다. */
+    public void cancel(String sessionId) {
+        if (isBlank(sessionId)) return;
+        CancelRequest req = cancels.get(sessionId);
+        if (req == null) {
+            req = new CancelRequest(ids.newUuid());
+            cancels.put(sessionId, req);
+        }
+        ApiResult<SessionViewDto> r = api.cancel(sessionId, req);
+        if (!r.isOutcomeUnknown()) cancels.remove(sessionId);
+        if (r.isSuccess() && r.getBody() != null) {
+            applyView(r.getBody());
+        } else {
+            refresh(sessionId); // 409 COMPLETION_ALREADY_STORED 등: 서버의 현재 상태를 보여 준다
+        }
+    }
+
+    /**
+     * RESTORE_SESSIONS (앱 재실행·SESSION_ALREADY_OCCUPIED).
+     * GET /me/game 뒤 로컬 미확인 ID와 activeSessionId를 중복 없이 각각 원세션 조회한다(§4).
+     * 진행 중 세션이어도 현장 입력을 다시 켜지 않는다(완료 조건 전 종료 뒤 자동 채굴 재개 금지, FR-68).
+     */
+    public void restore() {
+        ApiResult<GameStateDto> game = api.getGame();
+        if (!game.isSuccess() || game.getBody() == null) return; // 인증·통신 문제: 로컬 ID는 지우지 않는다
+        serverTime.update(game.getBody().serverNow);
+        if (engine != null) engine.onServerTime(game.getBody().serverNow);
+        for (String id : originals.sessionsToQuery(game.getBody().activeSessionId)) {
+            ApiResult<SessionViewDto> r = api.getAttempt(id);
+            if (!r.isSuccess() || r.getBody() == null) continue;
+            SessionViewDto view = r.getBody();
+            applyView(view);
+            queue.resume(id);
+            if (SessionStageMapper.acceptsFirstSubmission(view) && !submissions.containsKey(id)) {
+                StoredCompletion stored = evidence.load(id);
+                if (stored != null && stored.getState() == StoredCompletion.State.FROZEN) {
+                    Retry retry = new Retry(stored.getSubmissionJson());
+                    submissions.put(id, retry);
+                    sendSubmission(id, retry, nowMs());
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 현장 입력 (FieldIo가 부른다)
+
+    public void onLocation(LocationSample sample) {
+        if (engine != null) engine.onLocation(sample);
+    }
+
+    public FieldSessionEngine.AdResult onAdvertisement(AdvertisementInput input) {
+        return engine == null ? null : engine.onAdvertisement(input);
+    }
+
+    public void onDeviceState(DeviceState state) {
+        if (engine != null) engine.onDeviceState(state);
+    }
+
+    // ---------------------------------------------------------------- 주기 처리
+
+    /** 0.5초 정도마다 부른다. */
+    public void tick() {
+        long now = nowMs();
+        if (engine != null) {
+            FieldSessionEngine current = engine;
+            FieldSessionEngine.Display d = current.tick();
+            lastMiningState = d.miningState;
+            sink.onMiningDisplay(current.getSessionId(), d);
+            // HP 0이 되면 채굴 화면에 머물지 않고 검증 대기 화면으로 바꾼다(F2 FR-56, UI v1.8 HP_ZERO_VERIFYING).
+            // 조건 성립(CONDITION_MET)도 서버 판정 전이므로 같은 화면을 쓴다. 서버의 접수·저장·보상 상태가 오면 그 값이 우선한다(present).
+            if (!hpZeroAnnounced && isHpZeroState(d.miningState) && lastEngineView != null) {
+                hpZeroAnnounced = true;
+                present(lastEngineView, SessionStageMapper.stageOf(lastEngineView));
+            }
+            if (d.activityEnded && !endHandled) {
+                endHandled = true;
+                onActivityEnded(current);
+            }
+            maybeSendGps(now);
+        }
+        for (Map.Entry<String, Retry> e : new HashMap<String, Retry>(submissions).entrySet()) {
+            if (e.getValue().nextAttemptMs <= now) sendSubmission(e.getKey(), e.getValue(), now);
+        }
+        pumpObservations();
+    }
+
+    // ---------------------------------------------------------------- 조회
+
+    /** 진행 중인 현장 세션 ID. 없으면 null. */
+    public String getFieldSessionId() {
+        return engine == null || engine.isActivityEnded() ? null : engine.getSessionId();
+    }
+
+    /** 이 단말에 정시 근거가 있는가 */
+    public boolean hasTimelyProof(String sessionId) {
+        StoredCompletion stored = sessionId == null ? null : evidence.load(sessionId);
+        return stored != null && stored.getState() == StoredCompletion.State.FROZEN;
+    }
+
+    // ---------------------------------------------------------------- 내부
+
+    private void beginFieldSession(SessionViewDto view) {
+        try {
+            engine = FieldSessionEngine.start(view, clock, rules, distance, io.currentDeviceState(), queue, evidence,
+                    new FieldSessionEngine.EventIds() {
+                        @Override public String next() { return ids.newUuid(); }
+                    });
+        } catch (FieldSessionEngine.UnsupportedCoreRuleVersionException e) {
+            engine = null; // 원세션 조회만 한다(§4)
+        } catch (IllegalArgumentException e) {
+            engine = null; // 응답에 필요한 값이 없다. 세션은 서버 상태만 보여 준다
+        }
+        endHandled = false;
+        lastMiningState = null;
+        hpZeroAnnounced = false;
+        lastEngineView = null;
+        gpsInFlight = null;
+        gpsNextAttemptMs = 0;
+        gpsFailures = 0;
+        applyView(view);
+        if (engine != null) io.startFieldInputs(engine.getTarget());
+    }
+
+    private void maybeSendGps(long now) {
+        if (engine == null || engine.isActivityEnded() || engine.getPhase() != Phase.GPS_PENDING) {
+            return;
+        }
+        if (now < gpsNextAttemptMs) return;
+        GpsAuthRequest req = gpsInFlight != null ? gpsInFlight : engine.gpsAuthCandidate(ids.newUuid());
+        if (req == null) return;
+        gpsInFlight = req;
+        String sessionId = engine.getSessionId();
+        ApiResult<SessionViewDto> r = api.authenticateGps(sessionId, req);
+        if (r.isOutcomeUnknown()) {
+            gpsNextAttemptMs = now + delay(gpsFailures++); // 같은 requestId·같은 본문으로 다시 보낸다
+            return;
+        }
+        gpsInFlight = null;
+        gpsFailures = 0;
+        if (r.isSuccess() && r.getBody() != null) {
+            SessionViewDto view = r.getBody();
+            if ("ACTIVE".equals(view.status) && engine != null && sessionId.equals(engine.getSessionId())) {
+                engine.onActiveResponse(view);
+            }
+            applyView(view);
+            return;
+        }
+        gpsNextAttemptMs = now + GPS_RETRY_MIN_INTERVAL_MS;
+        if (!"GPS_FIX_INVALID".equals(r.getErrorCode())) refresh(sessionId); // 만료 등: 서버 상태를 따른다
+    }
+
+    private void onActivityEnded(FieldSessionEngine e) {
+        io.stopFieldInputs();
+        FreezeResult f = e.getFreezeResult();
+        if (f != null && f.isSubmittable()) {
+            Retry retry = new Retry(f.getSubmissionJson());
+            submissions.put(e.getSessionId(), retry);
+            sendSubmission(e.getSessionId(), retry, nowMs());
+        } else {
+            refresh(e.getSessionId()); // 정지·300초·LATE: 서버 판정(SUBMISSION_GRACE→EXPIRED 등)을 보여 준다
+        }
+    }
+
+    private void sendSubmission(String sessionId, Retry retry, long now) {
+        ApiResult<SessionViewDto> r = api.submitCompletion(sessionId, retry.json);
+        if (r.isSuccess() && r.getBody() != null) {
+            submissions.remove(sessionId);
+            applyView(r.getBody());
+            return;
+        }
+        if (r.isOutcomeUnknown()) {
+            // 503 SUBMISSION_UNCONFIRMED·응답 유실: 원세션을 먼저 조회하고, 아직 최초 수신 전이면 같은 본문을 다시 보낸다(§6)
+            retry.nextAttemptMs = now + delay(retry.failures++);
+            sink.onSession(sessionId, Stage.SUBMISSION_UNCONFIRMED, Storage.UNKNOWN, true, null, null,
+                    isLiveField(sessionId));
+            ApiResult<SessionViewDto> check = api.getAttempt(sessionId);
+            if (check.isSuccess() && check.getBody() != null && !SessionStageMapper.acceptsFirstSubmission(check.getBody())) {
+                submissions.remove(sessionId);
+                applyView(check.getBody());
+            }
+            return;
+        }
+        // 409 SESSION_CLOSED·COMPLETION_ALREADY_STORED 등 확정 응답: 같은 본문을 자동으로 다시 보내지 않는다
+        submissions.remove(sessionId);
+        refresh(sessionId);
+    }
+
+    private void applyView(SessionViewDto view) {
+        Stage stage = SessionStageMapper.stageOf(view);
+        if (stage == null || view.sessionId == null) return;
+        serverTime.update(view.serverNow);
+        if (isEngineSession(view.sessionId)) {
+            engine.onServerTime(view.serverNow);
+            lastEngineView = view;
+        }
+        present(view, stage);
+        if (!SessionStageMapper.isTerminal(stage)) return;
+        if (engine != null && view.sessionId.equals(engine.getSessionId())) {
+            if (!endHandled) io.stopFieldInputs();
+            engine = null;
+        }
+        submissions.remove(view.sessionId);
+        if (stage == Stage.COMPLETED && view.reward != null) {
+            ApiResult<GameStateDto> game = api.getGame();
+            Long balance = game.isSuccess() && game.getBody() != null ? game.getBody().balanceUnits : null;
+            sink.onReward(view, balance);
+        }
+        originals.remove(view.sessionId); // 최종 결과를 화면에 반영한 뒤에만 지운다(§4)
+    }
+
+    /**
+     * 서버 단계에 Core 검증 상태를 덧붙여 Sink로 보낸다. 서버 시각은 갱신하지 않는다(예전 SessionView를 다시 보일 때도 쓰기 때문).
+     * 서버가 ACTIVE일 때만 HP_ZERO_VERIFYING으로 바꾼다. 서버가 그보다 뒤 단계(RECEIVING·COMPLETION_PENDING·보상 등)를 주면 서버 값을 그대로 쓴다.
+     */
+    private void present(SessionViewDto view, Stage serverStage) {
+        if (serverStage == null || view.sessionId == null) return;
+        Stage shown = serverStage == Stage.ACTIVE && isLocalHpZero(view.sessionId) ? Stage.HP_ZERO_VERIFYING : serverStage;
+        Storage storage = SessionStageMapper.storageOf(view, submissions.containsKey(view.sessionId));
+        sink.onSession(view.sessionId, shown, storage, hasTimelyProof(view.sessionId), view.reasonCode, view,
+                isLiveField(view.sessionId));
+    }
+
+    private boolean isEngineSession(String sessionId) {
+        return engine != null && sessionId != null && sessionId.equals(engine.getSessionId());
+    }
+
+    /** 이 단말이 지금 이 세션의 현장 입력을 받고 있는가(엔진이 있고 활동이 끝나지 않았다) */
+    private boolean isLiveField(String sessionId) {
+        return isEngineSession(sessionId) && !engine.isActivityEnded();
+    }
+
+    /** 이 세션의 Core가 HP 0을 확인 중이거나 조건 성립 뒤 서버 판정을 기다리는가 */
+    private boolean isLocalHpZero(String sessionId) {
+        return isEngineSession(sessionId) && isHpZeroState(lastMiningState);
+    }
+
+    private static boolean isHpZeroState(MiningEvaluation.State s) {
+        return s == MiningEvaluation.State.HP_ZERO_VERIFYING || s == MiningEvaluation.State.CONDITION_MET;
+    }
+
+    private void pumpObservations() {
+        ObservationBatch batch = queue.poll();
+        if (batch == null) return;
+        ApiResult<List<EventResult>> r = api.postObservations(batch.getSessionId(), batch.getRequestJson());
+        if (r.isSuccess()) {
+            queue.onResults(batch, r.getBody());
+        } else if (r.getKind() == ApiResult.Kind.TRANSPORT_FAILURE) {
+            queue.onTransportFailure(batch);
+        } else {
+            queue.onHttpError(batch, r.getHttpStatus());
+        }
+    }
+
+    private long nowMs() {
+        return clock.elapsedRealtimeNanos() / 1_000_000L;
+    }
+
+    private static long delay(int failures) {
+        return RETRY_DELAYS_MS[Math.min(failures, RETRY_DELAYS_MS.length - 1)];
+    }
+
+    private static boolean isBlank(String s) {
+        return s == null || s.isEmpty();
+    }
+}
