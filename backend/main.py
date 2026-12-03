@@ -167,7 +167,22 @@ def game(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
 
 def demo_missions() -> list[MissionItem]:
     # Coordinates and eligibility below are synthetic local test fixtures.
+    try:
+        demo_lat = float(os.environ.get("SENSELOOP_SENSOR07_LAT", "nan"))
+        demo_lon = float(os.environ.get("SENSELOOP_SENSOR07_LON", "nan"))
+    except ValueError:
+        demo_lat = demo_lon = math.nan
+    demo_available = -90 <= demo_lat <= 90 and -180 <= demo_lon <= 180
+
     return [
+        MissionItem(
+            sensorId="sensor 07", locationName="opensrc1",
+            latitude=demo_lat if demo_available else None,
+            longitude=demo_lon if demo_available else None,
+            recommendationScore=None, eligible=demo_available,
+            unavailableReason=None if demo_available else "MISSION_UNAVAILABLE",
+            participationMode="MANUAL_ONLY" if demo_available else "UNAVAILABLE",
+        ),
         MissionItem(sensorId="sensor 10", locationName="샘플 C", latitude=36.63,
                     longitude=127.45, recommendationScore=140, eligible=True,
                     unavailableReason=None, participationMode="RECOMMENDED"),
@@ -404,11 +419,12 @@ def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
                 grade = "LEGEND"
             elif draw >= 850 - 2 * score:
                 grade = "EPIC"
+        opensrc = sensor.sensorId == "sensor 07"
         snapshot = {
             "grade": grade, "recommendationScore": score,
             "gapPolicyVersion": FIELD_GAP_POLICY_VERSION,
-            "sensorBinding": {"labId": sensor.sensorId, "bleName": sensor.sensorId,
-                              "packetType": "GENERAL", "latitude": sensor.latitude,
+            "sensorBinding": {"labId": sensor.sensorId, "bleName": "opensrc1" if opensrc else sensor.sensorId,
+                              "packetType": "OPENSRC" if opensrc else "GENERAL", "latitude": sensor.latitude,
                               "longitude": sensor.longitude},
             "settings": {"version": "cfg-1", "ruleVersion": "rule-1", "gpsDeadlineMs": GPS_MS,
                          "activeLimitMs": ACTIVE_MS, "submissionGraceMs": GRACE_MS,
@@ -525,8 +541,8 @@ class Observation(BaseModel):
     advertisement: dict
     gpsFix: ObservationFix | None = None
     deviceEvent: ObservationDeviceEvent | None = None
-def general_service_data(event: Observation) -> bytes | None:
-    """GENERAL 광고에서 측정 시각이 일치하는 서비스 데이터 8바이트를 찾는다."""
+def sensor_service_data(event: Observation) -> bytes | None:
+    """Extract the unique 0x181A Service Data from the raw advertisement."""
     from base64 import b64decode
     from binascii import Error as Base64Error
 
@@ -555,29 +571,35 @@ def general_service_data(event: Observation) -> bytes | None:
         field = raw[offset + 1:end]
         # 0x16은 16비트 Service Data, 0x181A는 리틀엔디언으로 1A 18.
         if field.startswith(b"\x16\x1a\x18"):
-            if length != 11 or service_data is not None:
+            if service_data is not None:
                 return None
             service_data = field[3:]
         offset = end
 
-    if service_data is None:
-        return None
-
-    epoch_seconds = int.from_bytes(service_data[4:8], "little", signed=True)
-    if epoch_seconds < 0 or event.measuredAt is None or event.measuredAt.timestamp() != epoch_seconds:
-        return None
-
     return service_data
 
 
-def has_valid_general_measurement(event: Observation) -> bool:
-    service_data = general_service_data(event)
-    if service_data is None:
+def has_valid_sensor_measurement(event: Observation, packet_type: str) -> bool:
+    data = sensor_service_data(event)
+    if data is None or event.measuredAt is None:
+        return False
+    if packet_type == "GENERAL" and len(data) == 8:
+        co2 = int.from_bytes(data[0:2], "little")
+        temperature = int.from_bytes(data[2:4], "little", signed=True)
+        epoch = int.from_bytes(data[4:8], "little", signed=True)
+    elif packet_type == "OPENSRC" and len(data) >= 13:
+        temperature = int.from_bytes(data[0:2], "little", signed=True)
+        co2 = int.from_bytes(data[7:9], "little")  # OPENSRC reports eCO2.
+        epoch = int.from_bytes(data[9:13], "little")
+    else:
         return False
 
-    co2_ppm = int.from_bytes(service_data[:2], "little")
-    temperature_hundredths = int.from_bytes(service_data[2:4], "little", signed=True)
-    return 400 <= co2_ppm <= 64_999 and -4_000 <= temperature_hundredths <= 8_500
+    return (
+        epoch >= 0
+        and event.measuredAt.timestamp() == epoch
+        and 400 <= co2 <= 64_999
+        and -4_000 <= temperature <= 8_500
+    )
 
 
 class ObservationBatch(BaseModel):
@@ -878,8 +900,7 @@ def completion_error(db, row, body, received, settings):
 
 
 def has_collection_success(db, row, body: CompletionSubmission, snapshot: dict) -> bool:
-    if snapshot["sensorBinding"]["packetType"] != "GENERAL":
-        return False
+    packet_type = snapshot["sensorBinding"]["packetType"]
 
     included_ids = set(body.observedEventIds)
     observations = db.execute(
@@ -897,7 +918,7 @@ def has_collection_success(db, row, body: CompletionSubmission, snapshot: dict) 
             and event.targetObserved
             and event.packetParsed
             and event.offsetMs <= body.conditionMetOffsetMs
-            and has_valid_general_measurement(event)
+            and has_valid_sensor_measurement(event, packet_type)
         ):
             return True
     return False
