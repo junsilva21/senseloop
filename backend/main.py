@@ -168,15 +168,15 @@ def game(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
 def demo_missions() -> list[MissionItem]:
     # Coordinates and eligibility below are synthetic local test fixtures.
     try:
-        demo_lat = float(os.environ.get("SENSELOOP_SENSOR07_LAT", "nan"))
-        demo_lon = float(os.environ.get("SENSELOOP_SENSOR07_LON", "nan"))
+        demo_lat = float(os.environ.get("SENSELOOP_SENSOR07_LAT", "36.628895"))
+        demo_lon = float(os.environ.get("SENSELOOP_SENSOR07_LON", "127.457839"))
     except ValueError:
         demo_lat = demo_lon = math.nan
     demo_available = -90 <= demo_lat <= 90 and -180 <= demo_lon <= 180
 
     return [
         MissionItem(
-            sensorId="sensor 07", locationName="opensrc1",
+            sensorId="sensor 07", locationName="도서관 뒷편(진로창업본부 입구)",
             latitude=demo_lat if demo_available else None,
             longitude=demo_lon if demo_available else None,
             recommendationScore=None, eligible=demo_available,
