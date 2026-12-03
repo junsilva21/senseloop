@@ -45,6 +45,18 @@ class DirectStatusTest(unittest.TestCase):
         self.assertIsNone(result.reason)
         self.assertIsNone(result.recheck_need)
 
+    def test_missing_direct_history_preserves_previous_reason(self):
+        result = evaluate_direct(
+            evaluated_at=NOW,
+            last_direct_at=None,
+            latest_available=True,
+            previous_reason=DirectReason.DELAYED,
+        )
+        self.assertTrue(result.latest_available)
+        self.assertEqual(DirectReason.DELAYED, result.reason)
+        self.assertEqual("MEDIUM", result.recheck_need)
+        self.assertIsNone(result.age)
+
     def test_fresh_direct_measurement_clears_stale_reason(self):
         result = evaluate_direct(
             evaluated_at=NOW,
