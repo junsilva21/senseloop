@@ -73,8 +73,13 @@ async def validation_error(request: Request, exc: RequestValidationError):
     return error(422, "VALIDATION_ERROR", "요청 형식이 올바르지 않습니다.")
 
 
+def truncate_to_milliseconds(stamp: datetime) -> datetime:
+    return stamp.replace(microsecond=stamp.microsecond // 1000 * 1000)
+
+
 def now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    # Keep the existing fixed-width SQLite format for timestamp ordering.
+    return truncate_to_milliseconds(datetime.now(timezone.utc)).isoformat(timespec="microseconds")
 
 
 def open_database():
@@ -508,7 +513,7 @@ class Observation(BaseModel):
     sensorId: str
     ruleVersion: str
     observedAt: AwareDatetime
-    measuredAt: AwareDatetime
+    measuredAt: AwareDatetime | None
     phase: Literal["ACTIVE", "GPS_PENDING"]
     phaseAnchorAt: AwareDatetime
     offsetMs: int = Field(ge=0)
@@ -559,7 +564,7 @@ def general_service_data(event: Observation) -> bytes | None:
         return None
 
     epoch_seconds = int.from_bytes(service_data[4:8], "little", signed=True)
-    if epoch_seconds < 0 or event.measuredAt.timestamp() != epoch_seconds:
+    if epoch_seconds < 0 or event.measuredAt is None or event.measuredAt.timestamp() != epoch_seconds:
         return None
 
     return service_data
@@ -592,13 +597,16 @@ def qualify_observation(event, row, snapshot, received):
     active = event.phase == "ACTIVE"
     anchor = row["gps_at"] if active else row["started_at"]
     deadline = row["active_deadline"] if active else row["gps_at"] or row["gps_deadline"]
-    if not anchor or not deadline or event.phaseAnchorAt != datetime.fromisoformat(anchor):
+    if not anchor or not deadline:
+        return None, "OBSERVATION_TIME_INVALID"
+    anchor_at = datetime.fromisoformat(anchor)
+    if truncate_to_milliseconds(event.phaseAnchorAt) != truncate_to_milliseconds(anchor_at):
         return None, "OBSERVATION_TIME_INVALID"
     elapsed_ms = (event.observedAt - event.phaseAnchorAt).total_seconds() * 1000
     if (
         abs(elapsed_ms - event.offsetMs) > 1
         or event.observedAt > min(received, datetime.fromisoformat(deadline))
-        or event.measuredAt > event.observedAt
+        or (event.measuredAt is not None and event.measuredAt > event.observedAt)
         or received - event.observedAt > timedelta(days=7)
     ):
         return None, "OBSERVATION_TIME_INVALID"
@@ -727,27 +735,30 @@ def valid_completion_scan(body, settings):
     if len(fixes) != len(body.gpsFixes):
         return False
     end = 0
+    total = 0
     for interval in body.gpsIntervals:
         fix = fixes.get(interval.fixId)
         if (
             fix is None
-            or interval.startOffsetMs != end
-            or not fix.sampledOffsetMs <= end < interval.endOffsetMs
+            or interval.startOffsetMs < end
+            or not fix.sampledOffsetMs <= interval.startOffsetMs < interval.endOffsetMs
+            or interval.endOffsetMs > body.conditionMetOffsetMs
             or fix.fixAgeMs + interval.endOffsetMs - fix.sampledOffsetMs > settings["maxFixAgeMs"]
             or fix.distanceMeters > settings["startRadiusMeters"]
             or fix.accuracyMeters > settings["startAccuracyMeters"]
         ):
             return False
+        total += interval.endOffsetMs - interval.startOffsetMs
         end = interval.endOffsetMs
 
     offsets = [event.offsetMs for event in body.deviceEvents]
     return (
-        end == body.conditionMetOffsetMs == body.totalValidScanMs
-        and body.miningActiveMs <= end
-        and end >= settings["minScanMs"]
+        total == body.totalValidScanMs
+        and body.miningActiveMs <= total
+        and total >= settings["minScanMs"]
         and offsets[0] == 0
         and offsets == sorted(set(offsets))
-        and offsets[-1] <= end
+        and offsets[-1] <= body.conditionMetOffsetMs
         and all(
             abs((event.observedAt - body.activeAnchorAt).total_seconds() * 1000 - event.offsetMs) <= 1
             and event.foreground and event.missionScreenActive and event.bluetoothEnabled
@@ -794,7 +805,7 @@ def completion_error(db, row, body, received, settings):
     elapsed_ms = (datetime.fromisoformat(received) - anchor).total_seconds() * 1000
     manifest = body.observationManifest
     if (
-        body.activeAnchorAt != anchor
+        truncate_to_milliseconds(body.activeAnchorAt) != truncate_to_milliseconds(anchor)
         or not body.conditionMetOffsetMs <= manifest.sealedAtOffsetMs <= body.evidencePersistedOffsetMs
         or body.conditionMetOffsetMs > active_ms
         or body.evidencePersistedOffsetMs > elapsed_ms
