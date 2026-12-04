@@ -38,7 +38,7 @@
 | `CANCEL_ORIGINAL_SESSION` | `POST /cancel`. 응답을 모르면 같은 requestId로 다시 보낸다. 화면은 서버가 확정한 상태만 보여 준다 | API §6 |
 | `RESTORE_SESSIONS` | `GET /me/game` 뒤 로컬 미확인 ID와 `activeSessionId`를 중복 없이 각각 조회한다. 서버가 아직 최초 수신 전이고 로컬 정시 근거가 있으면 같은 JSON을 제출한다. **채굴은 자동으로 다시 시작하지 않는다** | API §3·§4, F3 FR-68 |
 
-ACTIVE 중에는 광고마다 추가 타격을 판정하고 관측 A를 큐에 넣는다. 완료 조건이 성립하면 그 순간 완료 근거를 단말에 저장·동결한다. 그리고 스캔·위치를 끄고 제출한다. 503이나 응답 유실이면 원세션을 조회하고, 아직 최초 수신 전이면 같은 본문을 5초→30초→2분→5분 간격으로 다시 보낸다.
+ACTIVE 중에는 광고마다 타격 연출(피해 없음)을 판정하고 관측 A를 큐에 넣는다. 완료 조건이 성립하면 그 순간 완료 근거를 단말에 저장·동결한다. 그리고 스캔·위치를 끄고 제출한다. 503이나 응답 유실이면 원세션을 조회하고, 아직 최초 수신 전이면 같은 본문을 5초→30초→2분→5분 간격으로 다시 보낸다.
 
 화면에는 HP, 남은 시간, 일반 GPS 유효 여부, 대상 관측·파싱·측정 유효 여부만 보낸다. 엄격 GPS 수치와 GHOST 조건은 보내지 않는다(API §4, OP-12).
 
@@ -46,11 +46,51 @@ ACTIVE 중에는 광고마다 추가 타격을 판정하고 관측 A를 큐에 �
 
 | 리뷰 | 바뀐 동작 | 바뀐 곳 |
 |---|---|---|
-| HP 0 검증 전환 | Core가 HP 0을 확인 중이거나(`HP_ZERO_VERIFYING`) 조건 성립 뒤 서버 판정을 기다리면(`CONDITION_MET`), 같은 세션의 `SessionPresentation`을 `HP_ZERO_VERIFYING`으로 한 번 보낸다. 그래서 채굴 화면에 머물지 않고 검증 대기 화면이 열린다. 서버가 ACTIVE일 때만 이렇게 바꾸고, 서버가 접수·저장·보상 단계(RECEIVING·COMPLETION_PENDING 등)를 주면 서버 값을 그대로 쓴다. 정지·300초 초과로 활동이 끝나면 덧붙이지 않는다 | `CoreSessionController.present()`·`tick()` |
+| HP 0 검증 전환 | Core가 HP 0을 확인 중이면(`HP_ZERO_VERIFYING`) 같은 세션의 `SessionPresentation`을 `HP_ZERO_VERIFYING`으로 한 번 보낸다. 그래서 채굴 화면에 머물지 않고 검증 화면이 열린다. 서버가 ACTIVE일 때만 이렇게 바꾸고, 서버가 접수·저장·보상 단계(RECEIVING·COMPLETION_PENDING 등)를 주면 서버 값을 그대로 쓴다. 정지·300초 초과로 활동이 끝나면 덧붙이지 않는다. **조건 성립 뒤는 아래 "채굴 규칙 v2"에서 `EVIDENCE_SUBMITTING`으로 나눴다** | `CoreSessionController.present()`·`tick()` |
 | 재실행 복원 ACTIVE | `SessionPresentation.liveFieldSession`을 더했다. 이 단말이 지금 그 세션의 BLE·GPS 입력을 받을 때만 true다. 재실행 복원 조회, 지원하지 않는 규칙 버전, 활동 종료 뒤에는 false다. false인데 서버가 GPS_PENDING·ACTIVE면 `MainActivity`가 GPS·채굴 화면 대신 검증 화면을 "진행 중이던 미션 상태 확인"으로 연다(`UiSessionPolicy.needsLookupScreen`) | `Sink.onSession(…, liveField)`, `UiIntegrationContract`, `UiSessionPolicy`, `MainActivity` |
 | 잔액 조회 실패 | `RewardSummary.balanceConfirmed`를 더했다. `GET /me/game` 실패·타임아웃이면 false로 보내고, 보상 화면은 "잔액 미확인"을 표시한다. 서버가 실제로 준 0은 (0, true)다 | `CoreUiAdapter.onReward`, `UiIntegrationContract`, `MainActivity.bindReward` |
 
 `SessionPresentation`·`RewardSummary`의 기존 생성자는 그대로 두었다(기존 생성자는 `liveFieldSession=true`, `balanceConfirmed=true`). 그래서 다른 어댑터 코드는 고치지 않아도 컴파일된다.
+
+### 채굴 규칙 v2 (2026-12-01 확정 계약, 이슈 #3)
+
+근거: Backend API 명세서 v1.3(2026-12-01 수정) §2·§4·§6, 통합 FR-G10~G12·OP-12.
+
+| 항목 | 예전 | 지금 | 바뀐 곳 |
+|---|---|---|---|
+| 시작 HP | 60 | **75** | `MiningRules` |
+| 피해 | 1 HP/초 + BLE 추가 피해 2/4/5 | **곡괭이 DPS만**: Lv.1/2/3 = 10/12/14 HP단위/ms(1 HP = 10,000단위 → 1.0/1.2/1.4 HP/초) | `MiningRules`·`HpState`·`MiningSession.hpAt()` |
+| HP 식 | 60 − 기본 − 추가 | `max(0, 10000 × initialHp − miningActiveMs × miningDamageUnitsPerMs)`, `miningActiveMs = min(일반 유효시간, HP 0 경계)` | `MiningSession` |
+| HP 0 경계 | — | `(10000 × initialHp) ÷ DPS` 올림: 75000 / 62500 / 53572ms | `MiningRules.hpZeroMiningMs()` |
+| BLE 광고 | 추가 피해 | **타격 연출만**(HP > 0, ACTIVE 적격 파싱, 5초 간격). 완료 요청에 넣지 않는다 | `StrikeCue`(예전 `BonusHit` 삭제), `AdResult.strikeCue` |
+| GHOST 엄격 미관측 | 75초 | **70초** | `CoreRules.defaults()` |
+| coreRuleVersion | `ghost-core-v1` | **`ghost-core-v2`** (서버 신규 시작 버전과 같아야 한다. 다르면 409 `CONFIG_VERSION_MISMATCH`) | `CoreRules.DEFAULT_VERSION` |
+| settings 필드 | `baseDamagePerSecond`·`minBonusHitIntervalMs`·`bonusHitDamage` | `miningDamageUnitsPerMs`·`minBleAnimationIntervalMs` | `SettingsDto`, `FieldSessionEngine.start()` |
+| 완료 요청 | `bonusHits[]` 있음 | `bonusHits` 없음. `observationManifest.targetEventCount` 추가 | `CompletionSubmissionDto`·`SubmissionJson`·`ObservationManifestDto` |
+
+**같은 밀리초 규칙(API §6).** 첫 대상 관측이 GHOST 후보 시각과 같거나 이르면 GHOST가 아니다. 그 관측이 ACTIVE 적격이면 일반 완료 요건을 심사하고, 비적격뿐이면 새 적격 관측을 기다린다. 첫 관측이 GHOST 후보 시각보다 늦으면 GHOST가 그대로 먼저 성립한다(`MiningSession.candidate()`). 그리고 조건이 이미 성립한 뒤 도착한 광고라도 스캔 시각이 조건 성립 시각과 같거나 이르면, 동결 전에 먼저 반영한 뒤 다시 판정한다(`FieldSessionEngine.onAdvertisement()`). BLE 콜백이 스캔 시각보다 늦게 오는 경우를 위해서다.
+
+**동결 대기(PR #9 리뷰 P1-2).** 조건이 성립해도 바로 동결하지 않는다. 그 이유는 `tick()`·위치·기기 상태 입력이 늦은 BLE 콜백보다 먼저 처리되면, 바로 동결할 경우 같은 밀리초 관측이 버려지기 때문이다. 그래서 엔진은 조건 성립 시각 c에서 `BLE_CALLBACK_SETTLE_MS`(1000ms)가 지난 뒤 동결한다.
+- 기다리는 동안 스캔 시각이 c 이하인 광고는 반영하고 다시 판정한다. c보다 늦게 스캔한 광고는 받지 않는다(큐에도 넣지 않는다).
+- 위치·기기 상태 입력은 계속 기록한다. 이 입력들은 c 뒤의 일이라 판정 결과(`CONDITION_MET`)를 바꾸지 않는다.
+- 대기 상한: 동결 시각은 `300초 − FREEZE_SAFETY_MARGIN_MS`(299,000ms)를 넘지 않는다. c가 그보다 늦으면 기다리지 않는다. 기다리다가 근거 저장이 300초를 넘으면 LATE가 되기 때문이다.
+- `conditionMetOffsetMs`는 c 그대로이고, `evidencePersistedOffsetMs`만 대기한 만큼 늦어진다.
+- 화면: 대기 중에는 Core 전용 단계를 덧붙이지 않으므로 직전 화면이 최대 1초 유지된 뒤 `EVIDENCE_SUBMITTING`으로 바뀐다. HP 0과 동시에 조건이 성립하면 실루엣을 건너뛰는 규칙은 그대로다.
+- 남은 한계: 콜백이 1초보다 더 늦게 오면 여전히 버려진다. 1000ms는 명세에 없는 Core 내부 값이므로 현장 시험에서 콜백 지연(스캔 시각과 도착 시각의 차이)을 Log로 확인해야 한다.
+
+**HP 0 이후 화면 단계.** 서버가 ACTIVE인 동안 Core가 덧붙이는 단계를 둘로 나눴다.
+
+| Core 상태 | UI 단계 | 화면 |
+|---|---|---|
+| HP 0, 현장 조건 부족 | `HP_ZERO_VERIFYING` | 공통 실루엣·일반 안내만. 미관측 여부·엄격 GPS·진척도·남은 엄격 시간은 보내지 않는다(OP-12) |
+| 조건 성립 + 정시 근거 저장(FROZEN) | `EVIDENCE_SUBMITTING`(새 값) | 실루엣 없이 접수·검증·보상 대기. HP 0과 동시에 조건이 성립하면 `HP_ZERO_VERIFYING`을 거치지 않는다 |
+| 조건 성립했지만 근거 저장 실패(LATE 등) | 덧붙이지 않음 | 서버 단계를 따른다(liveField=false면 상태 조회 화면) |
+
+`EVIDENCE_SUBMITTING`은 서버 status가 아니다. 그래서 서버가 이 이름이나 `HP_ZERO_VERIFYING`을 보내면 `SessionStageMapper.stageOf()`가 무시한다. UI 쪽에는 `UiSessionPolicy.Stage`에 같은 이름을 더하고 제목·안내 문구만 넣었다(취소 불가, 화면은 VERIFY). 실루엣·달아나는 연출은 UI 담당 몫이다.
+
+**UI에서 함께 고친 것.** 실제 HP가 75인데 `MainActivity`가 HP를 60으로 잘라 표시했다. 그래서 `MiningPresentation.maxHp`로 최대값을 받아 텍스트·진행 막대·알 이미지 단계에 쓰게 했다. `screen_mining.xml`의 기본값도 75로 바꿨다.
+
+**UI 담당에게 남긴 것.** 상점 문구(`MainActivity` "BLE 추가 피해 … HP")와 `PickaxeSummary.bonusHitDamage`는 API의 `miningDamageUnitsPerMs`(1.0/1.2/1.4 HP/초 표시)로 바꿔야 한다. 공통 실루엣, 피해 없는 타격 연출, 달아나는 연출(실루엣을 보인 세션이 FAILED·CANCELLED·EXPIRED일 때)도 UI 담당 몫이다.
 
 ## 3. 권한 (Manifest)
 

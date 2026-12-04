@@ -9,7 +9,7 @@ public final class UiSessionPolicy {
     private UiSessionPolicy() { }
 
     public enum Stage {
-        GPS_PENDING, ACTIVE, HP_ZERO_VERIFYING, SUBMISSION_GRACE,
+        GPS_PENDING, ACTIVE, HP_ZERO_VERIFYING, EVIDENCE_SUBMITTING, SUBMISSION_GRACE,
         RECEIVING, COMPLETION_PENDING, OBSERVATION_RECONCILIATION_PENDING,
         REWARD_PENDING, SUBMISSION_UNCONFIRMED,
         COMPLETED, FAILED, CANCELLED, EXPIRED
@@ -97,6 +97,7 @@ public final class UiSessionPolicy {
             case GPS_PENDING: return "GPS 방문 인증 중";
             case ACTIVE: return "에그 채굴 진행 중";
             case HP_ZERO_VERIFYING: return "현장 검증 확인 중";
+            case EVIDENCE_SUBMITTING: return "현장 확인 완료 · 서버 접수 대기";
             case SUBMISSION_GRACE: return "기존 완료 근거 제출 대기";
             case RECEIVING: return "서버 접수 완료 · 저장 처리 중";
             case COMPLETION_PENDING: return "완료 근거 검증 중";
@@ -114,6 +115,7 @@ public final class UiSessionPolicy {
     public static String guidance(Stage s) {
         switch (s) {
             case HP_ZERO_VERIFYING: return "HP가 0이어도 아직 완료가 아닙니다. 같은 세션의 현장 검증을 확인합니다.";
+            case EVIDENCE_SUBMITTING: return "완료 근거를 이 기기에 저장했습니다. 서버 접수·검증·보상 결과를 기다립니다. 확정 전에는 몬스터를 표시하지 않습니다.";
             case SUBMISSION_GRACE: return "새 채굴·타격·스캔시간 누적 불가. 정시 보존한 기존 완료 근거만 제출할 수 있습니다.";
             case RECEIVING: return "최초 접수와 전체 영속 저장은 다릅니다. 제때 접수됐다면 저장 지연만으로 만료되지 않습니다.";
             case COMPLETION_PENDING: return "전체 영속 저장이 완료되어 취소할 수 없습니다. 서버 검증 결과를 조회하세요.";
