@@ -51,14 +51,31 @@ import java.util.Collections;
  *      대상 광고를 보면 pre_active 관측으로 기록하고 관측 큐에 넣는다(FR-96).
  *   3) onActiveResponse(): GPS 인증 성공 응답을 처음 적용하는 순간 ACTIVE 기준점·타임라인·MiningSession·CompletionFreezer를 만든다.
  *      같은 응답을 다시 받아도 기준점을 바꾸지 않는다(API v1.3 §5 "중복 응답으로 기준점을 재설정하지 않는다").
- *   4) ACTIVE: 광고마다 타격을 판정하고 관측 큐에 넣는다. tick()은 HP·남은 시간을 계산하고, CONDITION_MET이면 바로 완료 근거를
- *      동결한다. 그 뒤로는 광고·위치를 받지 않는다(새 활동은 조건 성립 시각에서 끝난다, FR-30).
+ *   4) ACTIVE: 광고마다 타격을 판정하고 관측 큐에 넣는다. tick()은 HP·남은 시간을 계산한다.
+ *      CONDITION_MET이 되면 BLE_CALLBACK_SETTLE_MS 동안 늦게 도착하는 콜백을 기다린 뒤 완료 근거를 동결한다.
+ *      기다리는 동안 스캔 시각이 조건 성립 시각 이하인 광고는 반영하고, 그보다 늦게 스캔한 광고는 받지 않는다.
+ *      동결한 뒤로는 광고·위치를 받지 않는다(새 활동은 조건 성립 시각에서 끝난다, FR-30).
  *
  * 하지 않는 일: 서버 호출, 스레드, 재실행 복원(완료 조건 전 종료 뒤에는 자동 채굴을 재개하지 않으므로 이 객체를 다시 만들지 않는다, F3 FR-68).
  *   Research 큐는 7단계라 아직 빈 목록을 넘긴다. 종료 보고(/terminations)도 아직 보내지 않는다.
  * 스레드: 한 스레드에서만 부른다(ObservationQueue와 같은 스레드).
  */
 public final class FieldSessionEngine {
+
+    /**
+     * 완료 조건이 성립한 뒤 근거를 동결하기 전에 기다리는 시간(ms).
+     * 무엇인지: BLE 콜백이 스캔 시각보다 늦게 Core 스레드에 도착할 수 있는 시간의 상한으로 잡은 값이다.
+     * 왜 필요한지: 명세(API v1.3 §6, 기능2 FR-11 4항)는 후보와 같은 밀리초까지의 관측을 반영한 뒤 동결하라고 정한다.
+     *   그런데 tick()·위치·기기 상태 입력이 늦은 콜백보다 먼저 처리되면, 바로 동결할 경우 그 관측이 버려진다(PR #9 리뷰 P1-2).
+     * 값: 스캔 설정이 reportDelay 0이라 콜백 지연은 보통 이보다 훨씬 짧다고 본다. 명세에 없는 Core 내부 값이며 현장 시험으로 확인해야 한다.
+     */
+    static final long BLE_CALLBACK_SETTLE_MS = 1_000L;
+
+    /**
+     * ACTIVE 한도(300초)보다 이만큼 앞선 시각부터는 기다리지 않고 동결한다.
+     * 기다리다가 근거 저장이 300초를 넘으면 정시 근거가 아니게 된다(LATE). tick 주기(0.5초)보다 길게 잡았다.
+     */
+    static final long FREEZE_SAFETY_MARGIN_MS = 1_000L;
 
     /** 세션 안에서 고유한 관측 eventId를 만든다. Android에서는 UUID.randomUUID().toString(). */
     public interface EventIds {
@@ -300,8 +317,24 @@ public final class FieldSessionEngine {
         String boot = clock.bootId();
         Long reflectAtOffset = null;
         if (activeTimeline != null) {
-            reflectAtOffset = sameOrEarlierThanCondition(input, now, boot);
-            if (reflectAtOffset == null && endIfConditionMet()) return null;
+            Long nowOffset = activeClock.offsetMs(now, boot);
+            if (nowOffset == null) {
+                activityEnded = true;
+                return null;
+            }
+            MiningEvaluation ev = mining.evaluate(nowOffset);
+            if (ev.isConditionMet()) {
+                // 조건은 성립했지만 아직 동결 전이다(늦은 콜백을 기다리는 중).
+                // 스캔 시각이 조건 성립 시각 이하인 광고만 반영한다. 그보다 늦게 스캔한 광고는 받지 않는다.
+                Long adAt = activeClock.offsetMs(input.getElapsedRealtimeNanos(), boot);
+                if (adAt == null || adAt > ev.getConditionMetOffsetMs()) {
+                    evaluateAndMaybeFreeze(nowOffset);
+                    return null;
+                }
+                reflectAtOffset = nowOffset;
+            } else if (endIfConditionMet()) {
+                return null; // 정지·300초 초과
+            }
         }
         BleObservation obs = AdvertisementProcessor.process(target, input, serverTime.estimateServerNowMs(now, boot));
         if (!obs.isTargetObserved()) return null;
@@ -317,7 +350,8 @@ public final class FieldSessionEngine {
         if (out == null || out.getContext() == null) return null;
         lastTargetObservation = obs;
         enqueue(eventId, obs, out.getContext());
-        // 조건 성립 시각까지의 관측을 반영했으니 바로 다시 판정해 동결한다. GHOST였다면 이 관측 때문에 제외될 수 있다.
+        // 조건 성립 시각까지의 관측을 반영했으니 다시 판정한다. GHOST였다면 이 관측 때문에 제외될 수 있다.
+        // 대기 시간이 끝났으면 여기서 동결하고, 아니면 다음 입력이나 tick()에서 동결한다.
         if (reflectAtOffset != null) evaluateAndMaybeFreeze(reflectAtOffset);
         return new AdResult(eventId, Phase.ACTIVE, out.getHitDecision(), out.getStrikeCue());
     }
@@ -345,7 +379,7 @@ public final class FieldSessionEngine {
     }
 
     /**
-     * 화면 갱신 주기(예: 0.5초)마다 부른다. ACTIVE에서 완료 조건이 성립했으면 이 안에서 완료 근거를 동결한다.
+     * 화면 갱신 주기(예: 0.5초)마다 부른다. ACTIVE에서 완료 조건이 성립하고 대기 시간(BLE_CALLBACK_SETTLE_MS)이 지났으면 이 안에서 완료 근거를 동결한다.
      * 동결 결과는 getFreezeResult()로 읽는다.
      */
     public Display tick() {
@@ -398,22 +432,19 @@ public final class FieldSessionEngine {
     }
 
     /**
-     * 완료 조건이 이미 성립했는데, 이 광고의 스캔 시각이 조건 성립 시각과 같거나 이른가.
-     * 그렇다면 동결 전에 이 관측을 먼저 반영해야 한다(API v1.3 §6 "분기 판정 전에 같은 밀리초의 대상 실관측까지 반영").
-     * BLE 콜백은 스캔 시각보다 늦게 도착할 수 있어서, 조건 성립 직후 도착한 광고가 실제로는 그 전에 관측된 것일 수 있다.
-     *
-     * @return 반영해야 하면 지금 오프셋(이 시각으로 다시 판정한다). 아니면 null
+     * 조건 성립 시각 c에 대해 동결할 시각.
+     * 보통은 c + BLE_CALLBACK_SETTLE_MS다. 다만 그 시각이 300초 한도에 너무 가까우면 한도 − 여유분에서 동결한다.
+     * c 자체가 이미 그보다 늦으면 기다리지 않는다(c에서 바로 동결).
      */
-    private Long sameOrEarlierThanCondition(AdvertisementInput input, long nowNanos, String boot) {
-        Long now = activeClock.offsetMs(nowNanos, boot);
-        Long adAt = activeClock.offsetMs(input.getElapsedRealtimeNanos(), boot);
-        if (now == null || adAt == null) return null;
-        MiningEvaluation ev = mining.evaluate(now);
-        if (!ev.isConditionMet() || adAt > ev.getConditionMetOffsetMs()) return null;
-        return now;
+    private long freezeDeadlineOffset(long conditionMetOffsetMs) {
+        long latestSafe = rules.getActiveLimitMs() - FREEZE_SAFETY_MARGIN_MS;
+        return Math.max(conditionMetOffsetMs, Math.min(conditionMetOffsetMs + BLE_CALLBACK_SETTLE_MS, latestSafe));
     }
 
-    /** 입력을 받기 전에 확인한다. 조건이 이미 성립했으면 먼저 동결하고, 그 입력은 받지 않는다. */
+    /**
+     * 입력을 받기 전에 확인한다. 동결 시각이 지났으면 먼저 동결하고, 그 입력은 받지 않는다.
+     * 조건이 성립했지만 아직 대기 중이면 false를 돌려준다. 그 입력은 조건 성립 뒤의 일이라 판정 결과를 바꾸지 않는다.
+     */
     private boolean endIfConditionMet() {
         Long offset = activeClock.offsetMs(clock.elapsedRealtimeNanos(), clock.bootId());
         if (offset == null) {
@@ -429,6 +460,8 @@ public final class FieldSessionEngine {
         lastEvaluation = ev;
         switch (ev.getState()) {
             case CONDITION_MET:
+                // 같은 밀리초 관측의 콜백이 아직 오지 않았을 수 있다. 대기 시간이 지나기 전에는 동결하지 않는다.
+                if (offset < freezeDeadlineOffset(ev.getConditionMetOffsetMs())) break;
                 activityEnded = true;
                 freezeResult = freezer.freeze(mining, queue.pendingPhaseEventIds(context.getSessionId()),
                         Collections.<ResearchUploadState>emptyList());

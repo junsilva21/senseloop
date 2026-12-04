@@ -294,6 +294,10 @@ public class CoreSessionControllerTest {
         server.attempt.add(ApiResult.success(200, view("ACTIVE"))); // 아직 최초 수신 전
         clock.advanceMs(15_000); // offset 75,000: HP 0과 동시에 일반 완료 조건 성립
         controller.tick();
+        assertEquals("늦은 BLE 콜백을 기다리는 동안은 동결·제출하지 않는다", 0, server.submitCalls.size());
+        assertEquals("기다리는 동안 현장 입력은 계속 받는다", 0, fieldStops);
+        clock.advanceMs(FieldSessionEngine.BLE_CALLBACK_SETTLE_MS); // offset 76,000: 대기 끝
+        controller.tick();
         assertEquals(1, server.submitCalls.size());
         assertEquals(1, fieldStops);
         Recorded beforeSubmit = sessions.get(sessions.size() - 2);
@@ -487,6 +491,9 @@ public class CoreSessionControllerTest {
         pending.receivedAt = "2026-11-22T06:01:21Z";
         pending.storedAt = "2026-11-22T06:01:21Z";
         server.submit.add(ApiResult.success(202, pending));
+        controller.tick();
+        assertEquals("늦은 BLE 콜백을 기다리는 동안은 제출하지 않는다", 0, server.submitCalls.size());
+        clock.advanceMs(FieldSessionEngine.BLE_CALLBACK_SETTLE_MS); // offset 81,000
         controller.tick();
         assertEquals(1, server.submitCalls.size());
         assertSame("근거를 저장한 뒤에는 실루엣이 아니라 제출 대기다", Stage.EVIDENCE_SUBMITTING,

@@ -288,11 +288,20 @@ public class FieldSessionEngineTest {
         clock.advanceMs(1); // offset 75,000: HP 0 + 30초 + 적격 관측
         FieldSessionEngine.Display d = e.tick();
         assertEquals(MiningEvaluation.State.CONDITION_MET, d.miningState);
-        assertTrue(d.activityEnded);
+        assertFalse("늦은 BLE 콜백을 기다리는 동안은 아직 끝나지 않았다", d.activityEnded);
         assertEquals(0, d.hp);
+        assertNull("대기 중에는 동결하지 않는다", e.getFreezeResult());
+
+        clock.advanceMs(FieldSessionEngine.BLE_CALLBACK_SETTLE_MS - 1); // offset 75,999
+        e.tick();
+        assertNull("75,999에도 아직 대기 중이다", e.getFreezeResult());
+        clock.advanceMs(1); // offset 76,000: 대기 끝
+        d = e.tick();
+        assertTrue(d.activityEnded);
         FreezeResult f = e.getFreezeResult();
         assertEquals(FreezeResult.Status.FROZEN, f.getStatus());
-        assertTrue(f.getSubmissionJson().contains("\"conditionMetOffsetMs\":75000"));
+        assertTrue("조건 성립 시각은 기다린 만큼 밀리지 않는다", f.getSubmissionJson().contains("\"conditionMetOffsetMs\":75000"));
+        assertTrue(f.getSubmissionJson().contains("\"evidencePersistedOffsetMs\":76000"));
         assertTrue(f.getSubmissionJson().contains("\"outcomeClaim\":\"OBSERVED_COMPLETE\""));
         assertTrue(f.getSubmissionJson().contains("\"miningActiveMs\":75000"));
         assertTrue(f.getSubmissionJson().contains("\"targetEventCount\":1"));
@@ -324,7 +333,10 @@ public class FieldSessionEngineTest {
         FieldSessionEngine e = ghostReadyEngine();
         clock.advanceMs(15_500);
         // offset 75,500: 75초에 GHOST 조건이 이미 성립했다. tick·위치보다 75.5초에 스캔한 대상 광고가 먼저 들어온다
-        assertNull(e.onAdvertisement(ad("demo-sensor")));
+        assertNull("조건 뒤에 스캔한 광고는 받지 않는다", e.onAdvertisement(ad("demo-sensor")));
+        assertNull("아직 대기 중이라 동결하지 않는다", e.getFreezeResult());
+        clock.advanceMs(500); // offset 76,000: 대기 끝
+        e.tick();
         FreezeResult f = e.getFreezeResult();
         assertNotNull(f);
         assertEquals(FreezeResult.Status.FROZEN, f.getStatus());
@@ -344,11 +356,76 @@ public class FieldSessionEngineTest {
         FieldSessionEngine.AdResult r = e.onAdvertisement(ad("demo-sensor", scannedAt75000));
         assertNotNull(r);
         assertEquals(ObservationOutcome.HitDecision.HP_ZERO, r.hitDecision); // HP 0이라 연출은 없다
+        clock.advanceMs(500); // offset 76,000: 대기 끝
+        e.tick();
+        assertObservedCompleteAt75000(e);
+    }
+
+    /**
+     * PR #9 리뷰 P1-2: 같은 밀리초 관측의 콜백보다 tick()이 먼저 실행돼도 일반 완료로 판정한다.
+     * 예전에는 tick()이 GHOST(NEGATIVE_COMPLETE)로 바로 동결해서, 뒤이어 도착한 콜백을 버렸다.
+     */
+    @Test
+    public void tickBeforeLateCallbackAtConditionMillisecond_stillReflectsIt() {
+        FieldSessionEngine e = ghostReadyEngine();
+        clock.advanceMs(15_000);
+        long scannedAt75000 = clock.nanos;
+        clock.advanceMs(500);
+        FieldSessionEngine.Display d = e.tick(); // offset 75,500: GHOST 조건은 성립했지만 콜백이 아직 안 왔다
+        assertEquals(MiningEvaluation.State.CONDITION_MET, d.miningState);
+        assertNull("대기 중에는 동결하지 않는다", e.getFreezeResult());
+        assertNotNull(e.onAdvertisement(ad("demo-sensor", scannedAt75000)));
+        clock.advanceMs(500); // offset 76,000
+        e.tick();
+        assertObservedCompleteAt75000(e);
+    }
+
+    /** 위치·기기 상태 입력이 늦은 콜백보다 먼저 와도 같다(예전에는 이 입력들도 바로 동결했다). */
+    @Test
+    public void locationAndDeviceStateBeforeLateCallback_stillReflectIt() {
+        FieldSessionEngine e = ghostReadyEngine();
+        clock.advanceMs(15_000);
+        long scannedAt75000 = clock.nanos;
+        clock.advanceMs(200);
+        assertNotNull("대기 중 위치 표본은 받는다", e.onLocation(sample(10, 10, 0)));
+        clock.advanceMs(100);
+        e.onDeviceState(new DeviceState(true, true, true, true, true, false)); // 스캔이 멈췄다(조건 성립 뒤의 일)
+        assertNull(e.getFreezeResult());
+        assertNotNull(e.onAdvertisement(ad("demo-sensor", scannedAt75000)));
+        clock.advanceMs(700); // offset 76,000
+        e.tick();
+        assertObservedCompleteAt75000(e);
+    }
+
+    /** 조건이 300초 한도 가까이에서 성립하면 기다리지 않고 동결한다. 기다리면 근거 저장이 300초를 넘어 LATE가 된다. */
+    @Test
+    public void conditionNearActiveLimit_freezesWithoutWaiting() {
+        FieldSessionEngine e = start();
+        e.onLocation(sample(35, 10, 1000)); // 일반만 만족(엄격 아님) → GHOST 후보가 생기지 않는다
+        e.onActiveResponse(activeView("2026-11-22T06:00:00Z"));
+        for (int t = 15; t <= 285; t += 15) {
+            clock.advanceMs(15_000);
+            e.onLocation(sample(35, 10, 1000));
+            e.tick();
+        }
+        clock.advanceMs(14_500); // offset 299,500: 첫 적격 관측 → 일반 완료 조건 성립
+        assertNotNull(e.onAdvertisement(ad("demo-sensor")));
+        e.tick();
+        FreezeResult f = e.getFreezeResult();
+        assertNotNull("한도 − 여유분(299,000)보다 늦게 성립했으니 바로 동결한다", f);
+        assertEquals(FreezeResult.Status.FROZEN, f.getStatus());
+        assertTrue(f.getSubmissionJson().contains("\"conditionMetOffsetMs\":299500"));
+        assertTrue(f.getSubmissionJson().contains("\"evidencePersistedOffsetMs\":299500"));
+    }
+
+    private void assertObservedCompleteAt75000(FieldSessionEngine e) {
         FreezeResult f = e.getFreezeResult();
         assertNotNull(f);
+        assertEquals(FreezeResult.Status.FROZEN, f.getStatus());
         assertTrue("GHOST가 아니라 일반 완료", f.getSubmissionJson().contains("\"outcomeClaim\":\"OBSERVED_COMPLETE\""));
         assertTrue(f.getSubmissionJson().contains("\"conditionMetOffsetMs\":75000"));
         assertTrue(f.getSubmissionJson().contains("\"targetObserved\":true"));
+        assertTrue(f.getSubmissionJson().contains("\"targetEventCount\":1"));
         assertEquals(1, queue.entries("s1").size());
         assertTrue(e.isActivityEnded());
     }

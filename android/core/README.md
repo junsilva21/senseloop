@@ -29,7 +29,7 @@
 | `PendingStartRegistry` | 결과를 모르는 시작 요청을 **보내기 전에** 저장한다. 응답이 유실되면 UI가 새 UUID를 줘도 원 requestId·같은 본문으로 다시 보낸다(§4 원세션 복구, TC-07) |
 | `OriginalSessionRegistry` | 최종 결과를 화면에 반영하기 전까지 원 sessionId를 남긴다. 재실행 때 `activeSessionId=null`이어도 로컬 ID를 조회한다(§3·§4, BT-02) |
 | `SessionStageMapper` | SessionView → UI 단계(`UiSessionPolicy.Stage`와 같은 이름)와 저장 경계 3값(UNKNOWN이면 취소 불가) |
-| `FieldSessionEngine` | 세션 하나의 현장 진행: GPS_PENDING 기준점 → GPS 인증 요청 후보 → ACTIVE 기준점 → 광고마다 타격·관측 큐 → 조건 성립 즉시 동결, 그 뒤 입력 차단 |
+| `FieldSessionEngine` | 세션 하나의 현장 진행: GPS_PENDING 기준점 → GPS 인증 요청 후보 → ACTIVE 기준점 → 광고마다 타격·관측 큐 → 조건 성립 뒤 늦은 BLE 콜백을 1초 기다려 동결(300초 한도 근처는 바로), 그 뒤 입력 차단 |
 | `CoreSessionController` | UI의 Core 이벤트 처리와 0.5초 주기 작업(화면 값, GPS 자동 인증, 완료 제출, 503 뒤 원세션 조회·같은 본문 재전송, 관측 큐 전송, 재실행 복원) |
 | `ServerTimeTracker` | 응답마다 받은 serverNow로 지금 서버 시각을 추정한다. 관측 큐의 7일 판정에 쓴다 |
 
