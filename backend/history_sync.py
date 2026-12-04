@@ -9,6 +9,8 @@ def sync_next_page(
     db_path: str | Path,
     window_key: str,
     fetch_page: Callable[[str | None], dict],
+    *,
+    store_assessments: Callable[[sqlite3.Connection, int, list[dict]], None] | None = None,
 ) -> str | None:
     """한 페이지를 저장하고 다음 커서를 반환한다. None이면 수집 완료다."""
     with closing(sqlite3.connect(db_path)) as db:
@@ -72,5 +74,8 @@ def sync_next_page(
                 """,
                 (window_key, page_number + 1, payload, next_cursor),
             )
+
+            if store_assessments is not None:
+                store_assessments(db, page_number + 1, rows)
 
         return next_cursor
