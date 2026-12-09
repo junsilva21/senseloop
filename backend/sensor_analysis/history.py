@@ -5,6 +5,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+import json
 import re
 from typing import Iterable, Mapping
 
@@ -14,6 +16,11 @@ OPENSRC = dict(zip(("opensrc1", "opensrc2", "opensrc3", "opensrc4", "opensrc5"),
 RULE_VERSION = "history-input-2026-11-24"
 UTC = timezone.utc
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def history_row_fingerprint(row: dict) -> str:
+    payload = json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return sha256(payload.encode("utf-8")).hexdigest()
 
 
 def canonical_sensor(name: object) -> str | None:

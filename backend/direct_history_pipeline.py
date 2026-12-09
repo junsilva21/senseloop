@@ -5,7 +5,6 @@ import sqlite3
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
-from hashlib import sha256
 from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
@@ -13,7 +12,7 @@ from urllib.error import HTTPError, URLError
 from direct_status import DirectReason, DirectStatus, evaluate_direct
 from history_client import HistoryClient, HistoryRetryLater
 from history_sync import sync_next_page
-from sensor_analysis.history import assess_history, canonical_sensor
+from sensor_analysis.history import assess_history, canonical_sensor, history_row_fingerprint
 
 
 KST = timezone(timedelta(hours=9))
@@ -61,13 +60,17 @@ def prepare_storage(db):
             gas TEXT NOT NULL,
             gas_kind TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS direct_history_failures (
+            window_key TEXT PRIMARY KEY,
+            failed_at TEXT NOT NULL,
+            error TEXT NOT NULL
+        );
     """)
 
 
 def first_assessment(db, row, window_key, page_number, row_index, evaluated_at):
     """Retain the decision made when identical raw data was first ingested."""
-    payload = json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    fingerprint = sha256(payload.encode("utf-8")).hexdigest()
+    fingerprint = history_row_fingerprint(row)
     saved = db.execute(
         "SELECT sensor, mode, measured_at, input_errors "
         "FROM direct_history_assessments WHERE fingerprint = ?",
@@ -181,8 +184,19 @@ def collect_direct_window(
         )
 
     def unavailable(message: str, retry_after_seconds: float | None = None):
+        failed_at = utc(clock())
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute(
+                """INSERT INTO direct_history_failures (window_key, failed_at, error)
+                   SELECT window_key, ?, ? FROM direct_history_windows
+                   WHERE window_key = ? AND checked_at IS NULL
+                   ON CONFLICT(window_key) DO UPDATE SET
+                       failed_at = excluded.failed_at, error = excluded.error
+                   WHERE excluded.failed_at >= direct_history_failures.failed_at""",
+                (failed_at.isoformat(), message, window_key),
+            )
         status = evaluate_direct(
-            evaluated_at=utc(clock()), last_direct_at=None,
+            evaluated_at=failed_at, last_direct_at=None,
             latest_available=False, previous_reason=previous_reason,
         )
         return DirectHistoryResult(
@@ -221,6 +235,7 @@ def collect_direct_window(
             "UPDATE direct_history_windows SET checked_at = ?, reason = ? WHERE window_key = ?",
             (checked_at.isoformat(), status.reason.value if status.reason is not None else None, window_key),
         )
+        db.execute("DELETE FROM direct_history_failures WHERE window_key = ?", (window_key,))
     return DirectHistoryResult(sensor_id, True, status, checked_at, measured_at)
 
 
