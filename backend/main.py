@@ -61,10 +61,10 @@ class MissionList(BaseModel):
     view: View
 
 
-def error(http_status: int, code: str, message: str) -> JSONResponse:
+def error(http_status: int, code: str, message: str, details: dict | None = None) -> JSONResponse:
     return JSONResponse(
         status_code=http_status,
-        content={"error": {"code": code, "message": message, "details": None}},
+        content={"error": {"code": code, "message": message, "details": details}},
     )
 
 
@@ -241,6 +241,7 @@ class GpsRequest(BaseModel):
 
 
 CORE_VERSION = "ghost-core-v2"
+MIN_BLE_ANIMATION_INTERVAL_MS = 5_000
 MINING_DAMAGE_UNITS_PER_MS = {1: 10, 2: 12, 3: 14}
 GPS_MS = 180_000
 ACTIVE_MS = 300_000
@@ -365,6 +366,9 @@ def apply_availability(db, item, user_id, stamp, occupied):
 def session_view(row, stamp):
     snapshot = json.loads(row["snapshot"])
     completion = snapshot.get("completion", {})
+    settings = snapshot["settings"]
+    if "miningDamageUnitsPerMs" in settings:
+        settings.setdefault("minBleAnimationIntervalMs", MIN_BLE_ANIMATION_INTERVAL_MS)
     return {
         "sessionId": row["session_id"], "sensorId": row["sensor_id"],
         "status": row["status"], "reasonCode": row["reason"],
@@ -377,7 +381,7 @@ def session_view(row, stamp):
         "reward": completion.get("reward") if row["status"] == "COMPLETED" else None,
         "researchUploads": [], "coreRuleVersion": row["core_version"],
         "serverNow": stamp, "sensorBinding": snapshot["sensorBinding"],
-        "settings": snapshot["settings"],
+        "settings": settings,
     }
 
 
@@ -407,9 +411,15 @@ def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
         sensor = next((s for s in demo_missions() if s.sensorId == body.sensorId), None)
         if not sensor or not sensor.eligible:
             return error(409, "MISSION_UNAVAILABLE", "미션을 시작할 수 없습니다.")
-        sensor = apply_availability(db, sensor, user_id, stamp, occupied_attempt(db, user_id))
+        occupied = occupied_attempt(db, user_id)
+        sensor = apply_availability(db, sensor, user_id, stamp, occupied)
         if not sensor.eligible:
-            return error(409, sensor.unavailableReason, "미션을 시작할 수 없습니다.")
+            details = (
+                {"sessionId": occupied["session_id"]}
+                if occupied is not None and sensor.unavailableReason == "SESSION_ALREADY_OCCUPIED"
+                else None
+            )
+            return error(409, sensor.unavailableReason, "미션을 시작할 수 없습니다.", details)
         session_id = str(uuid4())
         score = sensor.recommendationScore or 0
         draw = secrets.randbelow(1000)
@@ -431,7 +441,8 @@ def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
                          "startRadiusMeters": 50, "startAccuracyMeters": 30,
                          "maxFixAgeMs": FIX_AGE_MS, "minScanMs": 30_000, "initialHp": 75,
                          "pickaxeLevel": 1,
-                         "miningDamageUnitsPerMs": MINING_DAMAGE_UNITS_PER_MS[1]},
+                         "miningDamageUnitsPerMs": MINING_DAMAGE_UNITS_PER_MS[1],
+                         "minBleAnimationIntervalMs": MIN_BLE_ANIMATION_INTERVAL_MS},
         }
         db.execute("""INSERT INTO attempts (
             session_id,user_id,sensor_id,request_id,core_version,status,started_at,
