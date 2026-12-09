@@ -32,10 +32,11 @@ class SensorReadModelTest(unittest.TestCase):
         self.db = sqlite3.connect(self.path)
         self.addCleanup(self.db.close)
 
-    def collect(self, end, source, *, now=None):
+    def collect(self, end, source, *, now=None, start=None):
         return collect_direct_window(
             self.path, HistorySource(source), sensor=SENSOR,
-            start=end - timedelta(hours=1), end=end, clock=lambda: now or end,
+            start=start if start is not None else end - timedelta(hours=1),
+            end=end, clock=lambda: now or end,
         )
 
     def snapshot(self, now):
@@ -67,6 +68,25 @@ class SensorReadModelTest(unittest.TestCase):
         self.collect(NOW, [])
         self.collect(NOW - timedelta(days=1), TimeoutError(), now=NOW + timedelta(seconds=1))
         self.assertTrue(self.snapshot(NOW + timedelta(seconds=1)).latest_available)
+
+    def test_older_database_shows_restored_stale_reason_without_a_new_measurement(self):
+        measured = NOW - timedelta(seconds=1)
+        self.collect(NOW, [{"sensor": SENSOR, "mode": "direct", "timestamp": measured.timestamp(),
+                            "temp": 17, "co2": 500}])
+        later = NOW + timedelta(hours=1)
+        self.collect(later, [], start=NOW)
+        # An earlier version persisted a NULL reason for this empty completed window.
+        with self.db:
+            self.db.execute(
+                "UPDATE direct_history_windows SET reason=NULL WHERE end_at=?",
+                (later.isoformat(),),
+            )
+        snapshot = self.snapshot(later)
+        self.assertTrue(snapshot.latest_available)
+        self.assertFalse(snapshot.window_has_measurement)
+        self.assertEqual(measured, snapshot.last_direct_at)
+        self.assertEqual(DirectReason.STALE, snapshot.reason)
+        self.assertEqual("HIGH", snapshot.need_level)
 
     def test_sync_delay_does_not_turn_empty_history_into_a_fault(self):
         self.collect(NOW, [])

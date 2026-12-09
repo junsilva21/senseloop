@@ -61,7 +61,7 @@ def read_direct_snapshots(
 
     for sensor in ids:
         success = db.execute(
-            """SELECT last_direct_at, checked_at, reason, end_at
+            """SELECT last_direct_at, checked_at, reason, end_at, window_key
                FROM direct_history_windows
                WHERE sensor=? AND checked_at<=? AND end_at<=?
                ORDER BY end_at DESC, checked_at DESC, window_key DESC LIMIT 1""",
@@ -78,7 +78,7 @@ def read_direct_snapshots(
                 (sensor, as_of.isoformat(), as_of.isoformat()),
             ).fetchone()
 
-        confirmed = saved_result(sensor, success[:3]) if success is not None else None
+        confirmed = saved_result(db, sensor, success[4], success[:3]) if success is not None else None
         failure_is_latest = failed is not None and (
             success is None or (failed[2], failed[0]) > (success[3], success[1])
         )
@@ -114,7 +114,7 @@ def read_direct_snapshots(
             confirmed.checked_at if confirmed else None,
             datetime.fromisoformat(failed[0]) if failure_is_latest else None,
             unavailable_reason,
-            confirmed.last_direct_at is not None if confirmed else None,
+            success[0] is not None if success is not None else None,
         )
     return result
 

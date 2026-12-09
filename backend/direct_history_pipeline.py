@@ -45,6 +45,8 @@ def prepare_storage(db):
             checked_at TEXT,
             reason TEXT
         );
+        CREATE INDEX IF NOT EXISTS direct_history_windows_sensor_end
+            ON direct_history_windows (sensor, end_at);
         CREATE TABLE IF NOT EXISTS direct_history_assessments (
             fingerprint TEXT PRIMARY KEY,
             window_key TEXT NOT NULL,
@@ -100,13 +102,45 @@ def first_assessment(db, row, window_key, page_number, row_index, evaluated_at):
     return checked.sensor, checked.mode, measured_at, errors
 
 
-def saved_result(sensor, row):
-    measured, checked, reason = row
-    measured_at = datetime.fromisoformat(measured) if measured else None
-    checked_at = datetime.fromisoformat(checked)
-    age = max(timedelta(0), checked_at - measured_at) if measured_at is not None else None
-    status = DirectStatus(DirectReason(reason) if reason else None, True, age)
+def latest_contiguous_measurement(db, sensor, window_key, checked_at):
+    """Walk backward through completed coverage without crossing an unchecked interval."""
+    _, _, start, end = json.loads(window_key)
+    covered_from = datetime.fromisoformat(start)
+    latest = None
+    for prior_start, prior_end, measured in db.execute(
+        """SELECT json_extract(window_key, '$[2]'), end_at, last_direct_at
+           FROM direct_history_windows
+           WHERE sensor=? AND end_at<=? AND checked_at<=? AND window_key<>?
+           ORDER BY end_at DESC""",
+        (sensor, end, checked_at.isoformat(), window_key),
+    ):
+        prior_end = datetime.fromisoformat(prior_end)
+        if prior_end < covered_from or (latest is not None and prior_end <= latest):
+            break
+        covered_from = min(covered_from, datetime.fromisoformat(prior_start))
+        if measured is not None:
+            measured_at = datetime.fromisoformat(measured)
+            if latest is None or measured_at > latest:
+                latest = measured_at
+    return latest
+
+
+def completed_result(db, sensor, window_key, measured_at, checked_at, previous_reason):
+    if measured_at is None:
+        measured_at = latest_contiguous_measurement(db, sensor, window_key, checked_at)
+    status = evaluate_direct(
+        evaluated_at=checked_at, last_direct_at=measured_at,
+        latest_available=True, previous_reason=previous_reason,
+    )
     return DirectHistoryResult(sensor, True, status, checked_at, measured_at)
+
+
+def saved_result(db, sensor, window_key, row):
+    measured, checked, reason = row
+    return completed_result(
+        db, sensor, window_key, datetime.fromisoformat(measured) if measured else None,
+        datetime.fromisoformat(checked), DirectReason(reason) if reason else None,
+    )
 
 
 def collect_direct_window(
@@ -145,15 +179,15 @@ def collect_direct_window(
             (window_key,),
         ).fetchone()
         if finished is not None:
-            return saved_result(sensor_id, finished)
+            return saved_result(db, sensor_id, window_key, finished)
         previous = db.execute(
-            "SELECT last_direct_at, checked_at, reason FROM direct_history_windows "
+            "SELECT last_direct_at, checked_at, reason, window_key FROM direct_history_windows "
             "WHERE sensor = ? AND end_at <= ? AND checked_at IS NOT NULL "
-            "ORDER BY end_at DESC, checked_at DESC LIMIT 1",
+            "ORDER BY end_at DESC, checked_at DESC, window_key DESC LIMIT 1",
             (sensor_id, end_at),
         ).fetchone()
+        previous_result = saved_result(db, sensor_id, previous[3], previous[:3]) if previous else None
 
-    previous_result = saved_result(sensor_id, previous) if previous is not None else None
     previous_reason = previous_result.status.reason if previous_result is not None else None
 
     def fetch_page(cursor):
@@ -227,16 +261,14 @@ def collect_direct_window(
             (window_key,),
         ).fetchone()
         measured_at = datetime.fromisoformat(latest) if latest else None
-        status = evaluate_direct(
-            evaluated_at=checked_at, last_direct_at=measured_at,
-            latest_available=True, previous_reason=previous_reason,
-        )
+        result = completed_result(db, sensor_id, window_key, measured_at, checked_at, previous_reason)
+        reason = result.status.reason
         db.execute(
             "UPDATE direct_history_windows SET checked_at = ?, reason = ? WHERE window_key = ?",
-            (checked_at.isoformat(), status.reason.value if status.reason is not None else None, window_key),
+            (checked_at.isoformat(), reason.value if reason is not None else None, window_key),
         )
         db.execute("DELETE FROM direct_history_failures WHERE window_key = ?", (window_key,))
-    return DirectHistoryResult(sensor_id, True, status, checked_at, measured_at)
+    return result
 
 
 def main() -> int:
