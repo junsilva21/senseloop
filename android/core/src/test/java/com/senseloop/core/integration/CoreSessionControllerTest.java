@@ -29,6 +29,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -121,6 +123,23 @@ public class CoreSessionControllerTest {
     }
 
     CoreSessionController newController() {
+        return newController(new Executor() {
+            @Override public void execute(Runnable r) { r.run(); }
+        });
+    }
+
+    /** 관측 전송을 바로 실행하지 않고 쌓아 두는 sender. runAll()을 불러야 HTTP 요청이 실제로 실행된다. */
+    static final class HeldSender implements Executor {
+        final List<Runnable> held = new ArrayList<Runnable>();
+        @Override public void execute(Runnable r) { held.add(r); }
+        void runAll() {
+            List<Runnable> now = new ArrayList<Runnable>(held);
+            held.clear();
+            for (Runnable r : now) r.run();
+        }
+    }
+
+    CoreSessionController newController(Executor observationSender) {
         return new CoreSessionController(server, new CoreSessionController.Sink() {
             @Override public void onSession(String id, Stage stage, Storage storage, boolean proof, String reason,
                                             SessionViewDto view, boolean live) {
@@ -135,7 +154,8 @@ public class CoreSessionControllerTest {
             @Override public DeviceState currentDeviceState() { return DeviceState.allOk(); }
         }, new CoreSessionController.Ids() {
             @Override public String newUuid() { return "u" + (++uuid); }
-        }, clock, CoreRules.defaults(), FieldSessionEngineTest.LAT_DIFF_METERS, queue, evidence, kv, tracker);
+        }, clock, CoreRules.defaults(), FieldSessionEngineTest.LAT_DIFF_METERS, queue, evidence, kv, tracker,
+                observationSender);
     }
 
     static SessionViewDto view(String status) {
@@ -293,6 +313,87 @@ public class CoreSessionControllerTest {
     }
 
     // ---------------------------------------------------------------- 완료 제출
+
+    /**
+     * PR #11 리뷰 P1: 관측 요청이 느려도 tick이 막히지 않아야 한다.
+     * 관측 요청이 끝나지 않은 채로 완료 조건이 성립해도, 근거는 대기 시간(1초) 뒤 tick에서 바로 동결·제출된다.
+     */
+    @Test
+    public void slowObservationRequest_doesNotDelayEvidenceFreeze() {
+        HeldSender sender = new HeldSender();
+        controller = newController(sender);
+        startAndActivate();
+        for (int t = 15; t <= 60; t += 15) {
+            clock.advanceMs(15_000);
+            controller.onLocation(fix(35));
+            if (t == 30) controller.onAdvertisement(ad());
+            controller.tick();
+        }
+        assertEquals("관측 요청은 전송 스레드에 넘겼고 아직 실행되지 않았다", 1, sender.held.size());
+        assertEquals(0, server.observationCalls.size());
+        assertEquals(QueuedObservation.State.PENDING, queue.entries("s1").get(0).getState());
+
+        server.submit.add(ApiResult.success(202, view("COMPLETION_PENDING")));
+        clock.advanceMs(15_000); // offset 75,000: 조건 성립
+        controller.tick();
+        clock.advanceMs(FieldSessionEngine.BLE_CALLBACK_SETTLE_MS); // offset 76,000
+        controller.tick();
+        assertEquals("관측 응답을 기다리는 중에도 근거를 동결·제출한다", 1, server.submitCalls.size());
+        assertTrue(server.submitCalls.get(0).contains("\"evidencePersistedOffsetMs\":76000"));
+        assertEquals("응답을 기다리는 묶음이 있으면 새 관측 요청을 만들지 않는다", 1, sender.held.size());
+
+        sender.runAll();                 // 전송 스레드가 요청을 끝냈다
+        assertEquals(QueuedObservation.State.PENDING, queue.entries("s1").get(0).getState());
+        controller.tick();               // 결과는 Core 스레드의 다음 tick에서 큐에 반영한다
+        assertEquals(1, server.observationCalls.size());
+        assertEquals(QueuedObservation.State.CONFIRMED, queue.entries("s1").get(0).getState());
+    }
+
+    @Test
+    public void closeWithRequestInFlight_letsNextControllerResend() {
+        HeldSender sender = new HeldSender();
+        controller = newController(sender);
+        startAndActivate();
+        clock.advanceMs(15_000);
+        controller.onLocation(fix(35));
+        controller.onAdvertisement(ad());
+        controller.tick();
+        assertEquals(1, sender.held.size());
+        assertNull("응답을 기다리는 동안 큐는 새 묶음을 만들지 않는다", queue.poll());
+
+        controller.close(); // 화면 재생성 등으로 어댑터를 바꾼다. 큐는 그대로 쓴다
+        controller = newController();
+        clock.advanceMs(60_000);
+        controller.tick();
+        assertEquals("다음 컨트롤러가 같은 사건을 다시 보낸다", 1, server.observationCalls.size());
+        assertEquals(QueuedObservation.State.CONFIRMED, queue.entries("s1").get(0).getState());
+        sender.runAll(); // 버린 컨트롤러의 늦은 결과는 큐에 반영되지 않는다
+        controller.tick();
+        assertEquals(QueuedObservation.State.CONFIRMED, queue.entries("s1").get(0).getState());
+    }
+
+    @Test
+    public void observationSenderFailure_releasesBatchForRetry() {
+        final int[] calls = {0};
+        controller = newController(new Executor() {
+            @Override public void execute(Runnable r) {
+                if (calls[0]++ == 0) throw new RejectedExecutionException("sender stopped");
+                r.run();
+            }
+        });
+        startAndActivate();
+        clock.advanceMs(15_000);
+        controller.onLocation(fix(35));
+        controller.onAdvertisement(ad());
+        controller.tick();
+        assertEquals("거절된 묶음은 전송 실패로 돌려 큐가 멈추지 않는다", 0, server.observationCalls.size());
+        assertEquals(1, queue.entries("s1").get(0).getFailedAttempts());
+        clock.advanceMs(60_000);
+        controller.onLocation(fix(35));
+        controller.tick();
+        assertEquals("재시도 간격 뒤 다시 보낸다", 1, server.observationCalls.size());
+        assertEquals(QueuedObservation.State.CONFIRMED, queue.entries("s1").get(0).getState());
+    }
 
     @Test
     public void completion_submits503ThenSameJsonThenReward() {

@@ -27,6 +27,9 @@ import com.senseloop.core.session.store.StoredCompletion;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * UI 요청과 서버 응답, 현장 입력을 이어 주는 Core 흐름 관리자.
@@ -102,6 +105,10 @@ public final class CoreSessionController {
     private final PendingStartRegistry pendingStart;
     private final OriginalSessionRegistry originals;
     private final ServerTimeTracker serverTime;
+    /** 관측 A 전송(postObservations)을 실행하는 곳. Android에서는 별도 스레드다. 기본값은 호출한 스레드에서 바로 실행한다 */
+    private final Executor observationSender;
+    /** 전송 스레드가 끝낸 관측 요청의 결과. Core 스레드가 다음 tick에서 꺼내 큐에 반영한다 */
+    private final ConcurrentLinkedQueue<SentBatch> sentBatches = new ConcurrentLinkedQueue<SentBatch>();
 
     private FieldSessionEngine engine;
     /** 이 engine의 활동 종료(정지·조건 성립·300초)를 이미 처리했는가. 종료는 tick 밖(광고·위치 입력)에서도 일어난다 */
@@ -118,6 +125,20 @@ public final class CoreSessionController {
     private final Map<String, Retry> submissions = new HashMap<String, Retry>();
     private final Map<String, CancelRequest> cancels = new HashMap<String, CancelRequest>();
 
+    private static final class SentBatch {
+        final ObservationBatch batch;
+        final ApiResult<List<EventResult>> result;
+
+        SentBatch(ObservationBatch batch, ApiResult<List<EventResult>> result) {
+            this.batch = batch;
+            this.result = result;
+        }
+    }
+
+    private static final Executor RUN_IN_CALLER = new Executor() {
+        @Override public void execute(Runnable r) { r.run(); }
+    };
+
     private static final class Retry {
         final String json;
         int failures;
@@ -130,10 +151,23 @@ public final class CoreSessionController {
                                  CoreRules rules, DistanceCalculator distance, ObservationQueue queue,
                                  CompletionEvidenceStore evidence, KeyValueStore keyValues,
                                  ServerTimeTracker serverTime) {
+        this(api, sink, io, ids, clock, rules, distance, queue, evidence, keyValues, serverTime, RUN_IN_CALLER);
+    }
+
+    /**
+     * @param observationSender 관측 A 요청을 실행할 곳. 관측 전송이 느려도 tick·BLE 입력·완료 근거 동결이 밀리지 않도록
+     *                          Android에서는 별도 스레드를 넘긴다(PR #11 리뷰 P1). 큐 갱신은 언제나 Core 스레드에서 한다.
+     */
+    public CoreSessionController(CoreServerApi api, Sink sink, FieldIo io, Ids ids, MonotonicClock clock,
+                                 CoreRules rules, DistanceCalculator distance, ObservationQueue queue,
+                                 CompletionEvidenceStore evidence, KeyValueStore keyValues,
+                                 ServerTimeTracker serverTime, Executor observationSender) {
         if (api == null || sink == null || io == null || ids == null || clock == null || rules == null
-                || distance == null || queue == null || evidence == null || keyValues == null || serverTime == null) {
+                || distance == null || queue == null || evidence == null || keyValues == null || serverTime == null
+                || observationSender == null) {
             throw new IllegalArgumentException("필수 인자 누락");
         }
+        this.observationSender = observationSender;
         this.api = api;
         this.sink = sink;
         this.io = io;
@@ -459,16 +493,52 @@ public final class CoreSessionController {
         }
     }
 
+    /**
+     * 관측 A를 보낸다. HTTP 요청은 observationSender에서 실행하고, 결과는 sentBatches를 거쳐 Core 스레드에서 큐에 반영한다.
+     * 큐는 응답을 기다리는 묶음이 있으면 다음 묶음을 만들지 않는다(poll이 null). 그래서 동시에 나가는 관측 요청은 하나뿐이다.
+     */
     private void pumpObservations() {
-        ObservationBatch batch = queue.poll();
+        applySentBatches();
+        final ObservationBatch batch = queue.poll();
         if (batch == null) return;
-        ApiResult<List<EventResult>> r = api.postObservations(batch.getSessionId(), batch.getRequestJson());
-        if (r.isSuccess()) {
-            queue.onResults(batch, r.getBody());
-        } else if (r.getKind() == ApiResult.Kind.TRANSPORT_FAILURE) {
-            queue.onTransportFailure(batch);
-        } else {
-            queue.onHttpError(batch, r.getHttpStatus());
+        try {
+            observationSender.execute(new Runnable() {
+                @Override public void run() {
+                    ApiResult<List<EventResult>> r;
+                    try {
+                        r = api.postObservations(batch.getSessionId(), batch.getRequestJson());
+                    } catch (RuntimeException e) {
+                        r = ApiResult.transportFailure(); // 결과가 오지 않으면 큐가 이 묶음을 영영 기다리게 된다
+                    }
+                    sentBatches.add(new SentBatch(batch, r));
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            sentBatches.add(new SentBatch(batch, ApiResult.<List<EventResult>>transportFailure()));
+        }
+        applySentBatches(); // 바로 실행하는 sender(테스트 기본값)면 이 tick에서 결과를 반영한다
+    }
+
+    /**
+     * 이 컨트롤러를 버리기 전에 Core 스레드에서 부른다. 이미 끝난 관측 요청 결과는 반영하고,
+     * 아직 응답을 기다리는 묶음은 결과를 모르는 실패로 돌린다. 그래야 같은 큐를 쓰는 다음 컨트롤러가 다시 보낼 수 있다.
+     */
+    public void close() {
+        applySentBatches();
+        queue.releaseInFlight();
+    }
+
+    private void applySentBatches() {
+        SentBatch sent;
+        while ((sent = sentBatches.poll()) != null) {
+            ApiResult<List<EventResult>> r = sent.result;
+            if (r.isSuccess()) {
+                queue.onResults(sent.batch, r.getBody());
+            } else if (r.getKind() == ApiResult.Kind.TRANSPORT_FAILURE) {
+                queue.onTransportFailure(sent.batch);
+            } else {
+                queue.onHttpError(sent.batch, r.getHttpStatus());
+            }
         }
     }
 

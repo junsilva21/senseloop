@@ -7,7 +7,7 @@ Core가 SenseLoop 서버와 실제로 통신하는 방법이다. `CoreServerApi`
 | 클래스 | 위치 | 하는 일 |
 |---|---|---|
 | `HttpCoreServerApi` | `:core` `integration.http` | 서버 호출 7개를 HTTP로 보낸다. JDK `HttpURLConnection`만 쓴다 |
-| `AccountTokenProvider` | `:core` `integration.http` | 첫 호출 때 `POST /api/v1/users`로 등록하고 토큰을 저장한다 |
+| `AccountTokenProvider` | `:core` `integration.http` | 첫 호출 때 `POST /api/v1/users`로 등록하고 토큰을 저장한다. 토큰·사용자 ID·등록 요청 ID는 서버 주소별로 따로 저장한다 |
 | `ApiJson`, `JsonReader` | `:core` `integration.http` | 요청 JSON 만들기, 응답 JSON 읽기. 외부 JSON 라이브러리를 쓰지 않는다 |
 | `CoreServerFactory` | `:app` `corebridge` | 위 클래스와 서버 주소를 묶어 `CoreServerApi`를 만든다 |
 
@@ -32,8 +32,26 @@ Retrofit을 쓰지 않은 이유: Core는 외부 라이브러리 없이 JVM에�
 `MainActivity.onCreate` 끝에 한 줄을 추가한다. `MainActivity`는 UI 담당 파일이라 이 변경에는 넣지 않았다.
 
 ```java
-CoreIntegration.install(this, CoreServerFactory.create(this), null);
+CoreIntegration.install(this, CoreServerFactory.create(this), backendAdapter);
 ```
+
+세 번째 인자 `backendAdapter`는 Core가 처리하지 않는 UI 요청을 받는 Backend 어댑터(`UiIntegrationContract` 구현)다. **이 어댑터는 아직 없다.**
+
+**`null`을 넘기면 앱에서 미션을 시작할 수 없다.** `CoreUiAdapter`는 아래 6개 요청만 직접 처리하고, 나머지는 Backend 어댑터에게만 넘긴다. 그래서 `null`이면 미션 목록과 게임 요약이 화면에 오지 않고, 시작 버튼도 켜지지 않는다.
+
+| 처리하는 곳 | UI 요청 | 서버 API |
+|---|---|---|
+| Core(`CoreUiAdapter`) | `START_MISSION`, `REQUEST_GPS_AUTH`, `REFRESH_ORIGINAL_SESSION`, `SUBMIT_ORIGINAL_PROOF`, `CANCEL_ORIGINAL_SESSION`, `RESTORE_SESSIONS` | 시작·GPS 인증·조회·완료 제출·취소, 복원 때 `GET /me/game` |
+| Backend 어댑터 | `LOAD_GAME` | `GET /api/v1/me/game` |
+| Backend 어댑터 | `LOAD_RECOMMENDED`, `LOAD_MANUAL` | `GET /api/v1/missions?view=recommended`, `?view=manual` |
+| Backend 어댑터 | 도감·보유 개체·방출·정산·곡괭이 강화 | `docs/ANDROID_UI_INTEGRATION.md` 1절 |
+
+`null`로 연결했을 때 확인할 수 있는 범위는 다음과 같다.
+
+- 앱 실행 때 `RESTORE_SESSIONS`가 사용자 등록과 `GET /me/game` 호출까지 한다. 그래서 등록·토큰·서버 주소 설정은 확인할 수 있다.
+- 미션 목록이 없으므로 시작·GPS 인증·채굴·완료 제출은 앱 화면으로 확인할 수 없다. 이 흐름은 `:core` 테스트와 PC Backend 연동 시험으로만 확인했다.
+
+실기기 미션 시연에는 최소한 `LOAD_GAME`과 `LOAD_RECOMMENDED`(또는 `LOAD_MANUAL`)를 처리해 `MainActivity`에 응답을 넘기는 Backend 어댑터가 필요하다.
 
 ## PC Backend와 실기기 연동 시험
 
@@ -61,7 +79,7 @@ CoreIntegration.install(this, CoreServerFactory.create(this), null);
 | 증상 | 원인 | 조치 |
 |---|---|---|
 | 모든 호출이 실패하고 토큰이 없음 | Backend에 `SENSELOOP_TOKEN_KEY`가 없음(503) | 위 1번처럼 환경변수를 주고 서버를 다시 켠다 |
-| 401 `AUTH_REQUIRED`가 계속 옴 | Backend DB(`senseloop_dev.sqlite3`)를 지웠는데 앱에는 예전 토큰이 남음 | 앱 데이터를 지운다. 코드로는 `AccountTokenProvider.reset()` |
+| 401 `AUTH_REQUIRED`가 계속 옴 | 같은 주소의 Backend DB(`senseloop_dev.sqlite3`)를 지웠는데 앱에는 그 서버의 예전 토큰이 남음. 서버 주소를 바꾼 경우에는 주소별로 따로 등록하므로 이 문제가 없다 | 앱 데이터를 지운다. 코드로는 `AccountTokenProvider.reset()` |
 | 연결 실패 | `adb reverse`를 안 했거나 Backend가 꺼져 있음 | `adb reverse --list`로 확인하고 `/health`를 본다 |
 | 세션을 시작하면 GPS 입력이 안 켜짐 | 시작 응답 `settings`에 `minBleAnimationIntervalMs`가 없음 | Backend가 이 키를 넣어야 한다(PR #9 리뷰 P1-1) |
 | GPS 인증 뒤 현장 입력이 꺼짐 | GPS 인증 응답에 `activeAt`이 없거나 `serverNow`보다 늦음 | Backend 응답을 확인한다. Core는 ACTIVE 기준점을 `activeAt`으로 정하므로 이 값이 없으면 엔진을 내린다 |
@@ -71,6 +89,7 @@ CoreIntegration.install(this, CoreServerFactory.create(this), null);
 
 ## 알려진 한계
 
-- 서버 호출이 동기이고, 현재 구조에서는 BLE 입력과 같은 스레드(`senseloop-core`)에서 실행된다. 서버가 느리거나 끊기면 그 시간(최대 연결 3초·응답 10초)만큼 BLE 광고 처리가 밀린다. 이 영향은 현장에서 확인해야 하고, 문제가 되면 서버 호출을 별도 스레드로 옮긴다.
+- 관측 A 전송(`postObservations`)은 별도 스레드(`senseloop-net`)에서 실행한다. 그래서 관측 요청이 느려도 tick·BLE 입력·완료 근거 동결이 밀리지 않는다. 결과는 Core 스레드(`senseloop-core`)가 다음 tick에서 큐에 반영한다. 어댑터를 끌 때 응답을 기다리던 묶음은 결과를 모르는 실패로 돌려 다음 어댑터가 다시 보낸다.
+- 나머지 호출(시작·GPS 인증·완료 제출·조회·취소)은 여전히 Core 스레드에서 동기로 실행한다. GPS 인증은 ACTIVE 전에, 완료 제출은 근거를 동결한 뒤에, 조회·취소는 사용자 요청 때 일어나므로 완료 근거 동결 시각에 영향을 주지 않는다. 다만 그동안(최대 연결 3초·응답 10초) BLE 광고 처리는 밀린다.
 - 토큰은 SharedPreferences에 평문으로 저장한다(파일 `senseloop_auth`). 시연용 수준이다.
 - 연구실 서버(Research 업로드), `/terminations`, Room 저장소는 이 구현의 범위가 아니다.

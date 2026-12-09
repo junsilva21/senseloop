@@ -1,6 +1,7 @@
 package com.senseloop.core.integration.http;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -40,6 +41,11 @@ public class AccountTokenProviderTest {
         return new AccountTokenProvider(server.baseUrl(), store, ids, 1000, 1000);
     }
 
+    /** 이 서버(server)의 계정 값으로 저장된 것. */
+    private String stored(String name) {
+        return store.get(provider().key(name));
+    }
+
     @Test public void registersOnceAndReusesStoredToken() {
         server.enqueue(201, ACCOUNT);
         AccountTokenProvider p = provider();
@@ -53,8 +59,8 @@ public class AccountTokenProviderTest {
         assertEquals("/api/v1/users", q.path);
         assertNull("등록 요청에는 토큰이 없다", q.authorization);
         assertEquals("{\"registrationRequestId\":\"reg-1\"}", q.bodyText());
-        assertEquals("tok-abc", store.get(AccountTokenProvider.KEY_TOKEN));
-        assertEquals("u1", store.get(AccountTokenProvider.KEY_USER_ID));
+        assertEquals("tok-abc", stored(AccountTokenProvider.KEY_TOKEN));
+        assertEquals("u1", stored(AccountTokenProvider.KEY_USER_ID));
         assertNull(p.lastFailure());
     }
 
@@ -70,8 +76,8 @@ public class AccountTokenProviderTest {
         AccountTokenProvider p = provider();
 
         assertNull(p.accessToken());
-        assertEquals("보내기 전에 저장했어야 한다", "reg-1", store.get(AccountTokenProvider.KEY_REGISTRATION_ID));
-        assertNull(store.get(AccountTokenProvider.KEY_TOKEN));
+        assertEquals("보내기 전에 저장했어야 한다", "reg-1", stored(AccountTokenProvider.KEY_REGISTRATION_ID));
+        assertNull(stored(AccountTokenProvider.KEY_TOKEN));
         assertNotNull(p.lastFailure());
 
         assertEquals("tok-abc", p.accessToken());
@@ -86,7 +92,7 @@ public class AccountTokenProviderTest {
         AccountTokenProvider p = provider();
         assertNull(p.accessToken());
         assertTrue(p.lastFailure(), p.lastFailure().contains("503 SERVER_NOT_CONFIGURED"));
-        assertNull(store.get(AccountTokenProvider.KEY_TOKEN));
+        assertNull(stored(AccountTokenProvider.KEY_TOKEN));
     }
 
     @Test public void unreadableRegistrationResponseGivesNull() {
@@ -94,7 +100,32 @@ public class AccountTokenProviderTest {
         AccountTokenProvider p = provider();
         assertNull(p.accessToken());
         assertNotNull(p.lastFailure());
-        assertNull(store.get(AccountTokenProvider.KEY_TOKEN));
+        assertNull(stored(AccountTokenProvider.KEY_TOKEN));
+    }
+
+    @Test public void eachServerKeepsItsOwnAccount() throws Exception {
+        FakeServer other = new FakeServer();
+        try {
+            server.enqueue(201, ACCOUNT);
+            other.enqueue(201, "{\"userId\":\"u9\",\"accessToken\":\"tok-other\",\"createdAt\":\"x\"}");
+            assertEquals("tok-abc", provider().accessToken());
+            AccountTokenProvider second = new AccountTokenProvider(other.baseUrl(), store, ids, 1000, 1000);
+            assertEquals("다른 서버에서는 이전 토큰을 쓰지 않고 새로 등록한다", "tok-other", second.accessToken());
+            assertEquals(1, other.received().size());
+            assertEquals("{\"registrationRequestId\":\"reg-2\"}", other.last().bodyText());
+            assertEquals("돌아가면 그 서버의 계정을 다시 쓴다", "tok-abc", provider().accessToken());
+            assertEquals(1, server.received().size());
+        } finally {
+            other.close();
+        }
+    }
+
+    @Test public void equivalentAddressesShareAccount() {
+        assertEquals(AccountTokenProvider.serverKey("http://localhost:8000"),
+                AccountTokenProvider.serverKey(HttpCoreServerApi.normalizeBaseUrl("HTTP://LOCALHOST:8000/")));
+        assertEquals(AccountTokenProvider.serverKey("http://10.0.2.2"), AccountTokenProvider.serverKey("http://10.0.2.2:80"));
+        assertFalse(AccountTokenProvider.serverKey("http://127.0.0.1:8000")
+                .equals(AccountTokenProvider.serverKey("http://127.0.0.1:8001")));
     }
 
     @Test public void resetForgetsAccount() {
@@ -104,7 +135,7 @@ public class AccountTokenProviderTest {
         assertEquals("tok-abc", p.accessToken());
 
         p.reset();
-        assertNull(store.get(AccountTokenProvider.KEY_TOKEN));
+        assertNull(stored(AccountTokenProvider.KEY_TOKEN));
         assertEquals("tok-new", p.accessToken());
         assertEquals("{\"registrationRequestId\":\"reg-2\"}", server.last().bodyText());
     }

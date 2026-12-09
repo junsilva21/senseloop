@@ -25,6 +25,9 @@ import com.senseloop.core.session.store.CompletionEvidenceStore;
 
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 
 import kr.ac.cbnu.senseloop.MainActivity;
 import kr.ac.cbnu.senseloop.UiIntegrationContract;
@@ -38,6 +41,8 @@ import kr.ac.cbnu.senseloop.UiSessionPolicy;
  * Core 이벤트: START_MISSION, REQUEST_GPS_AUTH, REFRESH_ORIGINAL_SESSION, SUBMIT_ORIGINAL_PROOF,
  *   CANCEL_ORIGINAL_SESSION, RESTORE_SESSIONS (docs/ANDROID_UI_INTEGRATION.md 1절 표).
  * 스레드: Core 작업은 전용 스레드 "senseloop-core" 하나에서 한다. 서버 호출이 동기라서 UI 스레드에서 하면 안 되기 때문이다.
+ *   관측 A 전송만 별도 스레드 "senseloop-net"에서 한다. 관측 요청이 느려도 tick·BLE 입력·완료 근거 동결이 밀리지 않게 하려는 것이다.
+ *   결과는 Core 스레드가 다음 tick에서 큐에 반영한다(CoreSessionController.pumpObservations).
  *   MainActivity의 apply*() 메서드는 안에서 runOnUiThread를 쓰므로 이 스레드에서 바로 불러도 된다.
  * 주기: 0.5초마다 tick(화면 값, GPS 인증 자동 전송, 완료 제출, 관측 큐 전송, 재시도).
  */
@@ -54,6 +59,9 @@ public final class CoreUiAdapter implements UiIntegrationContract, CoreSessionCo
     private final BleScannerManager scanner;
     private final FusedLocationSource location;
     private final CoreSessionController controller;
+    private final ExecutorService observationSender = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override public Thread newThread(Runnable r) { return new Thread(r, "senseloop-net"); }
+    });
     private volatile boolean running;
 
     private final Runnable tick = new Runnable() {
@@ -97,7 +105,8 @@ public final class CoreUiAdapter implements UiIntegrationContract, CoreSessionCo
         });
         this.controller = new CoreSessionController(api, this, this, new CoreSessionController.Ids() {
             @Override public String newUuid() { return UUID.randomUUID().toString(); }
-        }, clock, CoreRules.defaults(), DistanceCalculator.HAVERSINE, queue, evidence, keyValues, serverTime);
+        }, clock, CoreRules.defaults(), DistanceCalculator.HAVERSINE, queue, evidence, keyValues, serverTime,
+                observationSender);
     }
 
     void start() {
@@ -114,6 +123,8 @@ public final class CoreUiAdapter implements UiIntegrationContract, CoreSessionCo
             @Override public void run() {
                 scanner.stop();
                 location.stop();
+                controller.close(); // 응답을 기다리던 관측 묶음은 다음 어댑터가 다시 보낸다(큐는 CoreIntegration이 계속 쓴다)
+                observationSender.shutdown();
                 thread.quitSafely();
             }
         });
