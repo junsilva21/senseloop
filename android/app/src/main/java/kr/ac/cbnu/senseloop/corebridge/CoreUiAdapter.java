@@ -40,6 +40,7 @@ import kr.ac.cbnu.senseloop.UiSessionPolicy;
  * 스레드: Core 작업은 전용 스레드 "senseloop-core" 하나에서 한다. 서버 호출이 동기라서 UI 스레드에서 하면 안 되기 때문이다.
  *   MainActivity의 apply*() 메서드는 안에서 runOnUiThread를 쓰므로 이 스레드에서 바로 불러도 된다.
  * 주기: 0.5초마다 tick(화면 값, GPS 인증 자동 전송, 완료 제출, 관측 큐 전송, 재시도).
+ *   ACTIVE 300초 한도 직전(마지막 3초)에는 50ms마다 부른다(controller.nextTickDelayMs). 완료 근거 동결 시각을 놓치지 않기 위해서다.
  */
 public final class CoreUiAdapter implements UiIntegrationContract, CoreSessionController.Sink,
         CoreSessionController.FieldIo {
@@ -59,10 +60,12 @@ public final class CoreUiAdapter implements UiIntegrationContract, CoreSessionCo
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             if (!running) return;
+            long delay = TICK_MS;
             try {
                 controller.tick();
+                delay = controller.nextTickDelayMs(TICK_MS); // 300초 한도 직전에는 50ms
             } finally {
-                handler.postDelayed(this, TICK_MS);
+                handler.postDelayed(this, delay);
             }
         }
     };

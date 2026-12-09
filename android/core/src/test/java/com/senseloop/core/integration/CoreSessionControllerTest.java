@@ -281,7 +281,7 @@ public class CoreSessionControllerTest {
     @Test
     public void completion_submits503ThenSameJsonThenReward() {
         startAndActivate();
-        for (int t = 15; t <= 45; t += 15) {
+        for (int t = 15; t <= 60; t += 15) {
             clock.advanceMs(15_000);
             controller.onLocation(fix(35));
             if (t == 30) controller.onAdvertisement(ad());
@@ -292,12 +292,19 @@ public class CoreSessionControllerTest {
 
         server.submit.add(ApiResult.<SessionViewDto>httpError(503, "SUBMISSION_UNCONFIRMED", null));
         server.attempt.add(ApiResult.success(200, view("ACTIVE"))); // 아직 최초 수신 전
-        clock.advanceMs(13_000); // offset 58,000
+        clock.advanceMs(15_000); // offset 75,000: HP 0과 동시에 일반 완료 조건 성립
+        controller.tick();
+        assertEquals("늦은 BLE 콜백을 기다리는 동안은 동결·제출하지 않는다", 0, server.submitCalls.size());
+        assertEquals("기다리는 동안 현장 입력은 계속 받는다", 0, fieldStops);
+        clock.advanceMs(FieldSessionEngine.BLE_CALLBACK_SETTLE_MS); // offset 76,000: 대기 끝
         controller.tick();
         assertEquals(1, server.submitCalls.size());
         assertEquals(1, fieldStops);
         Recorded beforeSubmit = sessions.get(sessions.size() - 2);
-        assertSame("조건 성립 직후 제출 전에 검증 대기 화면을 연다", Stage.HP_ZERO_VERIFYING, beforeSubmit.stage);
+        assertSame("조건이 이미 충족됐으면 실루엣 없이 근거 제출 대기로 간다", Stage.EVIDENCE_SUBMITTING, beforeSubmit.stage);
+        for (Recorded r : sessions) {
+            assertFalse("HP 0과 동시에 조건이 성립하면 HP_ZERO_VERIFYING을 거치지 않는다", r.stage == Stage.HP_ZERO_VERIFYING);
+        }
         assertSame(Stage.SUBMISSION_UNCONFIRMED, last().stage);
         assertSame(Storage.UNKNOWN, last().storage);
         assertTrue(controller.hasTimelyProof("s1"));
@@ -447,10 +454,10 @@ public class CoreSessionControllerTest {
 
     // ---------------------------------------------------------------- HP 0 검증 화면 (PR #2 리뷰 1)
 
-    /** 신호 없이 GPS 일반 조건만 60초 유지한다. 35m 표본은 엄격 조건(d+accuracy ≤ 40m)을 넘어 GHOST 누적도 없다. */
+    /** 신호 없이 GPS 일반 조건만 75초 유지한다(Lv.1 HP 0). 35m 표본은 엄격 조건(d+accuracy ≤ 40m)을 넘어 GHOST 누적도 없다. */
     void mineWithoutSignalUntilHpZero() {
         startAndActivate();
-        for (int t = 15; t <= 60; t += 15) {
+        for (int t = 15; t <= 75; t += 15) {
             clock.advanceMs(15_000);
             controller.onLocation(fix(35));
             controller.tick();
@@ -476,16 +483,21 @@ public class CoreSessionControllerTest {
         controller.refresh("s1");
         assertSame("서버가 아직 ACTIVE면 Core 검증 상태를 유지한다", Stage.HP_ZERO_VERIFYING, last().stage);
 
-        // 길들이는 중 신호가 들어오면 일반 완료 조건이 성립한다 → 제출 → 서버 상태가 우선
-        clock.advanceMs(4_500); // offset 65,000
+        // 현장 확인 중 신호가 들어오면 일반 완료 조건이 성립한다 → 근거 제출 대기 → 서버 상태가 우선
+        clock.advanceMs(4_500); // offset 80,000
         controller.onLocation(fix(35));
         controller.onAdvertisement(ad());
         SessionViewDto pending = view("COMPLETION_PENDING");
-        pending.receivedAt = "2026-11-22T06:01:06Z";
-        pending.storedAt = "2026-11-22T06:01:06Z";
+        pending.receivedAt = "2026-11-22T06:01:21Z";
+        pending.storedAt = "2026-11-22T06:01:21Z";
         server.submit.add(ApiResult.success(202, pending));
         controller.tick();
+        assertEquals("늦은 BLE 콜백을 기다리는 동안은 제출하지 않는다", 0, server.submitCalls.size());
+        clock.advanceMs(FieldSessionEngine.BLE_CALLBACK_SETTLE_MS); // offset 81,000
+        controller.tick();
         assertEquals(1, server.submitCalls.size());
+        assertSame("근거를 저장한 뒤에는 실루엣이 아니라 제출 대기다", Stage.EVIDENCE_SUBMITTING,
+                sessions.get(sessions.size() - 2).stage);
         assertSame("서버의 접수·저장 상태가 오면 그 값을 쓴다", Stage.COMPLETION_PENDING, last().stage);
         assertSame(Storage.CONFIRMED_STORED, last().storage);
     }

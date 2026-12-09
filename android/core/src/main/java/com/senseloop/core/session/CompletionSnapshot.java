@@ -25,7 +25,6 @@ public final class CompletionSnapshot {
     private final boolean preActiveTargetObserved;
     private final boolean activeQualifiedTargetObserved;
     private final List<String> activeObservedEventIds;
-    private final List<BonusHit> bonusHits;
     private final List<GpsInterval> gpsIntervals;
     private final Double lastValidTemperatureCelsius;
     private final String lastValidTemperatureMeasurementId;
@@ -34,7 +33,7 @@ public final class CompletionSnapshot {
                        long totalValidScanMs, long qualifiedNegativeScanMs,
                        long miningActiveMs, int finalHp, boolean targetObserved, boolean preActiveTargetObserved,
                        boolean activeQualifiedTargetObserved, List<String> activeObservedEventIds,
-                       List<BonusHit> bonusHits, List<GpsInterval> gpsIntervals,
+                       List<GpsInterval> gpsIntervals,
                        Double lastValidTemperatureCelsius, String lastValidTemperatureMeasurementId) {
         this.claim = claim;
         this.conditionMetOffsetMs = conditionMetOffsetMs;
@@ -47,7 +46,6 @@ public final class CompletionSnapshot {
         this.preActiveTargetObserved = preActiveTargetObserved;
         this.activeQualifiedTargetObserved = activeQualifiedTargetObserved;
         this.activeObservedEventIds = Collections.unmodifiableList(activeObservedEventIds);
-        this.bonusHits = Collections.unmodifiableList(bonusHits);
         this.gpsIntervals = Collections.unmodifiableList(gpsIntervals);
         this.lastValidTemperatureCelsius = lastValidTemperatureCelsius;
         this.lastValidTemperatureMeasurementId = lastValidTemperatureMeasurementId;
@@ -63,7 +61,7 @@ public final class CompletionSnapshot {
     public long getTotalValidScanMs() { return totalValidScanMs; }
     /** API qualifiedNegativeScanMs. 대상을 관측한 시각 뒤로는 늘지 않은 값이다(API v1.3 §6). */
     public long getQualifiedNegativeScanMs() { return qualifiedNegativeScanMs; }
-    /** API miningActiveMs. HP가 0이 되기 전까지의 일반 유효시간, 즉 기본 피해를 만든 시간이다. */
+    /** API miningActiveMs. min(일반 유효시간, HP 0 경계), 즉 피해를 만든 채굴시간이다. 0 ≤ miningActiveMs ≤ totalValidScanMs. */
     public long getMiningActiveMs() { return miningActiveMs; }
     /** API finalHp. 조건 성립 시각의 표시 HP이며 완료 조건상 0이다. */
     public int getFinalHp() { return finalHp; }
@@ -78,8 +76,6 @@ public final class CompletionSnapshot {
      * API observedEventIds·manifest.eventIds에는 6단계에서 GPS_PENDING 관측 eventId를 앞에 더한다.
      */
     public List<String> getActiveObservedEventIds() { return activeObservedEventIds; }
-    /** API bonusHits[] (eventId, offsetMs). */
-    public List<BonusHit> getBonusHits() { return bonusHits; }
     /** API gpsIntervals[]. 조건 성립 시각에서 끝난다. */
     public List<GpsInterval> getGpsIntervals() { return gpsIntervals; }
     /**

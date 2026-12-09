@@ -51,7 +51,8 @@ public final class CoreSessionController {
         /**
          * 세션 단계를 화면에 적용한다. 단계는 서버 SessionView에서 정하고, Core 검증 상태(HP 0 확인 중)만 덧붙인다.
          *
-         * @param stage          서버 단계. 단, 서버가 ACTIVE이고 이 단말의 Core가 HP 0을 확인 중이면 HP_ZERO_VERIFYING
+         * @param stage          서버 단계. 단, 서버가 ACTIVE이면 Core 전용 단계를 덧붙인다:
+         *                       HP 0이고 현장 조건이 부족하면 HP_ZERO_VERIFYING, 조건 성립 뒤 근거를 저장했으면 EVIDENCE_SUBMITTING
          * @param hasTimelyProof 이 단말에 정시 근거(FROZEN)가 있는가
          * @param view           단계를 정한 서버 SessionView. SUBMISSION_UNCONFIRMED처럼 서버 응답이 없으면 null
          * @param liveField      이 단말이 지금 이 세션의 현장 입력(BLE·GPS)을 받고 있는가. 재실행 복원·시작 실패·활동 종료 뒤에는
@@ -107,9 +108,9 @@ public final class CoreSessionController {
     private boolean endHandled;
     /** 이 engine의 마지막 tick에서 본 Core 로컬 진행 상태. GPS_PENDING이거나 아직 tick 전이면 null */
     private MiningEvaluation.State lastMiningState;
-    /** 이 engine 세션의 HP 0 확인 화면을 이미 알렸는가(화면 전환은 한 번만 보낸다) */
-    private boolean hpZeroAnnounced;
-    /** 이 engine 세션에 대해 마지막으로 받은 서버 SessionView. HP 0 확인 화면을 알릴 때 마감 시각·저장 경계를 그대로 쓴다 */
+    /** 이 engine 세션에 마지막으로 알린 Core 전용 단계(HP_ZERO_VERIFYING·EVIDENCE_SUBMITTING). 같은 단계는 한 번만 보낸다 */
+    private Stage announcedLocalStage;
+    /** 이 engine 세션에 대해 마지막으로 받은 서버 SessionView. Core 전용 단계를 알릴 때 마감 시각·저장 경계를 그대로 쓴다 */
     private SessionViewDto lastEngineView;
     private GpsAuthRequest gpsInFlight;
     private long gpsNextAttemptMs;
@@ -259,7 +260,15 @@ public final class CoreSessionController {
 
     // ---------------------------------------------------------------- 주기 처리
 
-    /** 0.5초 정도마다 부른다. */
+    /**
+     * 다음 tick()까지 기다릴 시간(ms). 보통은 normalDelayMs이고, 300초 한도 직전에는 더 짧다
+     * (FieldSessionEngine.recommendedTickDelayMs). tick을 예약하는 쪽(CoreUiAdapter)이 매번 이 값으로 예약한다.
+     */
+    public long nextTickDelayMs(long normalDelayMs) {
+        return engine == null ? normalDelayMs : engine.recommendedTickDelayMs(normalDelayMs);
+    }
+
+    /** 0.5초 정도마다 부른다. 한도 직전에는 nextTickDelayMs()가 권하는 간격으로 부른다. */
     public void tick() {
         long now = nowMs();
         if (engine != null) {
@@ -267,10 +276,13 @@ public final class CoreSessionController {
             FieldSessionEngine.Display d = current.tick();
             lastMiningState = d.miningState;
             sink.onMiningDisplay(current.getSessionId(), d);
-            // HP 0이 되면 채굴 화면에 머물지 않고 검증 대기 화면으로 바꾼다(F2 FR-56, UI v1.8 HP_ZERO_VERIFYING).
-            // 조건 성립(CONDITION_MET)도 서버 판정 전이므로 같은 화면을 쓴다. 서버의 접수·저장·보상 상태가 오면 그 값이 우선한다(present).
-            if (!hpZeroAnnounced && isHpZeroState(d.miningState) && lastEngineView != null) {
-                hpZeroAnnounced = true;
+            // Core 전용 단계가 바뀌면 화면을 바꾼다. 두 경우를 구별한다(2026-12-01 확정 계약, UI-04~06).
+            //   HP 0 + 현장 조건 부족 → HP_ZERO_VERIFYING(공통 실루엣·일반 안내)
+            //   현장 조건 성립 + 근거 저장 → EVIDENCE_SUBMITTING(실루엣 없이 접수·검증·보상 대기)
+            // HP 0과 동시에 조건이 성립하면 HP_ZERO_VERIFYING을 거치지 않는다. 서버의 접수·저장·보상 상태가 오면 그 값이 우선한다(present).
+            Stage local = localStage(current.getSessionId());
+            if (local != null && local != announcedLocalStage && lastEngineView != null) {
+                announcedLocalStage = local;
                 present(lastEngineView, SessionStageMapper.stageOf(lastEngineView));
             }
             if (d.activityEnded && !endHandled) {
@@ -313,7 +325,7 @@ public final class CoreSessionController {
         }
         endHandled = false;
         lastMiningState = null;
-        hpZeroAnnounced = false;
+        announcedLocalStage = null;
         lastEngineView = null;
         gpsInFlight = null;
         gpsNextAttemptMs = 0;
@@ -411,11 +423,13 @@ public final class CoreSessionController {
 
     /**
      * 서버 단계에 Core 검증 상태를 덧붙여 Sink로 보낸다. 서버 시각은 갱신하지 않는다(예전 SessionView를 다시 보일 때도 쓰기 때문).
-     * 서버가 ACTIVE일 때만 HP_ZERO_VERIFYING으로 바꾼다. 서버가 그보다 뒤 단계(RECEIVING·COMPLETION_PENDING·보상 등)를 주면 서버 값을 그대로 쓴다.
+     * 서버가 ACTIVE일 때만 Core 전용 단계(HP_ZERO_VERIFYING·EVIDENCE_SUBMITTING)로 바꾼다.
+     * 서버가 그보다 뒤 단계(RECEIVING·COMPLETION_PENDING·보상 등)를 주면 서버 값을 그대로 쓴다.
      */
     private void present(SessionViewDto view, Stage serverStage) {
         if (serverStage == null || view.sessionId == null) return;
-        Stage shown = serverStage == Stage.ACTIVE && isLocalHpZero(view.sessionId) ? Stage.HP_ZERO_VERIFYING : serverStage;
+        Stage local = serverStage == Stage.ACTIVE ? localStage(view.sessionId) : null;
+        Stage shown = local != null ? local : serverStage;
         Storage storage = SessionStageMapper.storageOf(view, submissions.containsKey(view.sessionId));
         sink.onSession(view.sessionId, shown, storage, hasTimelyProof(view.sessionId), view.reasonCode, view,
                 isLiveField(view.sessionId));
@@ -430,13 +444,20 @@ public final class CoreSessionController {
         return isEngineSession(sessionId) && !engine.isActivityEnded();
     }
 
-    /** 이 세션의 Core가 HP 0을 확인 중이거나 조건 성립 뒤 서버 판정을 기다리는가 */
-    private boolean isLocalHpZero(String sessionId) {
-        return isEngineSession(sessionId) && isHpZeroState(lastMiningState);
-    }
-
-    private static boolean isHpZeroState(MiningEvaluation.State s) {
-        return s == MiningEvaluation.State.HP_ZERO_VERIFYING || s == MiningEvaluation.State.CONDITION_MET;
+    /**
+     * 이 세션에 덧붙일 Core 전용 단계. 없으면 null(서버 단계를 그대로 쓴다).
+     * CONDITION_MET이어도 정시 근거(FROZEN)를 저장하지 못했으면 덧붙이지 않는다. 그때는 제출할 근거가 없으므로 서버 판정을 그대로 보여 준다.
+     */
+    private Stage localStage(String sessionId) {
+        if (!isEngineSession(sessionId) || lastMiningState == null) return null;
+        switch (lastMiningState) {
+            case HP_ZERO_VERIFYING:
+                return Stage.HP_ZERO_VERIFYING;
+            case CONDITION_MET:
+                return hasTimelyProof(sessionId) ? Stage.EVIDENCE_SUBMITTING : null;
+            default:
+                return null;
+        }
     }
 
     private void pumpObservations() {

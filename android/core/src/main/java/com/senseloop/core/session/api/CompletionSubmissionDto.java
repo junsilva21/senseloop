@@ -28,7 +28,6 @@ public final class CompletionSubmissionDto {
     public final List<String> observedEventIds;
     public final List<GpsIntervalDto> gpsIntervals;
     public final ObservationManifestDto observationManifest;
-    public final List<BonusHitDto> bonusHits;
     public final List<ResearchUploadDto> researchUploads;
     public final List<GpsFixDto> gpsFixes;
     public final List<DeviceEventDto> deviceEvents;
@@ -39,7 +38,7 @@ public final class CompletionSubmissionDto {
                             boolean targetObserved, boolean preActiveTargetObserved,
                             boolean activeQualifiedTargetObserved, List<String> observedEventIds,
                             List<GpsIntervalDto> gpsIntervals, ObservationManifestDto observationManifest,
-                            List<BonusHitDto> bonusHits, List<ResearchUploadDto> researchUploads,
+                            List<ResearchUploadDto> researchUploads,
                             List<GpsFixDto> gpsFixes, List<DeviceEventDto> deviceEvents) {
         this.settingsVersion = settingsVersion;
         this.ruleVersion = ruleVersion;
@@ -58,7 +57,6 @@ public final class CompletionSubmissionDto {
         this.observedEventIds = Collections.unmodifiableList(observedEventIds);
         this.gpsIntervals = Collections.unmodifiableList(gpsIntervals);
         this.observationManifest = observationManifest;
-        this.bonusHits = Collections.unmodifiableList(bonusHits);
         this.researchUploads = Collections.unmodifiableList(researchUploads);
         this.gpsFixes = Collections.unmodifiableList(gpsFixes);
         this.deviceEvents = Collections.unmodifiableList(deviceEvents);

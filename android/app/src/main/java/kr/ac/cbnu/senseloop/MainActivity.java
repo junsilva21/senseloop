@@ -63,7 +63,8 @@ public class MainActivity extends Activity {
     private boolean hasTimelyPersistedProof = true; // mock scenario state, not real evidence
     private boolean knownNotStored = true; // false for unconfirmed/reconciled/processed states
     private boolean liveFieldSession = true; // false: restore lookup / no Core field engine for this session
-    private int demoHp = 60;
+    private int demoHp = 75;
+    private int maxHp = 75; // session start snapshot initialHp from Core (rule v2: 75)
     private boolean isRenderingDemoSpinner = false;
     private boolean settlementPending = false;
     private boolean upgradePending = false;
@@ -227,6 +228,7 @@ public class MainActivity extends Activity {
         String evidence = "대상 광고: " + yesNo(state.targetObserved) +
                 " · 파싱: " + yesNo(state.packetParsed) +
                 " · 측정 유효: " + yesNo(state.measurementValid);
+        runOnUiThread(() -> { if (state.maxHp > 0) maxHp = state.maxHp; }); // before the HP update below
         applyCoreMiningDisplay(state.hp, state.validGps, state.gpsBleDescription, evidence);
         runOnUiThread(() -> {
             if (screen != Screen.MINING) return;
@@ -261,7 +263,7 @@ public class MainActivity extends Activity {
     public void applyCoreMiningDisplay(int hp, boolean validGps,
                                        String gpsBleDescription, String evidenceDescription) {
         runOnUiThread(() -> {
-            demoHp = Math.max(0, Math.min(60, hp));
+            demoHp = Math.max(0, Math.min(maxHp, hp));
             gpsQualityOk = validGps;
             hasCoreMiningState = true;
             if (screen == Screen.MINING) {
@@ -504,7 +506,7 @@ public class MainActivity extends Activity {
                     .setMessage("실제 서버에 미션을 만들지 않습니다. GPS_PENDING 화면으로 이동해 UI를 검토할까요?")
                     .setNegativeButton("취소", null)
                     .setPositiveButton("시연 진행", (d, w) -> {
-                        demoHp = 60;
+                        demoHp = maxHp;
                         gpsQualityOk = true;
                         stage = UiSessionPolicy.Stage.GPS_PENDING;
                         show(Screen.GPS);
@@ -557,13 +559,16 @@ public class MainActivity extends Activity {
 
     private void updateMining() {
         setText(R.id.txtHp, integrations != null && !hasCoreMiningState ?
-                "HP · Core 데이터 수신 대기" : "HP " + demoHp + " / 60");
+                "HP · Core 데이터 수신 대기" : "HP " + demoHp + " / " + maxHp);
         ProgressBar progress = findViewById(R.id.progressHp);
-        if (progress != null) progress.setProgress(integrations != null && !hasCoreMiningState ? 0 : demoHp);
+        if (progress != null) {
+            progress.setMax(maxHp);
+            progress.setProgress(integrations != null && !hasCoreMiningState ? 0 : demoHp);
+        }
         ImageView egg = findViewById(R.id.imgEgg);
         if (egg != null) {
             int eggId = demoHp == 0 ? R.drawable.egg_3 :
-                    demoHp <= 20 ? R.drawable.egg_2 : demoHp <= 40 ? R.drawable.egg_1 : R.drawable.egg_0;
+                    demoHp * 3 <= maxHp ? R.drawable.egg_2 : demoHp * 3 <= maxHp * 2 ? R.drawable.egg_1 : R.drawable.egg_0;
             egg.setImageResource(eggId);
         }
         setText(R.id.txtGpsBle, integrations != null ? "Core 위치·BLE 상태 수신 대기" :

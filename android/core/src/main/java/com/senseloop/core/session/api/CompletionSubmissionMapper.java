@@ -1,7 +1,6 @@
 package com.senseloop.core.session.api;
 
 import com.senseloop.core.ble.api.ApiFormats;
-import com.senseloop.core.session.BonusHit;
 import com.senseloop.core.session.CompletionSnapshot;
 import com.senseloop.core.session.DeviceEvent;
 import com.senseloop.core.session.GpsFixRecord;
@@ -82,8 +81,6 @@ public final class CompletionSubmissionMapper {
             if (e.getOffsetMs() <= sealedAt) devices.add(e);
         }
 
-        List<BonusHitDto> hits = new ArrayList<BonusHitDto>();
-        for (BonusHit h : snapshot.getBonusHits()) hits.add(new BonusHitDto(h.getEventId(), h.getOffsetMs()));
 
         return new CompletionSubmissionDto(
                 ctx.getSettingsVersion(),
@@ -103,7 +100,6 @@ public final class CompletionSubmissionMapper {
                 observed,
                 SessionDtoMapper.toIntervalDtos(snapshot.getGpsIntervals()),
                 new ObservationManifestDto(true, new ArrayList<String>(observed), sealedAt),
-                hits,
                 toResearchDtos(researchUploads),
                 SessionDtoMapper.toFixDtos(fixes),
                 SessionDtoMapper.toDeviceEventDtos(devices));
