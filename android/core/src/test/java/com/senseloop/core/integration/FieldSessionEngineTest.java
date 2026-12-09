@@ -397,9 +397,95 @@ public class FieldSessionEngineTest {
         assertObservedCompleteAt75000(e);
     }
 
-    /** 조건이 300초 한도 가까이에서 성립하면 기다리지 않고 동결한다. 기다리면 근거 저장이 300초를 넘어 LATE가 된다. */
+    /**
+     * 300초 한도 바로 앞에서 GHOST 조건이 성립하는 엔진.
+     * 225초까지는 일반 표본(d35)만 넣고, 229.5초부터 엄격 표본(d10·acc10)을 15초마다 넣는다.
+     * 엄격 스캔 70초가 299.5초에 채워진다. HP는 이미 0이다. 돌려줄 때 시각은 offset 299,500이다.
+     */
+    FieldSessionEngine ghostNearLimitEngine() {
+        FieldSessionEngine e = start();
+        e.onLocation(sample(35, 10, 1000));
+        e.onActiveResponse(activeView("2026-11-22T06:00:00Z"));
+        for (int t = 15; t <= 225; t += 15) {
+            clock.advanceMs(15_000);
+            e.onLocation(sample(35, 10, 1000));
+            e.tick();
+        }
+        clock.advanceMs(4_500); // offset 229,500: 첫 엄격 표본
+        e.onLocation(sample(10, 10, 0));
+        e.tick();
+        for (int t = 0; t < 4; t++) { // 244,500 · 259,500 · 274,500 · 289,500
+            clock.advanceMs(15_000);
+            e.onLocation(sample(10, 10, 0));
+            e.tick();
+        }
+        clock.advanceMs(10_000); // offset 299,500 = 229,500 + 70,000
+        e.onLocation(sample(10, 10, 0));
+        assertNull(e.getFreezeResult());
+        return e;
+    }
+
+    private void assertObservedCompleteNearLimit(FieldSessionEngine e) {
+        FreezeResult f = e.getFreezeResult();
+        assertNotNull(f);
+        assertEquals(FreezeResult.Status.FROZEN, f.getStatus());
+        String json = f.getSubmissionJson();
+        assertTrue(json, json.contains("\"outcomeClaim\":\"OBSERVED_COMPLETE\""));
+        assertTrue(json, json.contains("\"conditionMetOffsetMs\":299500"));
+        assertTrue("한도 − 여유분(299,800)에서 동결한다", json.contains("\"evidencePersistedOffsetMs\":299800"));
+        assertTrue(json.contains("\"targetEventCount\":1"));
+        assertTrue(e.isActivityEnded());
+    }
+
+    /**
+     * PR #9 리뷰(12/9): 300초 한도 직전에도 tick()이 같은 시각 콜백보다 먼저 오면 일반 완료여야 한다.
+     * 예전에는 299,000ms 뒤에 성립한 조건을 바로 동결해서 299,600ms에 도착한 콜백을 버렸다(NEGATIVE_COMPLETE).
+     */
     @Test
-    public void conditionNearActiveLimit_freezesWithoutWaiting() {
+    public void nearLimit_tickBeforeLateCallback_stillObservedComplete() {
+        FieldSessionEngine e = ghostNearLimitEngine();
+        long scannedAt299500 = clock.nanos;
+        FieldSessionEngine.Display d = e.tick(); // offset 299,500: GHOST 조건 성립, 콜백은 아직
+        assertEquals(MiningEvaluation.State.CONDITION_MET, d.miningState);
+        assertNull("299,800 전에는 동결하지 않는다", e.getFreezeResult());
+        clock.advanceMs(100); // offset 299,600: 콜백 도착
+        assertNotNull(e.onAdvertisement(ad("demo-sensor", scannedAt299500)));
+        clock.advanceMs(150); // offset 299,750
+        e.tick();
+        assertNull(e.getFreezeResult());
+        clock.advanceMs(50); // offset 299,800
+        e.tick();
+        assertObservedCompleteNearLimit(e);
+    }
+
+    /** 같은 상황에서 콜백이 tick()보다 먼저 와도 결과가 같다. */
+    @Test
+    public void nearLimit_callbackBeforeTick_observedComplete() {
+        FieldSessionEngine e = ghostNearLimitEngine();
+        assertNotNull(e.onAdvertisement(ad("demo-sensor"))); // offset 299,500
+        e.tick();
+        assertNull(e.getFreezeResult());
+        clock.advanceMs(300); // offset 299,800
+        e.tick();
+        assertObservedCompleteNearLimit(e);
+    }
+
+    /** 콜백이 오지 않으면 299,800에 GHOST로 동결하고, 저장 시각은 300초 안이다. */
+    @Test
+    public void nearLimit_noCallback_ghostFrozenBeforeLimit() {
+        FieldSessionEngine e = ghostNearLimitEngine();
+        e.tick();
+        clock.advanceMs(300);
+        e.tick();
+        FreezeResult f = e.getFreezeResult();
+        assertEquals(FreezeResult.Status.FROZEN, f.getStatus());
+        assertTrue(f.getSubmissionJson().contains("\"outcomeClaim\":\"NEGATIVE_COMPLETE\""));
+        assertTrue(f.getSubmissionJson().contains("\"evidencePersistedOffsetMs\":299800"));
+    }
+
+    /** 조건이 한도 − 여유분(299,800)보다 늦게 성립하면 기다리지 않고 동결한다. 기다리면 근거 저장이 300초를 넘어 LATE가 된다. */
+    @Test
+    public void conditionAfterLatestSafeFreeze_freezesWithoutWaiting() {
         FieldSessionEngine e = start();
         e.onLocation(sample(35, 10, 1000)); // 일반만 만족(엄격 아님) → GHOST 후보가 생기지 않는다
         e.onActiveResponse(activeView("2026-11-22T06:00:00Z"));
@@ -408,14 +494,45 @@ public class FieldSessionEngineTest {
             e.onLocation(sample(35, 10, 1000));
             e.tick();
         }
-        clock.advanceMs(14_500); // offset 299,500: 첫 적격 관측 → 일반 완료 조건 성립
+        clock.advanceMs(14_900); // offset 299,900: 첫 적격 관측 → 일반 완료 조건 성립
         assertNotNull(e.onAdvertisement(ad("demo-sensor")));
         e.tick();
         FreezeResult f = e.getFreezeResult();
-        assertNotNull("한도 − 여유분(299,000)보다 늦게 성립했으니 바로 동결한다", f);
+        assertNotNull("299,800보다 늦게 성립했으니 바로 동결한다", f);
         assertEquals(FreezeResult.Status.FROZEN, f.getStatus());
-        assertTrue(f.getSubmissionJson().contains("\"conditionMetOffsetMs\":299500"));
-        assertTrue(f.getSubmissionJson().contains("\"evidencePersistedOffsetMs\":299500"));
+        assertTrue(f.getSubmissionJson().contains("\"conditionMetOffsetMs\":299900"));
+        assertTrue(f.getSubmissionJson().contains("\"evidencePersistedOffsetMs\":299900"));
+    }
+
+    @Test
+    public void recommendedTickDelay_isShortOnlyInFinalWindowOfActive() {
+        FieldSessionEngine e = start();
+        assertEquals("GPS_PENDING", 500L, e.recommendedTickDelayMs(500));
+        e.onLocation(sample(35, 10, 1000));
+        e.onActiveResponse(activeView("2026-11-22T06:00:00Z"));
+        assertEquals(500L, e.recommendedTickDelayMs(500));
+        for (int t = 15; t <= 285; t += 15) {
+            clock.advanceMs(15_000);
+            e.onLocation(sample(35, 10, 1000));
+            e.tick();
+        }
+        clock.advanceMs(11_999); // offset 296,999: 남은 3,001ms
+        assertEquals(500L, e.recommendedTickDelayMs(500));
+        clock.advanceMs(1); // offset 297,000: 남은 3,000ms
+        assertEquals(FieldSessionEngine.FINAL_TICK_INTERVAL_MS, e.recommendedTickDelayMs(500));
+        assertEquals("원래 간격이 더 짧으면 그대로", 20L, e.recommendedTickDelayMs(20));
+        clock.advanceMs(3_001); // offset 300,001: 한도를 넘었다
+        e.tick();
+        assertTrue(e.isActivityEnded());
+        assertEquals("활동이 끝나면 원래 간격", 500L, e.recommendedTickDelayMs(500));
+    }
+
+    @Test
+    public void finalWindowCoversEveryWaitThatHitsTheLimit() {
+        assertTrue(FieldSessionEngine.FINAL_TICK_WINDOW_MS
+                > FieldSessionEngine.BLE_CALLBACK_SETTLE_MS + FieldSessionEngine.FREEZE_SAFETY_MARGIN_MS);
+        assertTrue("동결이 늦게 시작해도 저장할 시간이 남아야 한다",
+                FieldSessionEngine.FINAL_TICK_INTERVAL_MS < FieldSessionEngine.FREEZE_SAFETY_MARGIN_MS);
     }
 
     private void assertObservedCompleteAt75000(FieldSessionEngine e) {

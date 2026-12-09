@@ -73,9 +73,22 @@ public final class FieldSessionEngine {
 
     /**
      * ACTIVE 한도(300초)보다 이만큼 앞선 시각부터는 기다리지 않고 동결한다.
-     * 기다리다가 근거 저장이 300초를 넘으면 정시 근거가 아니게 된다(LATE). tick 주기(0.5초)보다 길게 잡았다.
+     * 무엇인지: 동결을 시작해서 근거 저장을 마칠 때까지 필요한 여유다. 기다리다가 저장이 300초를 넘으면 정시 근거가 아니게 된다(LATE).
+     * 왜 이 값인지: 한도 가까이에서는 tick을 FINAL_TICK_INTERVAL_MS(50ms)마다 부르므로(recommendedTickDelayMs),
+     *   동결은 예정 시각보다 최대 50ms 늦게 시작한다. 나머지 150ms를 저장 시간과 스레드 지연으로 남겼다.
+     *   예전 값(1,000ms)은 tick이 0.5초마다만 온다고 보고 잡은 값이라, 299초 이후에 성립한 조건은 기다리지 않고 바로 동결했다(PR #9 리뷰).
+     * 한계: 지금 근거 저장소는 메모리라 빠르다. 저장소를 Room 등으로 바꾸면 저장 시간을 다시 재고 이 값을 확인해야 한다(Core 추정값, 명세에 없음).
      */
-    static final long FREEZE_SAFETY_MARGIN_MS = 1_000L;
+    static final long FREEZE_SAFETY_MARGIN_MS = 200L;
+
+    /** 한도 가까이(FINAL_TICK_WINDOW_MS 이내)에서 권하는 tick 간격(ms). 조건 성립과 동결 예정 시각을 늦게 알아채지 않게 한다. */
+    public static final long FINAL_TICK_INTERVAL_MS = 50L;
+
+    /**
+     * ACTIVE 남은 시간이 이 값 이하이면 tick을 FINAL_TICK_INTERVAL_MS마다 부르길 권한다.
+     * BLE_CALLBACK_SETTLE_MS + FREEZE_SAFETY_MARGIN_MS(1,200ms)보다 길어야 한다. 그래야 대기 시간이 한도에 걸리는 경우가 모두 이 구간 안에 든다.
+     */
+    static final long FINAL_TICK_WINDOW_MS = 3_000L;
 
     /** 세션 안에서 고유한 관측 eventId를 만든다. Android에서는 UUID.randomUUID().toString(). */
     public interface EventIds {
@@ -415,6 +428,21 @@ public final class FieldSessionEngine {
     public SensorTarget getTarget() { return target; }
     public Phase getPhase() { return activeTimeline == null ? Phase.GPS_PENDING : Phase.ACTIVE; }
     public boolean isActivityEnded() { return activityEnded; }
+
+    /**
+     * 다음 tick()까지 기다릴 시간(ms)을 권한다.
+     * ACTIVE이고 활동이 끝나지 않았으며 남은 시간이 FINAL_TICK_WINDOW_MS 이하이면 FINAL_TICK_INTERVAL_MS와 normalDelayMs 중 작은 값이다.
+     * 그 밖에는 normalDelayMs를 그대로 돌려준다.
+     * 왜 필요한지: 300초 한도 직전에는 동결 예정 시각과 한도 사이가 FREEZE_SAFETY_MARGIN_MS(200ms)뿐이다.
+     *   tick이 0.5초마다만 오면 예정 시각을 지나쳐 저장이 300초를 넘을 수 있다.
+     */
+    public long recommendedTickDelayMs(long normalDelayMs) {
+        if (activeTimeline == null || activityEnded) return normalDelayMs;
+        Long offset = activeClock.offsetMs(clock.elapsedRealtimeNanos(), clock.bootId());
+        if (offset == null) return normalDelayMs;
+        if (rules.getActiveLimitMs() - offset > FINAL_TICK_WINDOW_MS) return normalDelayMs;
+        return Math.min(normalDelayMs, FINAL_TICK_INTERVAL_MS);
+    }
     public SettingsDto getSettings() { return settings; }
 
     /** 완료 근거 동결 결과. 아직 조건이 성립하지 않았으면 null. FROZEN이면 getSubmissionJson()을 그대로 제출한다. */
@@ -433,8 +461,9 @@ public final class FieldSessionEngine {
 
     /**
      * 조건 성립 시각 c에 대해 동결할 시각.
-     * 보통은 c + BLE_CALLBACK_SETTLE_MS다. 다만 그 시각이 300초 한도에 너무 가까우면 한도 − 여유분에서 동결한다.
-     * c 자체가 이미 그보다 늦으면 기다리지 않는다(c에서 바로 동결).
+     * 보통은 c + BLE_CALLBACK_SETTLE_MS다. 다만 그 시각이 300초 한도에 너무 가까우면 한도 − 여유분(299,800ms)에서 동결한다.
+     * c 자체가 이미 그보다 늦으면 기다리지 않는다(c에서 바로 동결). 그 뒤에 도착한 같은 밀리초 콜백은 반영할 수 없다.
+     * 300초 직전에 도착한 콜백은 저장할 시간이 없으므로, 이 경계는 어떤 방식으로도 없앨 수 없다.
      */
     private long freezeDeadlineOffset(long conditionMetOffsetMs) {
         long latestSafe = rules.getActiveLimitMs() - FREEZE_SAFETY_MARGIN_MS;
