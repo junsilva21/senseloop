@@ -178,7 +178,8 @@ public final class FieldSessionEngine {
                                SessionContext context, SensorTarget target, double sensorLatitude,
                                double sensorLongitude, SettingsDto settings, MiningRules miningRules,
                                ObservationQueue queue, CompletionEvidenceStore evidenceStore, EventIds eventIds,
-                               Long gpsDeadlineEpochMs, ServerTimeReference serverTime, DeviceState initialState) {
+                               Long gpsDeadlineEpochMs, ServerTimeReference serverTime, long startedAtEpochMs,
+                               DeviceState initialState) {
         this.clock = clock;
         this.rules = rules;
         this.distance = distance;
@@ -194,17 +195,17 @@ public final class FieldSessionEngine {
         this.gpsDeadlineEpochMs = gpsDeadlineEpochMs;
         this.serverTime = serverTime;
         this.deviceState = initialState;
-        long now = clock.elapsedRealtimeNanos();
-        PhaseClock pendingClock = PhaseClock.start(Phase.GPS_PENDING, now, clock.bootId(), serverTime);
+        PhaseClock pendingClock = PhaseClock.anchoredAt(Phase.GPS_PENDING, startedAtEpochMs, clock.bootId(), serverTime);
         this.pendingTimeline = new PhaseTimeline(pendingClock, rules, sensorLatitude, sensorLongitude, distance,
                 initialState, false);
     }
 
     /**
-     * 시작 응답(201, status=GPS_PENDING)을 처음 적용한다. 이 순간이 GPS_PENDING 기준점이다.
+     * 시작 응답(201, status=GPS_PENDING)을 처음 적용한다. GPS_PENDING 기준점은 응답의 startedAt이다.
      *
      * @throws UnsupportedCoreRuleVersionException 세션의 coreRuleVersion이 rules.getVersion()과 다름
-     * @throws IllegalArgumentException            응답에 필요한 값(sensorBinding·settings·serverNow)이 없거나 status가 GPS_PENDING이 아님
+     * @throws IllegalArgumentException            응답에 필요한 값(sensorBinding·settings·serverNow·startedAt)이 없거나
+     *                                             status가 GPS_PENDING이 아니거나 startedAt이 serverNow보다 늦음
      */
     public static FieldSessionEngine start(SessionViewDto view, MonotonicClock clock, CoreRules rules,
                                            DistanceCalculator distance, DeviceState initialState,
@@ -233,22 +234,25 @@ public final class FieldSessionEngine {
         long now = clock.elapsedRealtimeNanos();
         ServerTimeReference ref = referenceOf(view, now, clock.bootId());
         if (ref == null) throw new IllegalArgumentException("serverNow 누락");
+        Long startedAt = Rfc3339.parseEpochMs(view.startedAt);
+        if (startedAt == null) throw new IllegalArgumentException("startedAt 누락");
         SessionContext ctx = new SessionContext(view.sessionId, view.sensorId, s.version, s.ruleVersion,
                 view.coreRuleVersion);
         SensorTarget target = new SensorTarget(b.labId, b.bleName, PacketType.valueOf(b.packetType));
         MiningRules mining = MiningRules.fromSettings(s.initialHp, s.miningDamageUnitsPerMs,
                 s.minBleAnimationIntervalMs, s.pickaxeLevel);
         return new FieldSessionEngine(clock, rules, distance, ctx, target, b.latitude, b.longitude, s, mining,
-                queue, evidenceStore, eventIds, Rfc3339.parseEpochMs(view.gpsDeadlineAt), ref, initialState);
+                queue, evidenceStore, eventIds, Rfc3339.parseEpochMs(view.gpsDeadlineAt), ref, startedAt, initialState);
     }
 
     // ---------------------------------------------------------------- 서버 응답
 
     /**
-     * GPS 인증 성공 응답(status=ACTIVE)을 처음 적용한다. 이 순간이 ACTIVE 기준점이다.
+     * GPS 인증 성공 응답(status=ACTIVE)을 처음 적용한다. ACTIVE 기준점은 응답의 activeAt이다.
      * 이미 ACTIVE면 아무것도 바꾸지 않는다.
      *
      * @return 이번 호출로 ACTIVE를 시작했으면 true
+     * @throws IllegalArgumentException activeAt이 없거나 serverNow보다 늦음. 이때 엔진 상태는 바뀌지 않는다
      */
     public boolean onActiveResponse(SessionViewDto view) {
         if (activeTimeline != null) return false;
@@ -258,9 +262,13 @@ public final class FieldSessionEngine {
         if (!"ACTIVE".equals(view.status)) throw new IllegalArgumentException("ACTIVE 응답이 아니다");
         long now = clock.elapsedRealtimeNanos();
         String boot = clock.bootId();
+        Long activeAt = Rfc3339.parseEpochMs(view.activeAt);
+        if (activeAt == null) throw new IllegalArgumentException("activeAt 누락");
         ServerTimeReference ref = referenceOf(view, now, boot);
-        if (ref != null) serverTime = ref;
-        activeClock = PhaseClock.start(Phase.ACTIVE, now, boot, serverTime);
+        if (ref == null) ref = serverTime;
+        PhaseClock activeAnchor = PhaseClock.anchoredAt(Phase.ACTIVE, activeAt, boot, ref); // 검사가 끝난 뒤에 상태를 바꾼다
+        serverTime = ref;
+        activeClock = activeAnchor;
         activeTimeline = new PhaseTimeline(activeClock, rules, sensorLatitude, sensorLongitude, distance,
                 deviceState, pendingTimeline.isSessionTargetObserved());
         mining = new MiningSession(activeTimeline, miningRules);

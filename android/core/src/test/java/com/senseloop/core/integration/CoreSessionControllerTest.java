@@ -143,6 +143,7 @@ public class CoreSessionControllerTest {
         v.sessionId = "s1";
         v.sensorId = "sensor 01";
         v.status = status;
+        v.activeAt = "2026-11-22T06:00:00Z";
         v.serverNow = "2026-11-22T06:00:00Z";
         v.coreRuleVersion = CoreRules.DEFAULT_VERSION;
         return v;
@@ -171,6 +172,21 @@ public class CoreSessionControllerTest {
     }
 
     // ---------------------------------------------------------------- 시작
+
+    @Test
+    public void activeResponseWithoutActiveAt_stopsFieldInputsInsteadOfCrashing() {
+        server.start.add(ApiResult.success(201, FieldSessionEngineTest.startView(CoreRules.DEFAULT_VERSION)));
+        controller.startMission("sensor 01", "ui-1");
+        controller.onLocation(fix(35));
+        SessionViewDto active = view("ACTIVE");
+        active.activeAt = null;
+        server.gps.add(ApiResult.success(200, active));
+        controller.tick();
+        assertEquals(1, fieldStops);
+        assertNull("현장 엔진을 내렸다", controller.getFieldSessionId());
+        assertSame("세션은 서버 상태로 보여 준다", Stage.ACTIVE, last().stage);
+        controller.tick(); // 엔진이 없어도 이어서 돈다
+    }
 
     @Test
     public void startResponseLost_nextClickReusesRequestIdThenStartsField() {

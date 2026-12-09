@@ -345,7 +345,14 @@ public final class CoreSessionController {
         if (r.isSuccess() && r.getBody() != null) {
             SessionViewDto view = r.getBody();
             if ("ACTIVE".equals(view.status) && engine != null && sessionId.equals(engine.getSessionId())) {
-                engine.onActiveResponse(view);
+                try {
+                    engine.onActiveResponse(view);
+                } catch (IllegalArgumentException e) {
+                    // activeAt이 없거나 모순되면 서버가 받아 줄 기준점을 만들 수 없다.
+                    // 그래서 시작 응답 때처럼 현장 입력을 끄고, 세션은 서버 상태만 보여 준다.
+                    io.stopFieldInputs();
+                    engine = null;
+                }
             }
             applyView(view);
             return;

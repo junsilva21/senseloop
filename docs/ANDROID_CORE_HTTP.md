@@ -64,6 +64,8 @@ CoreIntegration.install(this, CoreServerFactory.create(this), null);
 | 401 `AUTH_REQUIRED`가 계속 옴 | Backend DB(`senseloop_dev.sqlite3`)를 지웠는데 앱에는 예전 토큰이 남음 | 앱 데이터를 지운다. 코드로는 `AccountTokenProvider.reset()` |
 | 연결 실패 | `adb reverse`를 안 했거나 Backend가 꺼져 있음 | `adb reverse --list`로 확인하고 `/health`를 본다 |
 | 세션을 시작하면 GPS 입력이 안 켜짐 | 시작 응답 `settings`에 `minBleAnimationIntervalMs`가 없음 | Backend가 이 키를 넣어야 한다(PR #9 리뷰 P1-1) |
+| GPS 인증 뒤 현장 입력이 꺼짐 | GPS 인증 응답에 `activeAt`이 없거나 `serverNow`보다 늦음 | Backend 응답을 확인한다. Core는 ACTIVE 기준점을 `activeAt`으로 정하므로 이 값이 없으면 엔진을 내린다 |
+| 관측이 모두 `OBSERVATION_TIME_INVALID`로 거절됨 | 관측의 `phaseAnchorAt`이 서버의 `startedAt`·`activeAt`과 ms까지 같지 않음 | Core는 두 값을 기준점으로 쓴다(`PhaseClock.anchoredAt`). 이 증상이 나오면 서버 응답의 두 값과 관측 JSON을 대조한다 |
 
 등록이 실패한 이유는 `AccountTokenProvider.lastFailure()`로 볼 수 있다.
 
