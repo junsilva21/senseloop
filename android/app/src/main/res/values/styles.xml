@@ -9,6 +9,15 @@
     <item name="android:colorAccent">@color/primary</item>
   </style>
   <style name="UiTitle"><item name="android:textSize">24sp</item><item name="android:textStyle">bold</item><item name="android:textColor">@color/navy</item></style>
+  <style name="PlayHeading" parent="UiTitle">
+    <item name="android:textSize">30sp</item>
+    <item name="android:fontFamily">sans-serif-black</item>
+    <item name="android:lineSpacingExtra">2dp</item>
+  </style>
+  <style name="PlayCaption" parent="UiNote">
+    <item name="android:textSize">14sp</item>
+    <item name="android:lineSpacingExtra">3dp</item>
+  </style>
   <style name="UiSectionTitle"><item name="android:textSize">18sp</item><item name="android:textStyle">bold</item><item name="android:textColor">@color/navy</item></style>
   <style name="UiText"><item name="android:textSize">15sp</item><item name="android:textColor">@color/navy</item></style>
   <style name="UiNote"><item name="android:textSize">13sp</item><item name="android:textColor">@color/soft</item></style>

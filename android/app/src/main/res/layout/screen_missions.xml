@@ -1,31 +1,67 @@
-<?xml version='1.0' encoding='UTF-8'?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:fillViewport="true">
-  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
-    <TextView style="@style/UiTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="미션 선택"/>
-    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/bg_panel" android:padding="14dp" android:layout_marginBottom="16dp">
-      <TextView style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="4dp" android:text="확정 재화 1,200 · 보유 7 / 예약 0 / 최대 20" android:id="@+id/txtWalletSummary"/>
-      <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="0dp" android:text="점유 세션 없음 · 신규 시작은 서버 조건 확인" android:id="@+id/txtOccupancy"/>
-      <Button android:id="@+id/btnSessionRecovery" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="미확인 원세션 확인 (데모)" style="@style/UiSecondaryButton"/>
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:padding="16dp">
+
+        <LinearLayout
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:background="@drawable/bg_explore_hero" android:gravity="center_vertical"
+            android:orientation="horizontal" android:padding="16dp">
+
+            <LinearLayout
+                android:layout_width="0dp" android:layout_height="wrap_content"
+                android:layout_weight="1" android:orientation="vertical">
+
+                <TextView
+                    style="@style/PlayHeading" android:layout_width="match_parent"
+                    android:layout_height="wrap_content" android:text="캠퍼스 탐험" />
+
+                <TextView
+                    style="@style/PlayCaption" android:layout_width="match_parent"
+                    android:layout_height="wrap_content" android:layout_marginTop="4dp"
+                    android:text="캠퍼스 곳곳에서 알을 찾아 몬스터를 모아 보세요." />
+            </LinearLayout>
+
+            <ImageView
+                android:layout_width="82dp" android:layout_height="93dp"
+                android:layout_marginStart="6dp" android:importantForAccessibility="no"
+                android:scaleType="fitCenter" android:src="@drawable/egg_0" />
+        </LinearLayout>
+
+        <Button
+            android:id="@+id/btnSessionRecovery" style="@style/UiSecondaryButton"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="8dp" android:text="진행 중인 탐험 확인" android:visibility="gone" />
+
+        <LinearLayout
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="12dp" android:layout_marginBottom="6dp"
+            android:gravity="center_vertical" android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnRecommended" style="@style/UiSecondaryButton"
+                android:layout_width="0dp" android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp" android:layout_weight="1"
+                android:text="추천 장소" />
+
+            <Button
+                android:id="@+id/btnManual" style="@style/UiSecondaryButton"
+                android:layout_width="0dp" android:layout_height="wrap_content"
+                android:layout_weight="1" android:text="직접 고르기" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/dynamicMissionList"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical" />
+
+        <TextView
+            android:id="@+id/txtWalletSummary" style="@style/PlayCaption"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:gravity="center" android:padding="8dp" android:visibility="gone" />
     </LinearLayout>
-    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginBottom="8dp">
-      <Button android:id="@+id/btnRecommended" style="@style/UiPrimaryButton" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="추천 미션"/>
-      <Button android:id="@+id/btnManual" style="@style/UiSecondaryButton" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="수동 참여"/>
-    </LinearLayout>
-    <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="추천 점수는 미션 방문 우선순위이며 등급·확률을 뜻하지 않습니다."/>
-    <LinearLayout android:id="@+id/dynamicMissionList" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone"/><LinearLayout android:id="@+id/cardRecommended07" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/bg_panel" android:padding="14dp" android:layout_marginBottom="16dp">
-      <TextView style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="sensor 07 · 공학관 부근 (예시)"/>
-      <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="4dp" android:text="추천 점수 180 · 참여 가능"/>
-      <Button android:id="@+id/btnOpen07" style="@style/UiPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="sensor 07 상세"/>
-    </LinearLayout>
-    <LinearLayout android:id="@+id/cardRecommended15" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/bg_panel" android:padding="14dp" android:layout_marginBottom="16dp">
-      <TextView style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="sensor 15 · 캠퍼스 북측 (예시)"/>
-      <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="4dp" android:text="추천 점수 70 · 참여 가능"/>
-      <Button android:id="@+id/btnOpen15" style="@style/UiPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="sensor 15 상세"/>
-    </LinearLayout>
-    <LinearLayout android:id="@+id/cardManual31" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/bg_panel" android:padding="14dp" android:layout_marginBottom="16dp">
-      <TextView style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="sensor 31 · 관리자 점검 대기 (예시)"/>
-      <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="4dp" android:text="수동 참여 허용 · 추천 점수 비공개"/>
-      <Button android:id="@+id/btnOpen31" style="@style/UiPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="sensor 31 상세"/>
-    </LinearLayout>
-  </LinearLayout>
 </ScrollView>

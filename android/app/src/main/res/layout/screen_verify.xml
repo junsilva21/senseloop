@@ -1,20 +1,52 @@
-<?xml version='1.0' encoding='UTF-8'?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:fillViewport="true">
-  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
-    <TextView android:id="@+id/txtVerifyHeading" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="14dp" android:text="현장 검증·서버 처리 대기" style="@style/UiTitle"/>
-    <ImageView android:id="@+id/imgVerifyEgg" android:layout_width="match_parent" android:layout_height="160dp" android:scaleType="fitCenter" android:src="@drawable/egg_3" android:contentDescription="검증 중 공통 알"/>
-    <ProgressBar android:id="@+id/progressVerify" android:layout_width="match_parent" android:layout_height="4dp" android:indeterminate="true" android:indeterminateTint="@color/primary" style="?android:attr/progressBarStyleHorizontal"/>
-    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/bg_panel" android:padding="16dp" android:layout_marginTop="12dp" android:layout_marginBottom="16dp">
-      <TextView android:id="@+id/txtVerifyStatus" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="10dp" android:text="데모: 서버 상태 미연결" style="@style/UiText"/>
-      <TextView android:id="@+id/txtVerifyGuidance" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="10dp" android:text="검증 대기 안내" style="@style/UiNote"/>
-      <TextView android:id="@+id/txtVerifyDeadline" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="0dp" android:text="접수/영속 저장/검증은 서로 다른 단계입니다." style="@style/UiNote"/>
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:padding="20dp">
+
+        <TextView
+            android:id="@+id/txtVerifyHeading" style="@style/PlayHeading"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="10dp" android:gravity="center" />
+
+        <FrameLayout
+            android:layout_width="match_parent" android:layout_height="212dp"
+            android:layout_marginTop="14dp" android:background="@drawable/bg_explore_hero">
+
+            <ImageView
+                android:id="@+id/imgWaitingEgg" android:layout_width="170dp"
+                android:layout_height="170dp" android:layout_gravity="center"
+                android:background="@drawable/bg_egg_glow" android:contentDescription="금이 간 알"
+                android:padding="12dp" android:scaleType="fitCenter" android:src="@drawable/egg_3" />
+        </FrameLayout>
+
+        <TextView
+            android:id="@+id/txtVerifyGuidance" style="@style/UiText"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="16dp" android:gravity="center"
+            android:accessibilityLiveRegion="polite" />
+
+        <Button
+            android:id="@+id/btnRefresh" style="@style/UiPrimaryButton"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="14dp" android:text="결과 확인" />
+
+        <Button
+            android:id="@+id/btnSubmitProof" style="@style/UiSecondaryButton"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="탐험 결과 다시 보내기" android:visibility="gone" />
+
+        <Button
+            android:id="@+id/btnCancelVerify" style="@style/UiSecondaryButton"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="탐험 그만두기" android:visibility="gone" />
+
+        <Button
+            android:id="@+id/btnVerifyMissions" style="@style/UiSecondaryButton"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="탐험 목록" android:visibility="gone" />
     </LinearLayout>
-    <Button android:id="@+id/btnSubmitProof" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="데모: 기존 정시 완료 근거 제출" style="@style/UiPrimaryButton"/>
-    <Button android:id="@+id/btnRefresh" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="원세션 상태 조회 (데모)" style="@style/UiSecondaryButton"/>
-    <Button android:id="@+id/btnCancelVerify" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="데모: 미션 취소 요청" style="@style/UiSecondaryButton"/>
-    <TextView android:id="@+id/txtDemoScenario" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="4dp" android:text="▼ 검수용 상태 시나리오 · 실제 서버 데이터 아님" style="@style/UiNote"/>
-    <Spinner android:id="@+id/spinnerDemoStages" android:layout_width="match_parent" android:layout_height="48dp" android:background="@drawable/bg_panel"/>
-    <Button android:id="@+id/btnDemoCompleted" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="데모: 서버 COMPLETED 결과 주입" style="@style/UiPrimaryButton"/>
-    <Button android:id="@+id/btnDemoFailed" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="데모: 서버 FAILED 결과 주입" style="@style/UiSecondaryButton"/>
-  </LinearLayout>
 </ScrollView>

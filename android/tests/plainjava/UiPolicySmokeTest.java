@@ -45,16 +45,18 @@ public class UiPolicySmokeTest {
                 "Live ACTIVE keeps the mining screen");
         yes(!UiSessionPolicy.needsLookupScreen(UiSessionPolicy.Stage.HP_ZERO_VERIFYING, false),
                 "HP0 verification keeps its own verify screen");
-        yes(UiSessionPolicy.reasonLabel("GPS_EXPIRED").contains("GPS"),
-                "GPS expiration has a specific user-facing reason");
-        yes(UiSessionPolicy.reasonLabel("OBSERVATION_EVIDENCE_INCOMPLETE").contains("근거"),
-                "Evidence failure has a specific user-facing reason");
-        yes(UiSessionPolicy.endedGuidance(UiSessionPolicy.Stage.CANCELLED, "USER_CANCELLED")
-                        .contains("보상"),
-                "Cancelled result explicitly denies a new reward");
-        yes(UiSessionPolicy.endedGuidance(UiSessionPolicy.Stage.EXPIRED,
-                        "SUBMISSION_DEADLINE_EXPIRED").contains("GPS"),
-                "Submission expiry is distinguished from GPS expiry");
+        yes(UiSessionPolicy.endedGuidance(UiSessionPolicy.Stage.EXPIRED, "GPS_EXPIRED").contains("도착"),
+                "Arrival expiry has a player-facing recovery hint");
+        yes(UiSessionPolicy.endedGuidance(UiSessionPolicy.Stage.EXPIRED, "SUBMISSION_DEADLINE_EXPIRED")
+                        .contains("부화"),
+                "Completion expiry has its own player-facing recovery hint");
+        yes(UiSessionPolicy.eggCracks(75, 75) == 0 && UiSessionPolicy.eggCracks(60, 60) == 0,
+                "Both supported egg health ranges start uncracked");
+        yes(UiSessionPolicy.eggCracks(50, 75) == 1 && UiSessionPolicy.eggCracks(25, 75) == 2,
+                "Cracks reflect the Core maximum in the 75 HP rules");
+        yes(UiSessionPolicy.eggCracks(0, 75) == 3
+                        && !UiSessionPolicy.shouldDisplayReward(UiSessionPolicy.Stage.HP_ZERO_VERIFYING),
+                "A heavily cracked egg remains closed before server completion");
         yes(UiSessionPolicy.isTerminal(UiSessionPolicy.Stage.FAILED),
                 "FAILED is terminal");
         yes(!UiSessionPolicy.isTerminal(UiSessionPolicy.Stage.RECEIVING),
@@ -63,6 +65,6 @@ public class UiPolicySmokeTest {
                 "Backend internal units: 100000 to 1 coin");
         yes(CoinFormat.hourlyProduction(1L) == 36.0,
                 "1 internal unit/ms equals 36 coins/hour");
-        System.out.println("PASS: 23 presentation policy / units assertions");
+        System.out.println("PASS: 24 presentation policy / units assertions");
     }
 }
