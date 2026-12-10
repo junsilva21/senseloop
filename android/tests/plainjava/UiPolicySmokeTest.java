@@ -77,6 +77,14 @@ public class UiPolicySmokeTest {
                 "Backend internal units: 100000 to 1 coin");
         yes(CoinFormat.hourlyProduction(1L) == 36.0,
                 "1 internal unit/ms equals 36 coins/hour");
-        System.out.println("PASS: 30 presentation policy / units assertions");
+        for (UiSessionPolicy.Stage stage : UiSessionPolicy.Stage.values()) {
+            boolean failure = stage == UiSessionPolicy.Stage.FAILED
+                    || stage == UiSessionPolicy.Stage.CANCELLED || stage == UiSessionPolicy.Stage.EXPIRED;
+            yes(UiSessionPolicy.shouldShowEscape(stage, true) == failure,
+                    "Only a confirmed unsuccessful terminal state may show escape: " + stage);
+            yes(!UiSessionPolicy.shouldShowEscape(stage, false),
+                    "A mission without a silhouette must not show escape: " + stage);
+        }
+        System.out.println("PASS: presentation policy / units assertions including all escape states");
     }
 }

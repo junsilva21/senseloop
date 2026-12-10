@@ -12,6 +12,9 @@
       <TextView style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="곡괭이" android:id="@+id/txtShopPickaxe"/>
       <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="다음 강화 비용" android:id="@+id/txtShopNext"/>
     </LinearLayout>
+    <TextView android:id="@+id/txtShopEffect" style="@style/UiText"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginBottom="12dp" />
     <Button android:id="@+id/btnUpgrade" style="@style/UiPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="곡괭이 강화"/>
   </LinearLayout>
 </ScrollView>

@@ -93,7 +93,10 @@ public final class CoreUiAdapter implements UiIntegrationContract, CoreSessionCo
         this.scanner = new BleScannerManager(activity, new BleScannerManager.Listener() {
             @Override public void onAdvertisement(final AdvertisementInput input) {
                 handler.post(new Runnable() {
-                    @Override public void run() { controller.onAdvertisement(input); }
+                    @Override public void run() {
+                        FieldSessionEngine.AdResult result = controller.onAdvertisement(input);
+                        if (result != null && result.strikeCue != null) activity.applyCoreStrikeCue();
+                    }
                 });
             }
 
