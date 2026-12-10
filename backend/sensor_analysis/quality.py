@@ -164,6 +164,7 @@ def _evaluate_fields(tracker, scope, at, transitions):
 
 def evaluate_measurement_quality(
     rows: Iterable[HistoryRow], *, as_of: datetime,
+    previous: QualityReport | None = None,
 ) -> QualityReport:
     """Replay first assessments in availability order and use actual measurement
     time for the latest independent samples. No external I/O or game-state change.
@@ -173,6 +174,9 @@ def evaluate_measurement_quality(
     The ten-minute promotion window includes its exact left boundary.
     New promotions occur on accepted assessment batches, not on empty ticks.
     Same-time contradictory samples are ambiguous, not proof of error/recovery.
+    When continuing from a checkpoint, the caller must supply only previously
+    unprocessed fingerprints in chronological acceptance order. Only new
+    transitions are returned.
     """
     as_of = _utc(as_of)
     ordered = sorted(
@@ -183,6 +187,18 @@ def evaluate_measurement_quality(
     trackers = defaultdict(_Tracker)
     transitions = []
     latest_timestamp = {}
+    if previous is not None:
+        if previous.rule_version != RULE_VERSION or previous.evaluated_at > as_of:
+            raise ValueError("Incompatible quality checkpoint.")
+        if any(_utc(row.evaluated_at) < previous.evaluated_at for row in ordered):
+            raise ValueError("Quality acceptance time precedes the checkpoint.")
+        for scope, snapshot in previous.snapshots.items():
+            trackers[scope] = _Tracker(
+                {item.measured_at: item for item in snapshot.latest},
+                {reason.code: reason for reason in snapshot.reasons},
+            )
+            if scope.metric == "TIMESTAMP" and snapshot.latest:
+                latest_timestamp[scope] = snapshot.latest[-1].measured_at
 
     for at, batch in groupby(ordered, key=lambda row: _utc(row.evaluated_at)):
         touched = set()

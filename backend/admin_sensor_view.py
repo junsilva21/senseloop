@@ -16,6 +16,10 @@ from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 from admin_measurement_history import render_measurement_history
+from admin_quality_view import (
+    quality_missing_inputs, reason_label, render_quality_detail, sensor_quality_reasons,
+)
+from measurement_quality_store import read_quality_checkpoints, read_recent_quality_transitions
 from direct_history_pipeline import KST
 from sensor_measurement_history import read_direct_measurement_history, read_measurement_history
 from sensor_analysis.history import canonical_sensor
@@ -121,6 +125,8 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
             db.execute("BEGIN")
             direct = read_direct_snapshots(db, as_of=now, max_sync_lag=max_sync_lag)
             fields = read_field_evidence(db, as_of=now)
+            quality = read_quality_checkpoints(db, as_of=now)
+            quality_events = read_recent_quality_transitions(db, selected, as_of=now) if selected else ()
             missions = recent_missions(db, selected) if selected else ""
             history = read_direct_measurement_history(db, selected, as_of=now) if selected else None
             mobile_history = (
@@ -131,13 +137,17 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
         selected_detail = ""
         for sensor_id, status in direct.items():
             field = fields[sensor_id]
-            missing = ["항목별 종합 품질 평가"]
+            quality_reasons = sensor_quality_reasons(quality, sensor_id)
+            missing = quality_missing_inputs(quality, sensor_id)
             if not status.latest_available or status.last_direct_at is None:
                 missing.append("최신 Direct 자료")
-            state, level = summarize_confirmed_reasons(status, field, missing_inputs=tuple(missing))
-            reasons = " / ".join(
-                display_reason(reason) for reason in (status.reason, field.ble_reason) if reason
-            ) or "확인된 활성 사유 없음"
+            state, level = summarize_confirmed_reasons(
+                status, field, missing_inputs=tuple(missing),
+                quality_reasons=tuple(reason for _, reason in quality_reasons),
+            )
+            labels = [display_reason(reason) for reason in (status.reason, field.ble_reason) if reason]
+            labels += [escape(reason_label(scope, reason.code)) for scope, reason in quality_reasons]
+            reasons = " / ".join(labels) or "확인된 활성 사유 없음"
             direct_sync = (
                 display_reason(status.unavailable_reason or "HISTORY_NOT_CHECKED")
                 if not status.latest_available
@@ -157,6 +167,7 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                     f"<dt>마지막 미션 최종 완료 (사건 B)</dt><dd>{last_completed} · {gap}</dd>"
                     f"<dt>분석 규칙</dt><dd>{ANALYSIS_RULE_VERSION}</dd>"
                     f"</dl></section>"
+                    + render_quality_detail(sensor_id, quality, quality_events)
                 )
             if need not in ("ALL", level or "UNKNOWN"):
                 continue

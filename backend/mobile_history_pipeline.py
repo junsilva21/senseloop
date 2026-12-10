@@ -13,6 +13,9 @@ from direct_history_batch import HistoryBatchResult, collect_history_batch
 from direct_history_pipeline import KST, first_assessment, prepare_storage, utc
 from history_client import HistoryClient, HistoryRetryLater
 from history_sync import sync_next_page
+from measurement_quality_store import (
+    initialize_quality_path, prepare_quality_storage, store_completed_quality_window,
+)
 from sensor_analysis.history import SENSORS, canonical_sensor
 
 
@@ -49,6 +52,7 @@ def collect_mobile_window(
     with closing(sqlite3.connect(db_path)) as db:
         # The existing assessment table stores both modes and retains first decisions.
         prepare_storage(db)
+        prepare_quality_storage(db)
         db.execute("""
             CREATE TABLE IF NOT EXISTS mobile_history_windows (
                 window_key TEXT PRIMARY KEY,
@@ -65,6 +69,7 @@ def collect_mobile_window(
                 ON mobile_history_windows (sensor, end_at)
         """)
         with db:
+            initialize_quality_path(db, sensor_id, "mobile")
             db.execute(
                 "INSERT OR IGNORE INTO mobile_history_windows (window_key, sensor, end_at) VALUES (?, ?, ?)",
                 (key, sensor_id, end.isoformat()),
@@ -134,6 +139,7 @@ def collect_mobile_window(
 
     checked_at = utc(clock())
     with closing(sqlite3.connect(db_path)) as db, db:
+        store_completed_quality_window(db, sensor_id, "mobile", key, checked_at)
         db.execute(
             """UPDATE mobile_history_windows SET checked_at=?, failed_at=NULL, error=NULL
                WHERE window_key=?""",
