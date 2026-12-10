@@ -158,3 +158,29 @@ class MeasurementQualityTest(unittest.TestCase):
                 sample(2, temp=-50)]
         for mode in ("direct", "mobile"):
             self.assertNotIn("PERSISTENT_MEASUREMENT_ERROR", reasons(report(rows, 2), mode=mode))
+
+    def test_recovery_requires_three_consecutive_normals_after_new_error(self):
+        rows = [sample(n, temp=-50) for n in (0, 1, 2)]
+        rows += [sample(3), sample(4), sample(5, temp=-50),
+                 sample(6), sample(7), sample(8)]
+        code = "PERSISTENT_MEASUREMENT_ERROR"
+        scope = QualityScope(SENSOR, "direct", "TEMP")
+        # Normal, normal, error, normal, normal: no recovery.
+        for minute in range(3, 8):
+            with self.subTest(minute=minute):
+                result = report(rows, minute)
+                reason = reasons(result)[code]
+                self.assertEqual(("INSPECTION_CANDIDATE", "HIGH"),
+                                 (reason.state, reason.need_level))
+                self.assertEqual(NOW + timedelta(minutes=2), reason.activated_at)
+                self.assertFalse(any(e.scope == scope and e.code == code and
+                                     e.action == "CLEARED" for e in result.transitions))
+        # The latest three normals must all follow the intervening error.
+        recovered = report(rows, 8)
+        self.assertEqual({}, reasons(recovered))
+        cleared = [e for e in recovered.transitions
+                   if e.scope == scope and e.code == code and e.action == "CLEARED"]
+        self.assertEqual(1, len(cleared))
+        self.assertEqual(NOW + timedelta(minutes=8), cleared[0].at)
+        self.assertEqual([NOW + timedelta(minutes=n) for n in (6, 7, 8)],
+                         [item.measured_at for item in cleared[0].evidence])
