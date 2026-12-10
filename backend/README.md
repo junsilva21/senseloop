@@ -87,3 +87,10 @@ Python 실행 파일, 기존 DB 백업, 동일 Research 키의 다른 워커 종
 않습니다. 공백 48시간 이상 및 완료 이력 없음은 별도 조회 조건입니다.
 현재 운영 Gate/알려진 문제 설정은 아직 연동되지 않아 별도 필터를 제공하지
 않습니다.
+
+## Backend 내부 분석 결과 조회
+
+`analysis_snapshot.read_analysis_snapshot(db)`로 관리자와 동일한 센서 상태,
+필요도, 활성 사유 및 최종 완료 기준 현장 공백을 읽을 수 있습니다.
+게임 미션/운영 Gate에는 아직 연결하지 않으며, 내부 데이터 계약은
+[sensor_analysis/ANALYSIS_CONTRACT.md](sensor_analysis/ANALYSIS_CONTRACT.md)를 참고하세요.
