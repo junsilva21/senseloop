@@ -1,7 +1,6 @@
 """Collect one sensor's Direct history window and evaluate its freshness."""
 
 import json
-import sqlite3
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -10,6 +9,7 @@ from typing import Callable
 from urllib.error import HTTPError, URLError
 
 from direct_status import DirectReason, DirectStatus, evaluate_direct
+from history_database import HistoryDatabase, connect_history_database
 from history_client import HistoryClient, HistoryRetryLater
 from history_sync import sync_next_page
 from measurement_quality_store import (
@@ -149,7 +149,7 @@ def saved_result(db, sensor, window_key, row):
 
 
 def collect_direct_window(
-    db_path: str | Path,
+    db_path: HistoryDatabase,
     client: HistoryClient,
     *,
     sensor: str,
@@ -170,7 +170,7 @@ def collect_direct_window(
     window_key = json.dumps(["direct-analysis-v1", sensor_id, start.isoformat(), end.isoformat()])
     end_at = end.isoformat()
 
-    with closing(sqlite3.connect(db_path)) as db:
+    with closing(connect_history_database(db_path)) as db:
         prepare_storage(db)
         prepare_quality_storage(db)
         with db:
@@ -226,7 +226,7 @@ def collect_direct_window(
 
     def unavailable(message: str, retry_after_seconds: float | None = None):
         failed_at = utc(clock())
-        with closing(sqlite3.connect(db_path)) as db, db:
+        with closing(connect_history_database(db_path)) as db, db:
             db.execute(
                 """INSERT INTO direct_history_failures (window_key, failed_at, error)
                    SELECT window_key, ?, ? FROM direct_history_windows
@@ -262,7 +262,7 @@ def collect_direct_window(
         return unavailable("INVALID_HISTORY_RESPONSE")
 
     checked_at = utc(clock())
-    with closing(sqlite3.connect(db_path)) as db, db:
+    with closing(connect_history_database(db_path)) as db, db:
         (latest,) = db.execute(
             "SELECT last_direct_at FROM direct_history_windows WHERE window_key = ?",
             (window_key,),

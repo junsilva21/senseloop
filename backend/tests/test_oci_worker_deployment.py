@@ -13,6 +13,9 @@ from urllib.parse import parse_qs, urlsplit
 
 from admin_sensor_view import create_admin_router, display_time
 from direct_sync_worker import main
+from history_database import (
+    ExistingHistoryDatabase, HistoryDatabaseUnavailable, connect_history_database,
+)
 
 
 class OciWorkerDeploymentTest(unittest.TestCase):
@@ -28,10 +31,12 @@ class OciWorkerDeploymentTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def cli(self):
+    def cli(self, *, once=True, include_mobile=False):
         return patch("sys.argv", [
             "direct_sync_worker", "--db", str(self.path),
-            "--require-existing-db", "--once",
+            "--require-existing-db",
+            *(["--once"] if once else []),
+            *(["--include-mobile"] if include_mobile else []),
         ])
 
     @patch("history_client.urlopen")
@@ -126,3 +131,93 @@ class OciWorkerDeploymentTest(unittest.TestCase):
             self.assertEqual(["sensor 01"], report["failedSensors"])
             self.assertEqual({"sensor 01": "HTTP 403"}, report["failureReasons"])
         self.assertNotIn("test-key", stdout.getvalue())
+
+
+    @patch("history_client.sleep")
+    @patch("history_client.urlopen")
+    def test_database_moved_after_first_cycle_never_recreated(self, request, _):
+        from main import open_database
+        with closing(open_database()) as db, db:
+            db.execute("CREATE TABLE deploy_test_marker (value TEXT)")
+            db.execute("INSERT INTO deploy_test_marker VALUES ('keep me')")
+
+        request.side_effect = lambda *a, **kw: io.BytesIO(
+            b'{"rows":[],"next_cursor":null}'
+        )
+        moved = self.path.with_name("moved.sqlite3")
+        count_at_move = []
+
+        def after_first_cycle(_delay):
+            # All SQLite handles from the completed cycle must be closed here.
+            count_at_move.append(request.call_count)
+            self.path.rename(moved)
+
+        with self.cli(once=False), patch("direct_sync_worker.sleep", side_effect=after_first_cycle), \
+                redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr, \
+                self.assertRaises(SystemExit) as exc:
+            main()
+
+        self.assertEqual(2, exc.exception.code)
+        self.assertIn("Existing SQLite database required", stderr.getvalue())
+        self.assertTrue(all(json.loads(row)["complete"] for row in stdout.getvalue().splitlines()))
+        self.assertEqual([request.call_count], count_at_move)
+        self.assertGreater(request.call_count, 0)
+        self.assertFalse(self.path.exists())
+        with closing(sqlite3.connect(moved)) as db:
+            self.assertEqual(("keep me",), db.execute("SELECT value FROM deploy_test_marker").fetchone())
+            self.assertEqual(34, db.execute(
+                "SELECT COUNT(DISTINCT sensor) FROM direct_history_windows WHERE checked_at IS NOT NULL"
+            ).fetchone()[0])
+
+    @patch("history_client.sleep")
+    @patch("history_client.urlopen")
+    def test_all_direct_and_mobile_collection_connections_use_mode_rw(self, request, _):
+        # Exercise URI escaping, including a space and a reserved URI character.
+        self.path = self.path.with_name("shared #history.sqlite3")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("CREATE TABLE deploy_test_marker (value TEXT)")
+
+        modes = set()
+
+        def fake_history(req, timeout):
+            query = parse_qs(urlsplit(req.full_url).query)
+            modes.add(query["mode"][0])
+            if query["sensor"] == ["sensor 01"]:
+                # Also exercise both pipelines' failure-recording connections.
+                raise HTTPError(req.full_url, 403, "Forbidden", {}, None)
+            return io.BytesIO(b'{"rows":[],"next_cursor":null}')
+
+        request.side_effect = fake_history
+        original = sqlite3.connect
+        with self.cli(include_mobile=True), patch("sqlite3.connect", wraps=original) as connect, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(1, main())
+
+        self.assertEqual({"direct", "mobile"}, modes)
+        self.assertGreater(connect.call_count, 10)
+        expected_uri = self.path.absolute().as_uri() + "?mode=rw"
+        for call in connect.call_args_list:
+            self.assertEqual((expected_uri,), call.args)
+            self.assertIs(call.kwargs.get("uri"), True)
+
+    def test_disappearance_between_file_check_and_open_cannot_create_db(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("CREATE TABLE deploy_test_marker (value TEXT)")
+        target = ExistingHistoryDatabase(self.path.absolute())
+        moved = self.path.with_name("moved.sqlite3")
+
+        def remove_after_check(_path):
+            self.path.rename(moved)
+            return True
+
+        with patch.object(Path, "is_file", autospec=True, side_effect=remove_after_check), \
+                self.assertRaisesRegex(HistoryDatabaseUnavailable, "Cannot open the existing SQLite database"):
+            connect_history_database(target)
+        self.assertFalse(self.path.exists())
+        self.assertTrue(moved.exists())
+
+    def test_default_development_database_can_still_be_created(self):
+        self.assertFalse(self.path.exists())
+        with closing(connect_history_database(self.path)) as db, db:
+            db.execute("CREATE TABLE dev_test (value TEXT)")
+        self.assertTrue(self.path.exists())

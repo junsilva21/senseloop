@@ -1,16 +1,15 @@
 """Collect Research Mobile history without creating Direct or game-state evidence."""
 
 import json
-import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Callable, Iterable
 from urllib.error import HTTPError, URLError
 
 from direct_history_batch import HistoryBatchResult, collect_history_batch
 from direct_history_pipeline import KST, first_assessment, prepare_storage, utc
+from history_database import HistoryDatabase, connect_history_database
 from history_client import HistoryClient, HistoryRetryLater
 from history_sync import sync_next_page
 from measurement_quality_store import (
@@ -30,7 +29,7 @@ class MobileHistoryResult:
 
 
 def collect_mobile_window(
-    db_path: str | Path,
+    db_path: HistoryDatabase,
     client: HistoryClient,
     *,
     sensor: str,
@@ -49,7 +48,7 @@ def collect_mobile_window(
         raise ValueError("History window cannot end in the future.")
     key = json.dumps(["mobile-analysis-v1", sensor_id, start.isoformat(), end.isoformat()])
 
-    with closing(sqlite3.connect(db_path)) as db:
+    with closing(connect_history_database(db_path)) as db:
         # The existing assessment table stores both modes and retains first decisions.
         prepare_storage(db)
         prepare_quality_storage(db)
@@ -111,7 +110,7 @@ def collect_mobile_window(
         )
 
     def unavailable(message, retry_after_seconds=None):
-        with closing(sqlite3.connect(db_path)) as db, db:
+        with closing(connect_history_database(db_path)) as db, db:
             db.execute(
                 """UPDATE mobile_history_windows SET failed_at=?, error=?
                    WHERE window_key=? AND checked_at IS NULL""",
@@ -138,7 +137,7 @@ def collect_mobile_window(
         return unavailable("INVALID_HISTORY_RESPONSE")
 
     checked_at = utc(clock())
-    with closing(sqlite3.connect(db_path)) as db, db:
+    with closing(connect_history_database(db_path)) as db, db:
         store_completed_quality_window(db, sensor_id, "mobile", key, checked_at)
         db.execute(
             """UPDATE mobile_history_windows SET checked_at=?, failed_at=NULL, error=NULL
@@ -154,7 +153,7 @@ def collect_mobile_window(
 
 
 def collect_mobile_batch(
-    db_path: str | Path,
+    db_path: HistoryDatabase,
     client: HistoryClient,
     *,
     start: datetime,
