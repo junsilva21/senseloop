@@ -8,16 +8,27 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Generic, Iterable, Protocol, TypeVar
 
 from direct_history_pipeline import DirectHistoryResult, collect_direct_window, utc
 from history_client import HistoryClient
 from sensor_analysis.history import SENSORS, canonical_sensor
 
 
+class CollectedWindow(Protocol):
+    @property
+    def complete(self) -> bool: ...
+
+    @property
+    def retry_after_seconds(self) -> float | None: ...
+
+
+WindowResult = TypeVar("WindowResult", bound=CollectedWindow)
+
+
 @dataclass(frozen=True)
-class DirectBatchResult:
-    results: tuple[DirectHistoryResult, ...]
+class HistoryBatchResult(Generic[WindowResult]):
+    results: tuple[WindowResult, ...]
     deferred_sensors: tuple[str, ...]
     retry_at: datetime | None = None
 
@@ -38,16 +49,22 @@ def batch_sensor_ids(sensors: Iterable[str]) -> tuple[str, ...]:
     return tuple(sensor_ids)
 
 
-def collect_direct_batch(
+@dataclass(frozen=True)
+class DirectBatchResult(HistoryBatchResult[DirectHistoryResult]):
+    pass
+
+
+def collect_history_batch(
     db_path: str | Path,
     client: HistoryClient,
     *,
+    collect_window: Callable[..., WindowResult],
     start: datetime,
     end: datetime,
     sensors: Iterable[str] = SENSORS,
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-) -> DirectBatchResult:
-    """Run one batch at a time, sharing the database across retries."""
+) -> HistoryBatchResult[WindowResult]:
+    """Share the persisted API cooldown across Direct and Mobile batches."""
     sensor_ids = batch_sensor_ids(sensors)
     start, end = utc(start), utc(end)
     now = utc(clock())
@@ -69,11 +86,11 @@ def collect_direct_batch(
         if row is not None:
             retry_at = datetime.fromisoformat(row[0])
             if now < retry_at:
-                return DirectBatchResult((), sensor_ids, retry_at)
+                return HistoryBatchResult((), sensor_ids, retry_at)
 
-        results: list[DirectHistoryResult] = []
+        results: list[WindowResult] = []
         for index, sensor in enumerate(sensor_ids):
-            result = collect_direct_window(
+            result = collect_window(
                 db_path, client, sensor=sensor, start=start, end=end, clock=clock,
             )
             results.append(result)
@@ -85,8 +102,24 @@ def collect_direct_batch(
                         "ON CONFLICT(id) DO UPDATE SET retry_at = max(retry_at, excluded.retry_at)",
                         (retry_at.isoformat(timespec="microseconds"),),
                     )
-                return DirectBatchResult(tuple(results), sensor_ids[index + 1:], retry_at)
-    return DirectBatchResult(tuple(results), ())
+                return HistoryBatchResult(tuple(results), sensor_ids[index + 1:], retry_at)
+    return HistoryBatchResult(tuple(results), ())
+
+
+def collect_direct_batch(
+    db_path: str | Path,
+    client: HistoryClient,
+    *,
+    start: datetime,
+    end: datetime,
+    sensors: Iterable[str] = SENSORS,
+    clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+) -> DirectBatchResult:
+    batch = collect_history_batch(
+        db_path, client, collect_window=collect_direct_window,
+        start=start, end=end, sensors=sensors, clock=clock,
+    )
+    return DirectBatchResult(batch.results, batch.deferred_sensors, batch.retry_at)
 
 
 def main() -> int:
