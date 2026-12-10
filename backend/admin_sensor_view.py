@@ -91,7 +91,7 @@ REASON_OPTIONS = {
     "TIMESTAMP_ERROR": "측정 시각 오류 (모든 경로)",
 }
 DIRECT_SYNC_OPTIONS = {
-    "ALL": "전체", "VALID": "유효 측정 확인", "EMPTY": "조회 완료 · 유효 이력 없음",
+    "ALL": "전체", "VALID": "유효 측정 확인", "EMPTY": "조회 완료 · 해당 구간 유효 이력 없음",
     "UNAVAILABLE": "연결 실패·자료 확인 지연 등", "NOT_CHECKED": "수집 확인 이력 없음",
 }
 GAP_OPTIONS = {
