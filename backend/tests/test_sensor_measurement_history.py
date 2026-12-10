@@ -6,7 +6,10 @@ from tempfile import TemporaryDirectory
 
 from admin_measurement_history import metric_points, render_measurement_history
 from direct_history_pipeline import collect_direct_window
-from sensor_measurement_history import read_direct_measurement_history
+from mobile_history_pipeline import collect_mobile_window
+from sensor_measurement_history import (
+    compare_latest_measurements, read_direct_measurement_history, read_measurement_history,
+)
 
 
 NOW = datetime(2026, 12, 10, 4, tzinfo=timezone.utc)
@@ -121,3 +124,78 @@ class SensorMeasurementHistoryTest(unittest.TestCase):
         view = render_measurement_history(history)
         self.assertIn("조회 완료 12시간", view)
         self.assertIn("미확인 12시간", view)
+
+    def test_mobile_coverage_and_inclusive_nearest_comparison(self):
+        sensor = "sensor 31"
+        measured = NOW - timedelta(minutes=10)
+        early = measured - timedelta(seconds=60)
+        late = measured + timedelta(seconds=60)
+        self.collect(FIRST, NOW, ([
+            reading(early, sensor=sensor, temp=20),
+            reading(late, sensor=sensor, temp=30),
+        ], None), sensor=sensor)
+        collect_mobile_window(
+            self.path, HistorySource([([
+                reading(measured, sensor=sensor, mode="mobile", temp=25),
+            ], "continue"), TimeoutError()]),
+            sensor=sensor, start=FIRST, end=NOW, clock=lambda: NOW,
+        )
+        direct = read_measurement_history(self.db, sensor, mode="direct", as_of=NOW)
+        mobile = read_measurement_history(self.db, sensor, mode="mobile", as_of=NOW)
+        self.assertEqual((), direct.missing_ranges)
+        self.assertEqual(((FIRST, NOW),), mobile.missing_ranges)
+        self.assertEqual(1, len(mobile.measurements))
+        temp, gas = compare_latest_measurements(direct, mobile)
+        self.assertEqual(early, temp.direct.measured_at)
+        self.assertEqual("ECO2", gas.metric)
+        self.assertIsNone(gas.direct)
+        view = render_measurement_history(direct, mobile)
+        self.assertIn("Mobile eCO₂", view)
+        self.assertIn("60초", view)
+        self.assertIn("+5 °C", view)
+        self.assertIn("Mobile 조회 범위", view)
+        self.assertIn("가스 종류 미확정", view)
+        self.assertIn("같은 항목·종류의 60초 이내 Direct 유효값 없음", view)
+
+    def test_gas_kind_must_match_and_conflicting_direct_values_are_not_compared(self):
+        sensor = "sensor 31"
+        measured = NOW - timedelta(minutes=5)
+        direct_stamp = measured - timedelta(seconds=30)
+        self.collect(FIRST, NOW, ([
+            reading(direct_stamp, sensor=sensor, temp=20, co2=500),
+            reading(direct_stamp, sensor=sensor, temp=21, co2=500),
+        ], None), sensor=sensor)
+        collect_mobile_window(
+            self.path, HistorySource([([
+                reading(measured, sensor=sensor, mode="mobile", temp=23, co2=550),
+            ], None)]),
+            sensor=sensor, start=FIRST, end=NOW, clock=lambda: NOW,
+        )
+        mobile = read_measurement_history(self.db, sensor, mode="mobile", as_of=NOW)
+        with self.db:
+            self.db.execute("UPDATE direct_history_assessments SET gas_kind='CO2' WHERE mode='direct'")
+        direct = read_measurement_history(self.db, sensor, mode="direct", as_of=NOW)
+        temp, gas = compare_latest_measurements(direct, mobile)
+        self.assertEqual("DIRECT_VALUE_CONFLICT", temp.unavailable_reason)
+        self.assertIsNone(gas.direct)
+        # Future metadata can identify the same gas type. Matching is then allowed.
+        with self.db:
+            self.db.execute("UPDATE direct_history_assessments SET gas_kind='ECO2' WHERE mode='direct'")
+        direct = read_measurement_history(self.db, sensor, mode="direct", as_of=NOW)
+        temp, gas = compare_latest_measurements(direct, mobile)
+        self.assertIsNone(gas.unavailable_reason)
+        self.assertEqual(50, gas.mobile.usable_value("ECO2") - gas.direct.usable_value("ECO2"))
+
+    def test_mobile_direct_cross_mode_response_is_excluded(self):
+        sample = reading(NOW - timedelta(minutes=5), mode="mobile")
+        self.collect(FIRST, NOW, ([sample], None))
+        mobile = read_measurement_history(self.db, SENSOR, mode="mobile", as_of=NOW)
+        self.assertEqual((), mobile.measurements)
+        collect_mobile_window(
+            self.path, HistorySource([([sample], None)]),
+            sensor=SENSOR, start=FIRST, end=NOW, clock=lambda: NOW,
+        )
+        direct = read_measurement_history(self.db, SENSOR, mode="direct", as_of=NOW)
+        mobile = read_measurement_history(self.db, SENSOR, mode="mobile", as_of=NOW)
+        self.assertEqual((), direct.measurements)
+        self.assertEqual(1, len(mobile.measurements))

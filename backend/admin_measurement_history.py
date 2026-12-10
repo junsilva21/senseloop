@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from html import escape
 
 from direct_history_pipeline import KST
-from sensor_measurement_history import MeasurementHistory
+from sensor_measurement_history import MeasurementHistory, compare_latest_measurements
 
 
 GAS_NAMES = {"CO2": "CO₂", "ECO2": "eCO₂", "UNKNOWN": "가스 종류 미확정"}
@@ -55,7 +55,7 @@ def coverage_panel(history: MeasurementHistory) -> str:
             f"<details><summary>미확인 구간 {len(gaps)}개</summary><ul>{items}{extra}</ul></details>"
         )
     return (
-        '<section class="coverage-panel"><h3>Direct 조회 범위</h3>'
+        f'<section class="coverage-panel"><h3>{history.mode.title()} 조회 범위</h3>'
         '<p class="muted">전체 페이지의 조회가 끝난 구간을 표시합니다. 조회 완료 구간에도 측정값 공백이 있을 수 있습니다.</p>'
         '<svg class="coverage-strip" viewBox="0 0 720 16" preserveAspectRatio="none" role="img" aria-label="조회 완료 및 미확인 구간">'
         '<rect x="0" y="0" width="720" height="16" class="coverage-unknown"/>'
@@ -68,13 +68,19 @@ def coverage_panel(history: MeasurementHistory) -> str:
     )
 
 
+def measurement_value(item, metric: str):
+    if metric == "UNKNOWN" and item.gas_kind == "UNKNOWN":
+        return None if item.input_errors or item.gas.error else item.gas.value
+    return item.usable_value(metric)
+
+
 def metric_points(history: MeasurementHistory, metric: str):
     return sorted({
         (item.measured_at, value)
         for item in history.measurements
         if item.measured_at is not None
         and history.start <= item.measured_at < history.end
-        and (value := item.valid_value(metric)) is not None
+        and (value := measurement_value(item, metric)) is not None
     })
 
 
@@ -147,10 +153,10 @@ def error_label(code: str) -> str:
 
 def record_table(history: MeasurementHistory) -> str:
     if not history.measurements:
-        return '<p class="muted">최근 24시간에 저장된 Direct 측정 기록이 없습니다.</p>'
+        return f'<p class="muted">최근 24시간에 저장된 {history.mode.title()} 측정 기록이 없습니다.</p>'
     counts = Counter()
     for item in history.measurements:
-        counts.update(item.errors)
+        counts.update(item.input_errors)
         if item.temperature.error:
             counts.update([item.temperature.error])
         if item.gas.error:
@@ -158,10 +164,10 @@ def record_table(history: MeasurementHistory) -> str:
     warnings = " · ".join(f"{error_label(code)} {count:,}건" for code, count in counts.most_common())
     rows = []
     for item in reversed(history.measurements[-20:]):
-        time_status = ", ".join(error_label(error) for error in item.errors) or "유효"
+        time_status = ", ".join(error_label(error) for error in item.input_errors) or "유효"
         rows.append(
             f"<tr><td>{local_time(item.measured_at)}<small>{time_status}</small></td>"
-            f"<td>{local_time(item.checked_at)}</td>"
+            f"<td>{local_time(item.evaluated_at)}</td>"
             f"<td>{field_text(item.temperature)} °C<small>{error_label(item.temperature.error) if item.temperature.error else '정상 범위'}</small></td>"
             f"<td>{field_text(item.gas)} ppm<small>{escape(GAS_NAMES.get(item.gas_kind, '가스 종류 미확정'))}"
             f" · {error_label(item.gas.error) if item.gas.error else '정상 범위'}</small></td></tr>"
@@ -176,22 +182,72 @@ def record_table(history: MeasurementHistory) -> str:
     )
 
 
-def render_measurement_history(history: MeasurementHistory) -> str:
-    graphs = [render_chart(history, "TEMP", "Direct 온도", "°C")]
+def render_mode_history(history: MeasurementHistory) -> str:
+    mode = history.mode.title()
+    graphs = [render_chart(history, "TEMP", f"{mode} 온도", "°C")]
     kinds = {item.gas_kind for item in history.measurements}
     for kind, label in GAS_NAMES.items():
         if kind in kinds:
-            graphs.append(render_chart(history, kind, f"Direct {label}", "ppm"))
+            graphs.append(render_chart(history, kind, f"{mode} {label}", "ppm"))
     if not kinds:
-        graphs.append(render_chart(history, "UNKNOWN", "Direct 가스 종류 미확정", "ppm"))
+        graphs.append(render_chart(history, "UNKNOWN", f"{mode} 가스 종류 미확정", "ppm"))
+    return (
+        f'{coverage_panel(history)}<div class="measurement-graphs">{"".join(graphs)}</div>'
+        f'<h3>{mode} 측정 기록과 유효성</h3>{record_table(history)}'
+    )
+
+
+def comparison_table(direct: MeasurementHistory, mobile: MeasurementHistory) -> str:
+    labels = {
+        "MOBILE_VALUE_UNAVAILABLE": "Mobile 유효값 없음",
+        "MOBILE_VALUE_CONFLICT": "동일 Mobile 시각 값 충돌",
+        "DIRECT_VALUE_CONFLICT": "동일 Direct 시각 값 충돌",
+        "NO_VALID_DIRECT_WITHIN_60_SECONDS": "같은 항목·종류의 60초 이내 Direct 유효값 없음",
+        "GAS_KIND_UNCONFIRMED": "가스 종류 미확정",
+    }
+    rows = []
+    for item in compare_latest_measurements(direct, mobile):
+        metric = item.metric
+        name = "온도" if metric == "TEMP" else GAS_NAMES[metric]
+        unit = "°C" if metric == "TEMP" else "ppm"
+        mobile_text = "—"
+        direct_text = "—"
+        delta = "—"
+        difference = "—"
+        if item.mobile is not None:
+            mobile_text = (
+                f"{item.mobile.usable_value(metric)} {unit}<small>{local_time(item.mobile.measured_at)}</small>"
+            )
+        if item.direct is not None and item.mobile is not None:
+            direct_text = (
+                f"{item.direct.usable_value(metric)} {unit}<small>{local_time(item.direct.measured_at)}</small>"
+            )
+            delta = f"{abs((item.mobile.measured_at-item.direct.measured_at).total_seconds()):g}초"
+            difference = f"{item.mobile.usable_value(metric)-item.direct.usable_value(metric):+} {unit}"
+        state = labels[item.unavailable_reason] if item.unavailable_reason else "비교 가능"
+        rows.append(
+            f"<tr><th scope='row'>{name}</th><td>{mobile_text}</td><td>{direct_text}</td>"
+            f"<td>{delta}</td><td>{difference}</td><td>{state}</td></tr>"
+        )
+    return (
+        '<h3>Direct / Mobile 근접 시각 참고 비교</h3>'
+        '<p class="muted">측정 항목별 최근 유효 Mobile 시각에 가장 가까운 Direct 후보를 ±60초 범위에서 비교합니다. 값 차이는 Mobile − Direct이며 이상 판정을 자동 변경하지 않습니다.</p>'
+        '<div class="table-wrap"><table class="measurement-table"><thead><tr>'
+        '<th scope="col">항목</th><th scope="col">Mobile</th><th scope="col">Direct</th><th scope="col">시각 차이</th>'
+        '<th scope="col">값 차이</th><th scope="col">비교 결과</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></div>'
+    )
+
+
+def render_measurement_history(history: MeasurementHistory, mobile: MeasurementHistory | None = None) -> str:
+    mobile_section = (
+        render_mode_history(mobile) + comparison_table(history, mobile) if mobile is not None
+        else '<h3>Mobile 측정 및 경로 비교</h3><p class="muted">현재 비교 자료가 없습니다.</p>'
+    )
     return (
         '<section class="detail measurement-history"><h2>최근 24시간 측정 이력</h2>'
         f'<p class="muted">{local_time(history.start)} ~ {local_time(history.end)} KST'
         ' · 유효 측정값만 표시하며 공백을 보간하지 않습니다.</p>'
-        f'{coverage_panel(history)}<div class="measurement-graphs">{"".join(graphs)}</div>'
-        '<h3>Direct 측정 기록과 유효성</h3>'
-        f'{record_table(history)}'
-        '<h3>Mobile 측정 및 경로 비교</h3>'
-        '<p class="muted">Mobile history가 연결되면 조회 결과와 동일 항목의 근접 시각 비교를 표시할 수 있습니다. 현재 비교 자료가 없습니다.</p>'
+        f'{render_mode_history(history)}{mobile_section}'
         '</section>'
     )
