@@ -89,6 +89,9 @@ def run_mode_cycle(
             summaries.append({
                 "start": start_at, "end": end_at, "complete": batch.complete,
                 "failedSensors": [result.sensor for result in batch.results if not result.complete],
+                "failureReasons": {
+                    result.sensor: result.error for result in batch.results if not result.complete
+                },
                 "deferredSensors": batch.deferred_sensors,
                 "retryAt": batch.retry_at.isoformat() if batch.retry_at else None,
             })
@@ -126,9 +129,24 @@ def run_sync_cycle(
     return reports + [{"mode": "mobile", **row} for row in mobile_reports]
 
 
+def require_existing_database(path: Path) -> None:
+    """Fail before collection if a deployment path does not identify an existing DB."""
+    if not path.is_file():
+        raise ValueError("Existing SQLite database required; check SENSELOOP_DB and --db.")
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as db:
+            db.execute("PRAGMA schema_version").fetchone()
+    except sqlite3.Error as exc:
+        raise ValueError("Cannot open the existing SQLite database; check path and permissions.") from exc
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, required=True)
+    parser.add_argument(
+        "--require-existing-db", action="store_true",
+        help="Deployment guard: refuse to create a new database at an incorrect path.",
+    )
     parser.add_argument("--interval-seconds", type=int, default=300)
     parser.add_argument("--once", action="store_true")
     parser.add_argument(
@@ -142,6 +160,12 @@ def main() -> int:
     api_key = os.getenv("RESEARCH_API_KEY")
     if not base_url or not api_key:
         parser.error("Set RESEARCH_BASE_URL and RESEARCH_API_KEY before collecting history.")
+
+    if args.require_existing_db:
+        try:
+            require_existing_database(args.db)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     client = HistoryClient(base_url, api_key)
     interval = timedelta(seconds=args.interval_seconds)
