@@ -8,6 +8,9 @@ from datetime import datetime, timedelta
 
 from direct_history_pipeline import saved_result, utc
 from direct_status import DirectReason
+from field_ble_quality_store import (
+    BleCheckpointIncompatible, observation_rows, read_field_ble_checkpoint,
+)
 from sensor_analysis.history import SENSORS, canonical_sensor
 from sensor_analysis.ble_timestamp import (
     BleMeasurementTime, aware_timestamp, latest_evidence, measurement_time_evidence,
@@ -134,6 +137,8 @@ class FieldEvidence:
     ble_reason: str | None
     ble_measurement: BleMeasurementTime | None = None
     ble_quality: BleQualityReplay | None = None
+    ble_checkpoint_at: datetime | None = None
+    ble_checkpoint_error: str | None = None
 
     @property
     def ble_data_reason(self) -> str | None:
@@ -172,6 +177,16 @@ def read_field_evidence(
     ble_measurements: dict[str, BleMeasurementTime] = {}
     negatives = defaultdict(list)
     ble_quality_rows = defaultdict(list)
+    checkpoint_error = None
+    try:
+        checkpoint = read_field_ble_checkpoint(db, as_of=as_of, sensors=ids)
+    except BleCheckpointIncompatible as exc:
+        # Old rules may be incompatible and old raw events may have expired.
+        # Neither reuse the incompatible summary nor replay partial raw evidence.
+        # Finalized mission completion remains independently available below.
+        checkpoint = None
+        checkpoint_error = exc.code
+    ble_as_of = checkpoint.refreshed_at if checkpoint else as_of
     placeholders = ", ".join("?" for _ in ids)
     if has_table(db, "attempts"):
         for sensor, stamp in db.execute(
@@ -183,63 +198,59 @@ def read_field_evidence(
         ):
             completed[sensor] = utc(datetime.fromisoformat(stamp))
 
-        for sensor, user, anchor, offset, stamp in db.execute(
-            f"""SELECT sensor_id, user_id,
-                       json_extract(snapshot, '$.completion.submission.activeAnchorAt'),
-                       json_extract(snapshot, '$.completion.submission.conditionMetOffsetMs'),
-                       json_extract(snapshot, '$.completion.completedAt') AS completed_at
-                FROM attempts WHERE status='COMPLETED' AND sensor_id IN ({placeholders})
-                  AND completed_at <= ?
-                  AND json_extract(snapshot, '$.completion.verifiedAt') IS NOT NULL
-                  AND json_extract(snapshot, '$.completion.storedAt') IS NOT NULL
-                  AND json_extract(snapshot, '$.completion.submission.outcomeClaim')='NEGATIVE_COMPLETE'
-                  AND json_extract(snapshot, '$.completion.submission.qualifiedNegativeScanMs') >= ?
-                ORDER BY completed_at, session_id""",
-            (*ids, as_of.isoformat(timespec="microseconds"), STRICT_NEGATIVE_MS),
-        ):
-            performed_at = utc(datetime.fromisoformat(anchor)) + timedelta(milliseconds=offset)
-            confirmed_at = utc(datetime.fromisoformat(stamp))
-            if performed_at <= confirmed_at:
-                negatives[sensor].append((user, performed_at, confirmed_at))
-
-        if has_table(db, "observations"):
-            for sensor, session, payload, binding in db.execute(
-                f"""SELECT a.sensor_id, a.session_id, o.payload,
-                           json_extract(a.snapshot, '$.sensorBinding')
-                    FROM observations o JOIN attempts a ON a.session_id=o.session_id
-                    WHERE a.sensor_id IN ({placeholders})
-                      AND o.qualification='ACTIVE_QUALIFIED' AND o.reason IS NULL
-                      AND json_extract(o.payload, '$.sensorId')=a.sensor_id
-                      AND json_extract(o.payload, '$.phase')='ACTIVE'
-                      AND json_extract(o.payload, '$.targetObserved')=1""",
-                ids,
+        if checkpoint_error is None:
+            for sensor, user, anchor, offset, stamp in db.execute(
+                f"""SELECT sensor_id, user_id,
+                           json_extract(snapshot, '$.completion.submission.activeAnchorAt'),
+                           json_extract(snapshot, '$.completion.submission.conditionMetOffsetMs'),
+                           json_extract(snapshot, '$.completion.completedAt') AS completed_at
+                    FROM attempts WHERE status='COMPLETED' AND sensor_id IN ({placeholders})
+                      AND completed_at <= ?
+                      AND json_extract(snapshot, '$.completion.verifiedAt') IS NOT NULL
+                      AND json_extract(snapshot, '$.completion.storedAt') IS NOT NULL
+                      AND json_extract(snapshot, '$.completion.submission.outcomeClaim')='NEGATIVE_COMPLETE'
+                      AND json_extract(snapshot, '$.completion.submission.qualifiedNegativeScanMs') >= ?
+                    ORDER BY completed_at, session_id""",
+                (*ids, ble_as_of.isoformat(timespec="microseconds"), STRICT_NEGATIVE_MS),
             ):
-                event = json.loads(payload)
-                observed_at = aware_timestamp(event.get("observedAt"))
-                if observed_at is None or observed_at > as_of:
-                    continue
-                latest = observed.get(sensor)
-                if latest is None or observed_at > latest:
-                    observed[sensor] = observed_at
-                # A parsed/valid measurement is separate from target presence:
-                # invalid timestamp or packet never cancels actual observation.
-                bound = json.loads(binding) if binding is not None else None
-                evidence = measurement_time_evidence(event, bound, session)
-                assessed = assess_ble_quality(event, bound, session)
-                if assessed is not None:
-                    ble_quality_rows[sensor].append(assessed)
-                if evidence is not None:
-                    ble_measurements[sensor] = latest_evidence(ble_measurements.get(sensor), evidence)
+                performed_at = utc(datetime.fromisoformat(anchor)) + timedelta(milliseconds=offset)
+                confirmed_at = utc(datetime.fromisoformat(stamp))
+                if performed_at <= confirmed_at:
+                    negatives[sensor].append((user, performed_at, confirmed_at))
+
+            if checkpoint is None:
+                for sensor, session, payload, binding in observation_rows(db, ids):
+                    event = json.loads(payload)
+                    observed_at = aware_timestamp(event.get("observedAt"))
+                    if observed_at is None or observed_at > as_of:
+                        continue
+                    latest = observed.get(sensor)
+                    if latest is None or observed_at > latest:
+                        observed[sensor] = observed_at
+                    # A parsed/valid measurement is separate from target presence:
+                    # invalid timestamp or packet never cancels actual observation.
+                    bound = json.loads(binding) if binding is not None else None
+                    evidence = measurement_time_evidence(event, bound, session)
+                    assessed = assess_ble_quality(event, bound, session)
+                    if assessed is not None:
+                        ble_quality_rows[sensor].append(assessed)
+                    if evidence is not None:
+                        ble_measurements[sensor] = latest_evidence(ble_measurements.get(sensor), evidence)
 
     return {
         sensor: FieldEvidence(
-            observed.get(sensor), completed.get(sensor),
+            checkpoint.sensors[sensor].observed_at if checkpoint else observed.get(sensor),
+            completed.get(sensor),
             (as_of - completed[sensor]) // timedelta(milliseconds=1)
             if sensor in completed else None,
             sensor not in completed,
-            negative_reason(negatives[sensor], observed.get(sensor)),
-            ble_measurements.get(sensor),
-            replay_ble_quality(ble_quality_rows[sensor], as_of=as_of),
+            None if checkpoint_error else negative_reason(
+                negatives[sensor], checkpoint.sensors[sensor].observed_at if checkpoint else observed.get(sensor)),
+            checkpoint.sensors[sensor].measurement if checkpoint else ble_measurements.get(sensor),
+            None if checkpoint_error else (checkpoint.sensors[sensor].quality if checkpoint else replay_ble_quality(
+                ble_quality_rows[sensor], as_of=as_of)),
+            checkpoint.refreshed_at if checkpoint else None,
+            checkpoint_error,
         )
         for sensor in ids
     }
@@ -259,6 +270,6 @@ def summarize_confirmed_reasons(
             or field.ble_data_reason == "BLE_DATA_STALE"
             or any(reason.state == "CAUTION" for reason in quality_reasons)):
         return "CAUTION", "MEDIUM"
-    if missing_inputs:
+    if missing_inputs or field.ble_checkpoint_error is not None:
         return "PENDING", None
     return "NORMAL", "LOW"

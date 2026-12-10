@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sqlite3
+import sys
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,6 +13,9 @@ from typing import Callable
 
 from direct_history_batch import collect_direct_batch
 from direct_history_pipeline import KST, utc
+from field_ble_quality_store import (
+    BleCheckpointIncompatible, is_checkpoint_storage_error, refresh_field_ble_checkpoints,
+)
 from history_client import HistoryClient
 from history_database import (
     ExistingHistoryDatabase, HistoryDatabase, HistoryDatabaseUnavailable,
@@ -180,6 +184,29 @@ def main() -> int:
     while True:
         started = monotonic()
         try:
+            try:
+                ble = refresh_field_ble_checkpoints(db_path)
+                if ble.refreshed_at is not None:
+                    print(f"Field BLE checkpoint: imported={ble.imported_observations} "
+                          f"rebuilt={ble.rebuilt_sensors} as_of={ble.refreshed_at.isoformat()}"
+                          + (" concurrent refresh skipped" if ble.concurrent_refresh else ""),
+                          file=sys.stderr, flush=True)
+            except BleCheckpointIncompatible as exc:
+                # BLE incompatibility is not a Research collection failure.
+                # Preserve the previous ledger and retry only the next scheduled cycle.
+                print(f"Field BLE checkpoint unavailable [{exc.code}]: {exc} "
+                      "· Research collection continues", file=sys.stderr, flush=True)
+            except sqlite3.Error as exc:
+                # Defer only checkpoint-local errors. Shared DB failures must
+                # still surface; the Research collection itself is not caught here.
+                if (getattr(exc, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    print("Field BLE checkpoint deferred: database busy", file=sys.stderr, flush=True)
+                elif is_checkpoint_storage_error(exc):
+                    print("Field BLE checkpoint unavailable [STORAGE_ERROR]: "
+                          "checkpoint schema/write failure · Research collection continues",
+                          file=sys.stderr, flush=True)
+                else:
+                    raise
             summaries = cycle(db_path, client, interval)
         except HistoryDatabaseUnavailable as exc:
             parser.error(str(exc))

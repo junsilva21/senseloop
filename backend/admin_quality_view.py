@@ -88,20 +88,22 @@ def _table(headings, rows):
     return f'<div class="table-wrap"><table><thead><tr>{columns}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
 
 
-def render_quality_detail(sensor, checkpoints, events, *, ble_references=None):
+def render_quality_detail(sensor, checkpoints, events, *, ble_references=None, ble_checkpoint_error=None):
     parts = [
         '<section class="detail measurement-history" aria-labelledby="quality-title">',
         '<h2 id="quality-title">측정 품질 판정 및 이력</h2>',
         '<p class="muted">Research는 완료된 history 구간, 현장 BLE는 서버 저장된 ACTIVE 적격 관측을 사용합니다. '
         '미완료·무수신·시간 경과만으로 기존 오류를 해제하지 않습니다. '
-        '현장 BLE 이력은 보존된 관측 원본의 실제 관측 시각순 재생 결과입니다.</p>',
+        '현장 BLE 이력은 실제 관측 시각순 재구성 결과이며 체크포인트 갱신 기준으로 표시합니다.</p>',
         '<dl>',
     ]
     for mode in ("direct", "mobile", "ble"):
         stored = checkpoints.get((sensor, mode))
         label = ("현장 BLE 마지막 신규 품질 근거 관측 (KST)" if mode == "ble"
                  else f"{mode.title()} 마지막 완료창 판정 (KST)")
-        if stored is None:
+        if mode == "ble" and ble_checkpoint_error:
+            detail = f"판정 보류 · {ble_checkpoint_error} · 기존 기록 보존"
+        elif stored is None:
             detail = "품질 판정 이력 미확인"
         else:
             status = ("저장된 측정 근거 없음" if not stored.report.snapshots
@@ -126,8 +128,13 @@ def render_quality_detail(sensor, checkpoints, events, *, ble_references=None):
             )
     parts.append("<h3>현장 BLE 최근 독립 측정 (항목별 최대 3건)</h3>")
     parts.append(_table(("항목", "독립 건수", "측정 (KST) · 값 / 유효성 · 사건 ID"), latest_rows)
-                 if latest_rows else '<p class="muted">유효 시각이 확인된 현장 측정 근거 없음</p>')
+                 if latest_rows else (
+                     '<p class="history-warnings">현장 BLE 근거 조회 보류 · 이전 근거는 보존됨</p>'
+                     if ble_checkpoint_error else '<p class="muted">유효 시각이 확인된 현장 측정 근거 없음</p>'))
 
+    if ble_checkpoint_error:
+        parts.append('<p class="history-warnings">아래 활성 사유와 변경 이력은 확인 가능한 Direct/Mobile 판정만 표시합니다. '
+                     '현장 BLE 사유가 해제되었다는 뜻이 아닙니다.</p>')
     active = []
     for scope, reason in sensor_quality_reasons(checkpoints, sensor):
         active.append(
