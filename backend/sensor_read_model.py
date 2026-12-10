@@ -139,6 +139,11 @@ class FieldEvidence:
     ble_quality: BleQualityReplay | None = None
     ble_checkpoint_at: datetime | None = None
     ble_checkpoint_error: str | None = None
+    # Same admitted negative inputs as the existing classifier; no user identity
+    # or final reward state in this analysis-only summary.
+    negative_count: int = 0
+    last_negative_performed_at: datetime | None = None
+    last_negative_confirmed_at: datetime | None = None
 
     @property
     def ble_data_reason(self) -> str | None:
@@ -237,6 +242,14 @@ def read_field_evidence(
                     if evidence is not None:
                         ble_measurements[sensor] = latest_evidence(ble_measurements.get(sensor), evidence)
 
+    current_negatives = {}
+    for sensor in ids:
+        after = checkpoint.sensors[sensor].observed_at if checkpoint else observed.get(sensor)
+        current_negatives[sensor] = [
+            (performed, confirmed) for _, performed, confirmed in negatives[sensor]
+            if after is None or performed > after
+        ] if checkpoint_error is None else []
+
     return {
         sensor: FieldEvidence(
             checkpoint.sensors[sensor].observed_at if checkpoint else observed.get(sensor),
@@ -251,6 +264,9 @@ def read_field_evidence(
                 ble_quality_rows[sensor], as_of=as_of)),
             checkpoint.refreshed_at if checkpoint else None,
             checkpoint_error,
+            len(current_negatives[sensor]),
+            max((item[0] for item in current_negatives[sensor]), default=None),
+            max((item[1] for item in current_negatives[sensor]), default=None),
         )
         for sensor in ids
     }
