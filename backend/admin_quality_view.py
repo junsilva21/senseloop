@@ -2,6 +2,8 @@
 
 from html import escape
 
+from analysis_policy import SETTINGS
+
 from admin_measurement_history import ERROR_NAMES, local_time
 from analysis_snapshot import mode_label, quality_missing_inputs, sensor_quality_reasons
 from sensor_analysis.quality import RULE_VERSION
@@ -90,7 +92,7 @@ def render_quality_detail(sensor, checkpoints, events, *, ble_references=None, b
                 f'<td>{len(snapshot.latest)}</td>'
                 f'<td>{_evidence_html(snapshot.latest, ble_references)}</td></tr>'
             )
-    parts.append("<h3>현장 BLE 최근 독립 측정 (항목별 최대 3건)</h3>")
+    parts.append(f"<h3>현장 BLE 최근 독립 측정 (항목별 최대 {SETTINGS.quality_required_samples}건)</h3>")
     parts.append(_table(("항목", "독립 건수", "측정 (KST) · 값 / 유효성 · 사건 ID"), latest_rows)
                  if latest_rows else (
                      '<p class="history-warnings">현장 BLE 근거 조회 보류 · 이전 근거는 보존됨</p>'

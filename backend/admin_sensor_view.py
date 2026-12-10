@@ -19,6 +19,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from admin_measurement_history import render_measurement_history
 from admin_field_missions import render_field_mission_details
 from admin_quality_view import reason_label, render_quality_detail
+from analysis_policy import SETTINGS, AnalysisPolicyMismatch
 from analysis_snapshot import CHECKPOINT_ERRORS, configured_max_sync_lag, evaluate_sensor, read_analysis_inputs
 from measurement_quality_store import read_recent_quality_transitions
 from direct_history_pipeline import KST
@@ -33,12 +34,20 @@ basic = HTTPBasic(auto_error=False, realm="SenseLoop Admin")
 template = Template(Path(__file__).with_name("admin_sensors.html").read_text(encoding="utf-8"))
 LEVEL_NAMES = {"LOW": "낮음", "MEDIUM": "중간", "HIGH": "높음", None: "미산출"}
 STATE_NAMES = {"NORMAL": "정상", "CAUTION": "주의", "INSPECTION_CANDIDATE": "점검 후보", "PENDING": "판정 보류"}
+def threshold_label(seconds):
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600}시간"
+    if seconds % 60 == 0:
+        return f"{seconds // 60}분"
+    return f"{seconds}초"
+
+
 REASON_NAMES = {
-    "DIRECT_DELAYED": "Direct 지연 · 5분 이상",
-    "DIRECT_STALE": "Direct 장시간 미갱신 · 1시간 이상",
+    "DIRECT_DELAYED": f"Direct 지연 · {threshold_label(SETTINGS.direct_delayed_seconds)} 이상",
+    "DIRECT_STALE": f"Direct 장시간 미갱신 · {threshold_label(SETTINGS.direct_stale_seconds)} 이상",
     "BLE_NO_OBSERVATION_SINGLE": "적격 BLE 미수신",
     "BLE_NO_OBSERVATION_REPEATED": "독립 반복 BLE 미수신",
-    "BLE_DATA_STALE": "BLE 측정 노후 · 관측 당시 1시간 이상",
+    "BLE_DATA_STALE": f"BLE 측정 노후 · 관측 당시 {threshold_label(SETTINGS.ble_stale_seconds)} 이상",
     "HISTORY_NOT_CHECKED": "아직 수집 확인 이력 없음",
     "HISTORY_CONNECTION_FAILED": "연구실 연결 실패",
     "HISTORY_SYNC_DELAYED": "자료 확인 지연",
@@ -231,7 +240,10 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
             # so a concurrent checkpoint publish cannot be newer than it.
             db.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             now = datetime.now(timezone.utc)
-            direct, fields, quality = read_analysis_inputs(db, as_of=now, max_sync_lag=max_sync_lag)
+            try:
+                direct, fields, quality = read_analysis_inputs(db, as_of=now, max_sync_lag=max_sync_lag)
+            except AnalysisPolicyMismatch:
+                raise HTTPException(503, "분석 설정 버전과 DB가 일치하지 않습니다. 운영 설정을 확인해 주세요.") from None
             quality_events = read_recent_quality_transitions(db, selected, as_of=now) if selected else ()
             selected_ble = fields[selected].ble_quality if selected else None
             if selected and fields[selected].ble_checkpoint_error:
