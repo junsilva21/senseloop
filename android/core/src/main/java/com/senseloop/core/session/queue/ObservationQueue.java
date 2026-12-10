@@ -247,6 +247,15 @@ public final class ObservationQueue {
         inFlight = null;
     }
 
+    /**
+     * 응답을 기다리던 묶음을 결과를 모르는 실패로 돌린다. 기다리던 묶음이 없으면 아무것도 하지 않는다.
+     * 결과를 받을 쪽(컨트롤러)이 없어질 때 부른다. 그러지 않으면 poll()이 그 묶음을 계속 기다려 새 묶음을 만들지 않는다.
+     * 같은 eventId를 다시 보내므로, 서버가 이미 저장했으면 중복으로 처리한다.
+     */
+    public void releaseInFlight() {
+        if (inFlight != null) onTransportFailure(inFlight);
+    }
+
     /** HTTP 200이 아닌 응답. 처리 규칙은 클래스 설명의 "HTTP 오류 처리"다. */
     public void onHttpError(ObservationBatch batch, int httpStatus) {
         requireInFlight(batch);

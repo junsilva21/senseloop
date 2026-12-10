@@ -106,6 +106,7 @@ public class FieldSessionEngineTest {
         v.sessionId = "s1";
         v.sensorId = "sensor 01";
         v.status = "ACTIVE";
+        v.activeAt = serverNow; // 서버는 GPS 인증을 받은 시각을 activeAt으로 기록하고 그 직후 응답한다
         v.serverNow = serverNow;
         v.coreRuleVersion = CoreRules.DEFAULT_VERSION;
         return v;
@@ -242,6 +243,98 @@ public class FieldSessionEngineTest {
             clock.advanceMs(10_000);
         }
         assertNull(e.getFreezeResult());
+    }
+
+    // ---------------------------------------------------------------- 단계 기준점 = 서버 startedAt·activeAt
+
+    /**
+     * 서버는 관측의 phaseAnchorAt이 자기가 기록한 startedAt과 ms까지 같은지 본다(backend qualify_observation).
+     * 시작 응답은 startedAt보다 늦게 만들어지므로(serverNow > startedAt) 응답 적용 순간을 기준점으로 쓰면 거절된다.
+     */
+    @Test
+    public void pendingAnchor_isServerStartedAtNotResponseTime() {
+        SessionViewDto v = startView(CoreRules.DEFAULT_VERSION);
+        v.startedAt = "2026-11-22T05:59:50.000000+00:00"; // 서버 응답 형식(마이크로초 6자리, +00:00)
+        v.serverNow = "2026-11-22T05:59:50.250000+00:00"; // 기록 250ms 뒤에 응답을 만들었다
+        FieldSessionEngine e = FieldSessionEngine.start(v, clock, CoreRules.defaults(), LAT_DIFF_METERS,
+                DeviceState.allOk(), queue, evidence, ids);
+        assertNotNull(e.onAdvertisement(ad("demo-sensor")));
+        String json = queue.entries("s1").get(0).getEventJson();
+        assertTrue(json, json.contains("\"phaseAnchorAt\":\"2026-11-22T05:59:50Z\""));
+        assertTrue("응답을 받은 순간은 startedAt에서 250ms 지난 때다", json.contains("\"offsetMs\":250"));
+        assertTrue(json, json.contains("\"observedAt\":\"2026-11-22T05:59:50.250Z\""));
+    }
+
+    @Test
+    public void activeAnchor_isServerActiveAtNotResponseTime() {
+        FieldSessionEngine e = start();
+        SessionViewDto active = activeView("2026-11-22T06:00:00.400000+00:00");
+        active.activeAt = "2026-11-22T06:00:00.000000+00:00"; // GPS 인증 기록 400ms 뒤에 응답했다
+        assertTrue(e.onActiveResponse(active));
+        assertEquals("300초 한도도 서버 activeAt부터 잰다", Long.valueOf(299_600L), e.tick().remainingMs);
+
+        e.onLocation(sample(35, 10, 1000));
+        assertNotNull(e.onAdvertisement(ad("demo-sensor")));
+        String json = queue.entries("s1").get(0).getEventJson();
+        assertTrue(json, json.contains("\"phaseAnchorAt\":\"2026-11-22T06:00:00Z\""));
+        assertTrue(json, json.contains("\"offsetMs\":400"));
+        assertTrue(json, json.contains("\"observedAt\":\"2026-11-22T06:00:00.400Z\""));
+    }
+
+    @Test
+    public void activeAnchor_shiftsConditionAndCompletionAnchor() {
+        FieldSessionEngine e = start();
+        e.onLocation(sample(35, 10, 1000));
+        SessionViewDto active = activeView("2026-11-22T06:00:00.400000+00:00");
+        active.activeAt = "2026-11-22T06:00:00.000000+00:00";
+        e.onActiveResponse(active);
+        for (int t = 15; t <= 60; t += 15) {
+            clock.advanceMs(15_000);
+            e.onLocation(sample(35, 10, 1000));
+            if (t == 30) e.onAdvertisement(ad("demo-sensor"));
+            e.tick();
+        }
+        // 첫 GPS 표본은 응답을 받은 순간(activeAt 뒤 400ms)에 반영된다. 그래서 채굴 시간도 그때부터 쌓인다.
+        clock.advanceMs(14_999); // 응답 뒤 74,999ms = activeAt 뒤 75,399ms
+        assertEquals(1, e.tick().hp);
+        clock.advanceMs(1);      // activeAt 뒤 75,400ms
+        assertEquals(MiningEvaluation.State.CONDITION_MET, e.tick().miningState);
+        clock.advanceMs(FieldSessionEngine.BLE_CALLBACK_SETTLE_MS);
+        e.tick();
+        String json = e.getFreezeResult().getSubmissionJson();
+        assertTrue(json, json.contains("\"activeAnchorAt\":\"2026-11-22T06:00:00Z\""));
+        assertTrue(json, json.contains("\"conditionMetOffsetMs\":75400"));
+    }
+
+    @Test
+    public void startWithoutStartedAt_createsNoEngine() {
+        SessionViewDto v = startView(CoreRules.DEFAULT_VERSION);
+        v.startedAt = null;
+        try {
+            FieldSessionEngine.start(v, clock, CoreRules.defaults(), LAT_DIFF_METERS, DeviceState.allOk(), queue,
+                    evidence, ids);
+            fail();
+        } catch (IllegalArgumentException expected) { }
+    }
+
+    @Test
+    public void activeResponseWithoutUsableActiveAt_isRejectedAndKeepsPendingState() {
+        FieldSessionEngine e = start();
+        SessionViewDto missing = activeView("2026-11-22T06:00:00Z");
+        missing.activeAt = null;
+        try {
+            e.onActiveResponse(missing);
+            fail();
+        } catch (IllegalArgumentException expected) { }
+        SessionViewDto later = activeView("2026-11-22T06:00:00Z");
+        later.activeAt = "2026-11-22T06:00:00.001Z"; // 응답 시각보다 늦은 단계 시작은 모순이다
+        try {
+            e.onActiveResponse(later);
+            fail();
+        } catch (IllegalArgumentException expected) { }
+        assertEquals("거절한 응답은 상태를 바꾸지 않는다", Phase.GPS_PENDING, e.getPhase());
+        assertTrue("올바른 응답은 그다음에 받을 수 있다", e.onActiveResponse(activeView("2026-11-22T06:00:00Z")));
+        assertEquals(Phase.ACTIVE, e.getPhase());
     }
 
     // ---------------------------------------------------------------- ACTIVE
