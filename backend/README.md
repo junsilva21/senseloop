@@ -81,3 +81,37 @@ Python 실행 파일, 기존 DB 백업, 동일 Research 키의 다른 워커 종
 않습니다. 공백 48시간 이상 및 완료 이력 없음은 별도 조회 조건입니다.
 현재 운영 Gate/알려진 문제 설정은 아직 연동되지 않아 별도 필터를 제공하지
 않습니다.
+
+## 관리자 로그인과 운영 API
+
+HTTPS로 `/admin/login`에 접속합니다. API 서비스에 `ADMIN_ID`와
+`SENSELOOP_ADMIN_PASSWORD_HASH`를 설정하면 세션 로그인 방식이 적용됩니다.
+기존 `/admin/`의 센서 상세·필터 화면도 같은 세션으로 확인할 수 있습니다.
+로그인 설정을 적용하기 전에는 기존 `/admin/`의 Basic 인증을 사용합니다.
+
+`SENSELOOP_ADMIN_PASSWORD_HASH`는 16바이트 이상의 솔트(16진수)와
+PBKDF2-SHA256(600,000회) 결과(16진수)를 `$`로 연결한 값입니다.
+backend 폴더에서 아래 명령으로 생성하고 OCI의 API 서비스 비밀 설정에 보관합니다.
+
+```bash
+python -c 'from getpass import getpass; from secrets import token_bytes; from admin_auth import hash_password; salt = token_bytes(16); print(salt.hex() + "$" + hash_password(getpass("관리자 비밀번호: "), salt))'
+```
+
+세션 만료는 기본 8시간이며 `SENSELOOP_ADMIN_SESSION_SECONDS`에서 초 단위로 설정할 수 있습니다.
+관리자 JSON 조회는 `GET /admin/sensors`에 `Accept: application/json`을 보냅니다.
+운영 상태 변경과 안전 취소에는 이 응답의 `X-CSRF-Token`을 요청 헤더로 함께 보냅니다.
+운영 상태 변경에는 조회한 `operationVersion`을 `expectedVersion`으로 보내야 합니다.
+PR #31의 성능 측정 도구를 사용할 때는 세션 로그인 적용 전후의 인증 방식 차이를 확인합니다.
+
+## 실측 센서 위치와 게임 연동
+
+API 서비스의 `SENSELOOP_SENSOR_REGISTRY`에 팀에서 확인한 센서 위치 JSON 파일 경로를 지정합니다.
+형식은 `sensorId`, `locationName`, `latitude`, `longitude`를 담은 객체의 배열입니다.
+센서 ID는 `sensor 01`부터 `sensor 34`까지 사용합니다.
+등록하지 않았거나 좌표를 확보하지 못한 센서는 목록에 참여 불가로 표시합니다.
+위치 파일을 지정하기 전에는 개발용 미션 목록이 나옵니다.
+
+기존 단일 Research 워커가 같은 SQLite에 센서 판정·운영 이력을 기록하고
+KST 전날 Direct 온도 자료를 검사합니다. 완결성과 표본 조건을 만족한 기준은
+새 세션에 고정되며, 서버는 기준 유효 기간과 최신 기준일을 조회해 적용합니다.
+연구실 업로드 상태 보고는 Android가 수행한 업로드의 상태만 보관합니다.
