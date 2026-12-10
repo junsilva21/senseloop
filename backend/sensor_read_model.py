@@ -16,10 +16,10 @@ from sensor_analysis.ble_timestamp import (
     BleMeasurementTime, aware_timestamp, latest_evidence, measurement_time_evidence,
 )
 from sensor_analysis.quality import QualityReason
+from sensor_analysis.negative_evidence import read_verified_negatives
 from sensor_analysis.ble_quality import BleQualityReplay, assess_ble_quality, replay_ble_quality
 
 ANALYSIS_RULE_VERSION = "v2026-11-22"
-STRICT_NEGATIVE_MS = 75_000
 
 
 def managed_sensors(sensors):
@@ -146,7 +146,7 @@ class FieldEvidence:
 
 
 def negative_reason(records, after: datetime | None) -> str | None:
-    """Replay finalized negatives to retain a promotion after its 24-hour window."""
+    """Replay verified/stored negatives to retain promotion after its 24-hour window."""
     accepted = []
     single = False
     for user, performed_at, confirmed_at in records:
@@ -199,24 +199,12 @@ def read_field_evidence(
             completed[sensor] = utc(datetime.fromisoformat(stamp))
 
         if checkpoint_error is None:
-            for sensor, user, anchor, offset, stamp in db.execute(
-                f"""SELECT sensor_id, user_id,
-                           json_extract(snapshot, '$.completion.submission.activeAnchorAt'),
-                           json_extract(snapshot, '$.completion.submission.conditionMetOffsetMs'),
-                           json_extract(snapshot, '$.completion.completedAt') AS completed_at
-                    FROM attempts WHERE status='COMPLETED' AND sensor_id IN ({placeholders})
-                      AND completed_at <= ?
-                      AND json_extract(snapshot, '$.completion.verifiedAt') IS NOT NULL
-                      AND json_extract(snapshot, '$.completion.storedAt') IS NOT NULL
-                      AND json_extract(snapshot, '$.completion.submission.outcomeClaim')='NEGATIVE_COMPLETE'
-                      AND json_extract(snapshot, '$.completion.submission.qualifiedNegativeScanMs') >= ?
-                    ORDER BY completed_at, session_id""",
-                (*ids, ble_as_of.isoformat(timespec="microseconds"), STRICT_NEGATIVE_MS),
-            ):
-                performed_at = utc(datetime.fromisoformat(anchor)) + timedelta(milliseconds=offset)
-                confirmed_at = utc(datetime.fromisoformat(stamp))
-                if performed_at <= confirmed_at:
-                    negatives[sensor].append((user, performed_at, confirmed_at))
+            # Event A becomes available upon server verification/storage, not
+            # final reward. Use the same cutoff as positive BLE checkpoint
+            # evidence to avoid mixing a newer negative with an older positive.
+            for evidence in read_verified_negatives(db, sensors=ids, as_of=ble_as_of):
+                negatives[evidence.sensor_id].append(
+                    (evidence.user_id, evidence.performed_at, evidence.verified_at))
 
             if checkpoint is None:
                 for sensor, session, payload, binding in observation_rows(db, ids):
