@@ -121,3 +121,15 @@ API와 워커를 안전하게 정지하는 등 배포 담당자와 작업을 조
 `sudo systemctl stop senseloop-research-worker`.
 자동 재시작까지 중지하려면 배포 담당자가 `sudo systemctl disable --now senseloop-research-worker`를 사용한다.
 DB 삭제나 초기화, API 서비스 중단으로 해결하지 않는다.
+
+## 현장 BLE 체크포인트 운영 확인
+
+최신 워커는 Direct/Mobile 수집 주기 시작 전 같은 SQLite에 BLE 판정 체크포인트도
+갱신한다. 별도 서비스나 Research API 호출은 필요 없다. 기존 API/워커의 DB 경로를
+일치시키고, 최초 갱신 전에는 관리자 원본 재생 안내가 나오며 이후에는 반영 시각이
+표시되는지 확인한다. stderr/journal에서 `Field BLE checkpoint: imported=...` 및
+`Field BLE checkpoint deferred: database busy` 로그를 확인한다.
+
+실제 OCI에서 수집과 조회가 동시에 발생할 때 목록/상세 응답시간, HTTP 실패,
+DB 잠금, 갱신 지연을 확인한다. 로컬 측정과 재현 방법 및 Raw 보존 주의사항은
+[현장 BLE 체크포인트 가이드](../sensor_analysis/BLE_CHECKPOINT.md)를 참고한다.

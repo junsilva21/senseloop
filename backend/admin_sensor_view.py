@@ -21,6 +21,7 @@ from admin_quality_view import (
 )
 from measurement_quality_store import StoredQuality, read_quality_checkpoints, read_recent_quality_transitions
 from direct_history_pipeline import KST
+from field_ble_quality_store import BleCheckpointIncompatible
 from sensor_measurement_history import read_direct_measurement_history, read_measurement_history
 from sensor_analysis.history import canonical_sensor
 from sensor_read_model import (
@@ -112,7 +113,6 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
         if sensor is not None and selected is None:
             raise HTTPException(404, "관리 대상 센서가 아닙니다.")
 
-        now = datetime.now(timezone.utc)
         lag = os.environ.get("SENSELOOP_DIRECT_MAX_LAG_SECONDS")
         try:
             max_sync_lag = timedelta(seconds=int(lag)) if lag is not None else None
@@ -124,11 +124,18 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
         target = file.resolve().as_uri() + "?mode=ro" if file.is_file() else ":memory:"
         with closing(sqlite3.connect(target, uri=True)) as db:
             db.execute("BEGIN")
+            # Establish the SQLite read snapshot before picking the view time,
+            # so a concurrent checkpoint publish cannot be newer than it.
+            db.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+            now = datetime.now(timezone.utc)
             direct = read_direct_snapshots(db, as_of=now, max_sync_lag=max_sync_lag)
-            fields = read_field_evidence(db, as_of=now)
+            try:
+                fields = read_field_evidence(db, as_of=now)
+            except BleCheckpointIncompatible:
+                raise HTTPException(503, "현장 BLE 체크포인트 규칙 또는 저장 상태 확인 필요") from None
             quality = read_quality_checkpoints(db, as_of=now)
             quality_events = read_recent_quality_transitions(db, selected, as_of=now) if selected else ()
-            # BLE is reconstructed from immutable, qualified observation rows.
+            # Read the worker's stored BLE summary; initial bootstrap can use raw replay.
             for sensor_id, field in fields.items():
                 if field.ble_quality is not None:
                     quality[(sensor_id, "ble")] = StoredQuality(field.ble_quality.report, False)
@@ -145,6 +152,11 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                 read_measurement_history(db, selected, mode="mobile", as_of=now) if selected else None
             )
 
+        checkpoint_at = next(iter(fields.values())).ble_checkpoint_at
+        checkpoint_note = (
+            f"현장 BLE 체크포인트 {display_time(checkpoint_at)} KST · 이후 관측은 다음 갱신 때 반영"
+            if checkpoint_at is not None else "현장 BLE 체크포인트 생성 전 · 보존 원본 재생"
+        )
         listed = []
         selected_detail = ""
         for sensor_id, status in direct.items():
@@ -190,6 +202,7 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                     f"<dt>정보 부족</dt><dd>{escape(', '.join(missing))}</dd>"
                     f"<dt>마지막 Direct 수집 완료</dt><dd>{display_time(status.checked_at)}</dd>"
                     f"<dt>최신 Direct 수집 실패</dt><dd>{display_time(status.failed_at, '기록 없음')}</dd>"
+                    f"<dt>현장 BLE 분석 방식</dt><dd>{escape(checkpoint_note)}</dd>"
                     f"<dt>최근 적격 BLE 관측 (사건 A)</dt><dd>{display_time(field.last_ble_observed_at)}</dd>"
                     f"{ble_detail}"
                     f"<dt>마지막 미션 최종 완료 (사건 B)</dt><dd>{last_completed} · {gap}</dd>"
@@ -219,7 +232,7 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
         rows = "\n".join(listed) or '<tr><td class="empty" colspan="7">조건에 맞는 센서가 없습니다.</td></tr>'
         return HTMLResponse(
             template.substitute(
-                evaluated_at=display_time(now), rows=rows, filters=filters,
+                evaluated_at=display_time(now), ble_checkpoint_note=escape(checkpoint_note), rows=rows, filters=filters,
                 result_count=str(len(listed)), detail=selected_detail, missions=missions,
                 history=render_measurement_history(history, mobile_history) if history else "",
             ),

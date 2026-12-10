@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sqlite3
+import sys
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Callable
 
 from direct_history_batch import collect_direct_batch
 from direct_history_pipeline import KST, utc
+from field_ble_quality_store import refresh_field_ble_checkpoints
 from history_client import HistoryClient
 from history_database import (
     ExistingHistoryDatabase, HistoryDatabase, HistoryDatabaseUnavailable,
@@ -180,6 +182,18 @@ def main() -> int:
     while True:
         started = monotonic()
         try:
+            try:
+                ble = refresh_field_ble_checkpoints(db_path)
+                if ble.refreshed_at is not None:
+                    print(f"Field BLE checkpoint: imported={ble.imported_observations} "
+                          f"rebuilt={ble.rebuilt_sensors} as_of={ble.refreshed_at.isoformat()}"
+                          + (" concurrent refresh skipped" if ble.concurrent_refresh else ""),
+                          file=sys.stderr, flush=True)
+            except sqlite3.OperationalError as exc:
+                # A brief API write lock is retryable. Never discard last checkpoint.
+                if (getattr(exc, "sqlite_errorcode", 0) & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                print("Field BLE checkpoint deferred: database busy", file=sys.stderr, flush=True)
             summaries = cycle(db_path, client, interval)
         except HistoryDatabaseUnavailable as exc:
             parser.error(str(exc))

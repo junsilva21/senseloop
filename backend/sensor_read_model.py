@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 
 from direct_history_pipeline import saved_result, utc
 from direct_status import DirectReason
+from field_ble_quality_store import observation_rows, read_field_ble_checkpoint
 from sensor_analysis.history import SENSORS, canonical_sensor
 from sensor_analysis.ble_timestamp import (
     BleMeasurementTime, aware_timestamp, latest_evidence, measurement_time_evidence,
@@ -134,6 +135,7 @@ class FieldEvidence:
     ble_reason: str | None
     ble_measurement: BleMeasurementTime | None = None
     ble_quality: BleQualityReplay | None = None
+    ble_checkpoint_at: datetime | None = None
 
     @property
     def ble_data_reason(self) -> str | None:
@@ -172,6 +174,8 @@ def read_field_evidence(
     ble_measurements: dict[str, BleMeasurementTime] = {}
     negatives = defaultdict(list)
     ble_quality_rows = defaultdict(list)
+    checkpoint = read_field_ble_checkpoint(db, as_of=as_of, sensors=ids)
+    ble_as_of = checkpoint.refreshed_at if checkpoint else as_of
     placeholders = ", ".join("?" for _ in ids)
     if has_table(db, "attempts"):
         for sensor, stamp in db.execute(
@@ -195,25 +199,15 @@ def read_field_evidence(
                   AND json_extract(snapshot, '$.completion.submission.outcomeClaim')='NEGATIVE_COMPLETE'
                   AND json_extract(snapshot, '$.completion.submission.qualifiedNegativeScanMs') >= ?
                 ORDER BY completed_at, session_id""",
-            (*ids, as_of.isoformat(timespec="microseconds"), STRICT_NEGATIVE_MS),
+            (*ids, ble_as_of.isoformat(timespec="microseconds"), STRICT_NEGATIVE_MS),
         ):
             performed_at = utc(datetime.fromisoformat(anchor)) + timedelta(milliseconds=offset)
             confirmed_at = utc(datetime.fromisoformat(stamp))
             if performed_at <= confirmed_at:
                 negatives[sensor].append((user, performed_at, confirmed_at))
 
-        if has_table(db, "observations"):
-            for sensor, session, payload, binding in db.execute(
-                f"""SELECT a.sensor_id, a.session_id, o.payload,
-                           json_extract(a.snapshot, '$.sensorBinding')
-                    FROM observations o JOIN attempts a ON a.session_id=o.session_id
-                    WHERE a.sensor_id IN ({placeholders})
-                      AND o.qualification='ACTIVE_QUALIFIED' AND o.reason IS NULL
-                      AND json_extract(o.payload, '$.sensorId')=a.sensor_id
-                      AND json_extract(o.payload, '$.phase')='ACTIVE'
-                      AND json_extract(o.payload, '$.targetObserved')=1""",
-                ids,
-            ):
+        if checkpoint is None:
+            for sensor, session, payload, binding in observation_rows(db, ids):
                 event = json.loads(payload)
                 observed_at = aware_timestamp(event.get("observedAt"))
                 if observed_at is None or observed_at > as_of:
@@ -233,13 +227,17 @@ def read_field_evidence(
 
     return {
         sensor: FieldEvidence(
-            observed.get(sensor), completed.get(sensor),
+            checkpoint.sensors[sensor].observed_at if checkpoint else observed.get(sensor),
+            completed.get(sensor),
             (as_of - completed[sensor]) // timedelta(milliseconds=1)
             if sensor in completed else None,
             sensor not in completed,
-            negative_reason(negatives[sensor], observed.get(sensor)),
-            ble_measurements.get(sensor),
-            replay_ble_quality(ble_quality_rows[sensor], as_of=as_of),
+            negative_reason(negatives[sensor], checkpoint.sensors[sensor].observed_at
+                            if checkpoint else observed.get(sensor)),
+            checkpoint.sensors[sensor].measurement if checkpoint else ble_measurements.get(sensor),
+            checkpoint.sensors[sensor].quality if checkpoint else replay_ble_quality(
+                ble_quality_rows[sensor], as_of=as_of),
+            checkpoint.refreshed_at if checkpoint else None,
         )
         for sensor in ids
     }

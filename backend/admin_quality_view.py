@@ -94,7 +94,7 @@ def render_quality_detail(sensor, checkpoints, events, *, ble_references=None):
         '<h2 id="quality-title">측정 품질 판정 및 이력</h2>',
         '<p class="muted">Research는 완료된 history 구간, 현장 BLE는 서버 저장된 ACTIVE 적격 관측을 사용합니다. '
         '미완료·무수신·시간 경과만으로 기존 오류를 해제하지 않습니다. '
-        '현장 BLE 이력은 보존된 관측 원본의 실제 관측 시각순 재생 결과입니다.</p>',
+        '현장 BLE 이력은 실제 관측 시각순 재구성 결과이며 체크포인트 갱신 기준으로 표시합니다.</p>',
         '<dl>',
     ]
     for mode in ("direct", "mobile", "ble"):
