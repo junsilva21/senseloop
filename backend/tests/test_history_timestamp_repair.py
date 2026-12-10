@@ -158,7 +158,8 @@ class TimestampRepairTest(unittest.TestCase):
             html = endpoint(sensor=SENSOR, need="ALL", _=None).body.decode()
         self.assertIn("2026-11-15 00:00:07", html)
         self.assertIn('class="measurement-point"', html)
-        self.assertNotIn("측정 시각 오류", html)
+        # Filter choices are not active sensor findings.
+        self.assertNotIn("측정 시각 오류", html.split("</form>", 1)[1])
         self.assertNotIn("<th scope=\"col\">전처리 판정 시각", html)
         self.assertEqual(0, run(self.path)["timestampReassessed"])
         later = raw("1794668707.123456789", temp=22)

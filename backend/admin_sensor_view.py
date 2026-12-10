@@ -4,6 +4,7 @@ import os
 import secrets
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
@@ -24,7 +25,7 @@ from direct_history_pipeline import KST
 from sensor_measurement_history import read_direct_measurement_history, read_measurement_history
 from sensor_analysis.history import canonical_sensor
 from sensor_read_model import (
-    ANALYSIS_RULE_VERSION, has_table, read_direct_snapshots, read_field_evidence,
+    ANALYSIS_RULE_VERSION, DirectSnapshot, has_table, read_direct_snapshots, read_field_evidence,
     summarize_confirmed_reasons,
 )
 
@@ -76,8 +77,104 @@ def display_reason(reason: str) -> str:
     return escape(REASON_NAMES.get(reason, reason))
 
 
-def sensor_link(sensor: str, need: str) -> str:
-    return "/admin/?" + escape(urlencode({"sensor": sensor, "need": need}))
+# Display-only choices: do not change sensor analysis or game scores.
+NEED_OPTIONS = {"ALL": "전체", "HIGH": "높음", "MEDIUM": "중간", "LOW": "낮음", "UNKNOWN": "미산출"}
+STATE_OPTIONS = {"ALL": "전체", **STATE_NAMES}
+REASON_OPTIONS = {
+    "ALL": "전체",
+    **{code: REASON_NAMES[code] for code in (
+        "DIRECT_DELAYED", "DIRECT_STALE", "BLE_NO_OBSERVATION_SINGLE",
+        "BLE_NO_OBSERVATION_REPEATED", "BLE_DATA_STALE",
+    )},
+    "MEASUREMENT_ERROR": "일시 측정 오류 (모든 경로)",
+    "PERSISTENT_MEASUREMENT_ERROR": "지속 측정 오류 (모든 경로)",
+    "TIMESTAMP_ERROR": "측정 시각 오류 (모든 경로)",
+}
+DIRECT_SYNC_OPTIONS = {
+    "ALL": "전체", "VALID": "유효 측정 확인", "EMPTY": "조회 완료 · 해당 구간 유효 이력 없음",
+    "UNAVAILABLE": "연결 실패·자료 확인 지연 등", "NOT_CHECKED": "수집 확인 이력 없음",
+}
+GAP_OPTIONS = {
+    "ALL": "전체", "UNDER_48H": "48시간 미만", "AT_LEAST_48H": "48시간 이상",
+    "NO_HISTORY": "완료 이력 없음",
+}
+SORT_OPTIONS = {
+    "sensor": "센서 번호 오름차순", "need": "재확인 필요도 높은 순",
+    "direct_oldest": "마지막 Direct 오래된 순",
+    "direct_newest": "마지막 Direct 최신 순", "gap_longest": "현장 공백 긴 순",
+}
+NEED_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2, None: 3}
+FIELD_GAP_THRESHOLD_MS = 48 * 60 * 60 * 1000
+
+
+@dataclass(frozen=True)
+class SensorListRow:
+    sensor: str
+    state: str
+    level: str | None
+    active_reasons: frozenset[str]
+    direct: DirectSnapshot
+    field_gap_ms: int | None
+    html: str
+
+    @property
+    def direct_sync(self) -> str:
+        if self.direct.latest_available:
+            return "VALID" if self.direct.window_has_measurement else "EMPTY"
+        return "NOT_CHECKED" if self.direct.unavailable_reason == "HISTORY_NOT_CHECKED" else "UNAVAILABLE"
+
+    @property
+    def gap(self) -> str:
+        if self.field_gap_ms is None:
+            return "NO_HISTORY"
+        return "AT_LEAST_48H" if self.field_gap_ms >= FIELD_GAP_THRESHOLD_MS else "UNDER_48H"
+
+
+def matches_filters(row: SensorListRow, *, need: str, state: str,
+                    reason: str, direct_sync: str, gap: str) -> bool:
+    return (
+        need in ("ALL", row.level or "UNKNOWN")
+        and state in ("ALL", row.state)
+        and (reason == "ALL" or reason in row.active_reasons)
+        and direct_sync in ("ALL", row.direct_sync)
+        and gap in ("ALL", row.gap)
+    )
+
+
+def sort_rows(rows: list[SensorListRow], sort: str) -> list[SensorListRow]:
+    def key(row: SensorListRow):
+        number = int(row.sensor.split()[-1])
+        if sort == "need":
+            return NEED_ORDER[row.level], number
+        if sort in ("direct_oldest", "direct_newest"):
+            stamp = row.direct.last_direct_at
+            direction = 1 if sort == "direct_oldest" else -1
+            return stamp is None, direction * stamp.timestamp() if stamp is not None else 0, number
+        if sort == "gap_longest":
+            gap = row.field_gap_ms
+            return gap is None, -gap if gap is not None else 0, number
+        return (number,)
+    return sorted(rows, key=key)
+
+
+def display_gap(gap_ms: int | None) -> str:
+    if gap_ms is None:
+        return "완료 이력 없음"
+    hours, remaining = divmod(gap_ms // 1000, 3600)
+    minutes, seconds = divmod(remaining, 60)
+    return f"{hours}시간 {minutes}분 {seconds}초 경과"
+
+
+def admin_link(query: dict[str, str], sensor: str | None = None) -> str:
+    params = {**query, "sensor": sensor} if sensor is not None else query
+    return "/admin/?" + escape(urlencode(params), quote=True)
+
+
+def options_html(options: dict[str, str], selected: str) -> str:
+    return "".join(
+        f'<option value="{escape(key)}"{" selected" if key == selected else ""}>{escape(label)}</option>'
+        for key, label in options.items()
+    )
 
 
 def recent_missions(db: sqlite3.Connection, sensor: str) -> str:
@@ -116,11 +213,22 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
         sensor: str | None = None,
         need: Literal["ALL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"] = "ALL",
         _: None = Depends(require_admin),
+        state: Literal["ALL", "NORMAL", "CAUTION", "INSPECTION_CANDIDATE", "PENDING"] = "ALL",
+        reason: Literal[
+            "ALL", "DIRECT_DELAYED", "DIRECT_STALE", "BLE_NO_OBSERVATION_SINGLE",
+            "BLE_NO_OBSERVATION_REPEATED", "BLE_DATA_STALE", "MEASUREMENT_ERROR",
+            "PERSISTENT_MEASUREMENT_ERROR", "TIMESTAMP_ERROR",
+        ] = "ALL",
+        direct_sync: Literal["ALL", "VALID", "EMPTY", "UNAVAILABLE", "NOT_CHECKED"] = "ALL",
+        gap: Literal["ALL", "UNDER_48H", "AT_LEAST_48H", "NO_HISTORY"] = "ALL",
+        sort: Literal["sensor", "need", "direct_oldest", "direct_newest", "gap_longest"] = "sensor",
     ) -> HTMLResponse:
         selected = canonical_sensor(sensor)
         if sensor is not None and selected is None:
             raise HTTPException(404, "관리 대상 센서가 아닙니다.")
 
+        query = dict(need=need, state=state, reason=reason, direct_sync=direct_sync, gap=gap, sort=sort)
+        filters = {key: value for key, value in query.items() if key != "sort"}
         lag = os.environ.get("SENSELOOP_DIRECT_MAX_LAG_SECONDS")
         try:
             max_sync_lag = timedelta(seconds=int(lag)) if lag is not None else None
@@ -175,7 +283,7 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                 f"현장 BLE 체크포인트 {display_time(checkpoint_at)} KST · 이후 관측은 다음 갱신 때 반영"
                 if checkpoint_at is not None else "현장 BLE 체크포인트 생성 전 · 보존 원본 재생"
             )
-        listed = []
+        listed: list[SensorListRow] = []
         selected_detail = ""
         for sensor_id, status in direct.items():
             field = fields[sensor_id]
@@ -205,9 +313,9 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                 if not status.latest_available
                 else "유효 측정 확인" if status.window_has_measurement else "조회 완료 · 해당 구간 유효 이력 없음"
             )
-            last_completed = display_time(field.last_completed_at, "완료 이력 없음")
+            last_completed = display_time(field.last_completed_at, "미확인")
+            gap_label = display_gap(field.field_gap_ms)
             if selected == sensor_id:
-                gap = "이력 없음" if field.field_gap_ms is None else f"{field.field_gap_ms // 3_600_000}시간 경과"
                 ble = field.ble_measurement
                 if field.ble_checkpoint_error:
                     ble_detail = "<dt>최근 BLE 측정 시각(시각 검증)</dt><dd>판정 보류 · 기존 근거 보존</dd>"
@@ -233,7 +341,7 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                     f"<dt>현장 BLE 분석 방식</dt><dd>{escape(checkpoint_note)}</dd>"
                     f"<dt>최근 적격 BLE 관측 (사건 A)</dt><dd>{ble_observed}</dd>"
                     f"{ble_detail}"
-                    f"<dt>마지막 미션 최종 완료 (사건 B)</dt><dd>{last_completed} · {gap}</dd>"
+                    f"<dt>마지막 미션 최종 완료 (사건 B)</dt><dd>{last_completed} · {gap_label}</dd>"
                     f"<dt>분석 규칙</dt><dd>{ANALYSIS_RULE_VERSION}</dd>"
                     f"</dl></section>"
                     + render_quality_detail(
@@ -242,27 +350,39 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                         ble_checkpoint_error=checkpoint_error_label if field.ble_checkpoint_error else None,
                     )
                 )
-            if need not in ("ALL", level or "UNKNOWN"):
-                continue
-            listed.append(
-                f'<tr><th scope="row"><a href="{sensor_link(sensor_id, need)}">{sensor_id}</a></th>'
+            active_reasons = frozenset(
+                code for code in (status.reason, field.ble_reason, field.ble_data_reason,
+                                  *(item.code for _, item in quality_reasons)) if code
+            )
+            row = SensorListRow(
+                sensor_id, state, level, active_reasons, status, field.field_gap_ms,
+                f'<tr><th scope="row"><a href="{admin_link(query, sensor_id)}">{sensor_id}</a></th>'
                 f'<td><span class="state {state.lower()}">{STATE_NAMES[state]}</span></td>'
                 f"<td>{LEVEL_NAMES[level]}</td><td>{reasons}</td>"
                 f"<td>{display_time(status.last_direct_at)}<small>{direct_sync}</small></td>"
                 f"<td>{ble_observed}</td>"
-                f"<td>{last_completed}</td></tr>"
+                f"<td>{last_completed}<small>현장 공백: {gap_label}</small></td></tr>"
             )
 
-        filters = "".join(
-            f'<option value="{key}"{" selected" if key == need else ""}>{label}</option>'
-            for key, label in (("ALL", "전체"), ("HIGH", "높음"), ("MEDIUM", "중간"),
-                               ("LOW", "낮음"), ("UNKNOWN", "미산출"))
+            if matches_filters(row, **filters):
+                listed.append(row)
+
+        selection_controls = (
+            f'<input type="hidden" name="sensor" value="{escape(selected, quote=True)}">'
+            f'<a href="{admin_link(query)}">상세 닫기</a>'
+            if selected else ""
         )
-        rows = "\n".join(listed) or '<tr><td class="empty" colspan="7">조건에 맞는 센서가 없습니다.</td></tr>'
+        rows = "\n".join(row.html for row in sort_rows(listed, sort)) or '<tr><td class="empty" colspan="7">조건에 맞는 센서가 없습니다.</td></tr>'
         return HTMLResponse(
             template.substitute(
-                evaluated_at=display_time(now), ble_checkpoint_note=escape(checkpoint_note), rows=rows, filters=filters,
-                result_count=str(len(listed)), detail=selected_detail, missions=missions,
+                evaluated_at=display_time(now), ble_checkpoint_note=escape(checkpoint_note), rows=rows,
+                need_options=options_html(NEED_OPTIONS, query["need"]),
+                state_options=options_html(STATE_OPTIONS, query["state"]),
+                reason_options=options_html(REASON_OPTIONS, query["reason"]),
+                direct_sync_options=options_html(DIRECT_SYNC_OPTIONS, query["direct_sync"]),
+                gap_options=options_html(GAP_OPTIONS, query["gap"]),
+                sort_options=options_html(SORT_OPTIONS, sort), selection_controls=selection_controls,
+                result_count=str(len(listed)), total_count=str(len(direct)), detail=selected_detail, missions=missions,
                 history=render_measurement_history(history, mobile_history) if history else "",
             ),
             headers={

@@ -15,7 +15,12 @@
     .summary { display: flex; align-items: end; justify-content: space-between; flex-wrap: wrap; gap: 1rem; }
     .muted, small { color: #456063; }
     .muted { margin-top: .3rem; }
-    form { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+    form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: .75rem; margin-top: 1rem; }
+    .filter-field { display: grid; gap: .25rem; min-width: 0; }
+    .filter-field label { font-size: .9rem; font-weight: 650; }
+    .filter-field select { width: 100%; min-width: 0; }
+    .filter-actions { display: flex; align-items: center; gap: .8rem; flex-wrap: wrap; grid-column: 1 / -1; }
+    .filter-note { font-size: .86rem; margin-top: .6rem; }
     select, button { font: inherit; padding: .35rem .65rem; border-radius: .35rem; border: 1px solid #819a98; }
     select { background: white; color: inherit; }
     button { background: #10655e; border-color: #10655e; color: white; cursor: pointer; }
@@ -73,16 +78,26 @@
         <p class="muted">Direct 갱신 · 측정 품질 · 검증된 BLE 현장 근거 · $evaluated_at KST 기준</p>
         <p class="muted">$ble_checkpoint_note</p>
       </div>
-      <form method="get" action="/admin/">
-        <label for="need">재확인 필요도</label>
-        <select name="need" id="need">$filters</select>
-        <button type="submit">조회</button>
-      </form>
     </div>
+    <form method="get" action="/admin/" aria-label="센서 목록 검색 및 정렬">
+      <div class="filter-field"><label for="state">센서 상태</label><select name="state" id="state">$state_options</select></div>
+      <div class="filter-field"><label for="need">재확인 필요도</label><select name="need" id="need">$need_options</select></div>
+      <div class="filter-field"><label for="reason">활성 사유</label><select name="reason" id="reason">$reason_options</select></div>
+      <div class="filter-field"><label for="direct_sync">최근 Direct 수집 상태</label><select name="direct_sync" id="direct_sync">$direct_sync_options</select></div>
+      <div class="filter-field"><label for="gap">현장 공백 (최종 완료 기준)</label><select name="gap" id="gap">$gap_options</select></div>
+      <div class="filter-field"><label for="sort">정렬</label><select name="sort" id="sort">$sort_options</select></div>
+      <div class="filter-actions">
+        <button type="submit">조회</button>
+        <a href="/admin/">필터 초기화</a>
+        $selection_controls
+      </div>
+    </form>
+    <p class="muted filter-note">필터는 모두 동시에 적용됩니다. 필요도 미산출·Direct 측정 시각 미확인·완료 이력 없음은 해당 기준 정렬의 마지막에 표시합니다. 동률은 센서 번호 순입니다.</p>
+    <p class="muted filter-note">현장 공백 48시간은 최종 미션 완료 기준의 조회 조건이며 센서 이상이나 게임 등급을 확정하지 않습니다. 선택한 센서 상세는 목록 필터와 별도로 표시됩니다.</p>
     $detail
     $history
     $missions
-    <p class="results">센서 $result_count대</p>
+    <p class="results">센서 $result_count대 / 전체 $total_count대</p>
     <div class="table-wrap" role="region" aria-label="센서 상태 목록" tabindex="0">
       <table>
         <thead><tr>
