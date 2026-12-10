@@ -3,6 +3,7 @@ package com.senseloop.core.integration.http;
 import com.senseloop.core.integration.api.ApiResult;
 import com.senseloop.core.integration.api.CancelRequest;
 import com.senseloop.core.integration.api.CoreServerApi;
+import com.senseloop.core.integration.api.GameEconomyDto;
 import com.senseloop.core.integration.api.GameStateDto;
 import com.senseloop.core.integration.api.GpsAuthRequest;
 import com.senseloop.core.integration.api.MissionDto;
@@ -97,6 +98,37 @@ public final class HttpCoreServerApi implements CoreServerApi {
     public ApiResult<List<MissionDto>> getMissions(boolean manual) {
         String view = manual ? "manual" : "recommended";
         return call("GET", "/api/v1/missions?view=" + view, null, ApiJson::missions);
+    }
+
+    public ApiResult<List<GameEconomyDto.CollectionSlot>> getCollection() {
+        return call("GET", "/api/v1/me/collection", null, ApiJson::collection);
+    }
+
+    public ApiResult<GameEconomyDto.Inventory> getInventory() {
+        return call("GET", "/api/v1/me/monsters", null, ApiJson::inventory);
+    }
+
+    public ApiResult<GameEconomyDto.Wallet> getWallet() {
+        return call("GET", "/api/v1/me/wallet", null, ApiJson::wallet);
+    }
+
+    public ApiResult<GameEconomyDto.Pickaxe> getPickaxe() {
+        return call("GET", "/api/v1/me/pickaxe", null, ApiJson::pickaxe);
+    }
+
+    public ApiResult<Boolean> releaseMonster(String instanceId, String requestId) {
+        return call("POST", "/api/v1/me/monsters/" + encodeSegment(instanceId) + "/release",
+                ApiJson.economyRequest(requestId, null), json -> ApiJson.releaseResult(json, instanceId));
+    }
+
+    public ApiResult<Boolean> settleProduction(String requestId) {
+        return call("POST", "/api/v1/me/wallet/settlements", ApiJson.economyRequest(requestId, null),
+                ApiJson::settlementResult);
+    }
+
+    public ApiResult<Boolean> upgradePickaxe(String requestId, int expectedLevel) {
+        return call("POST", "/api/v1/me/pickaxe/upgrades", ApiJson.economyRequest(requestId, expectedLevel),
+                json -> ApiJson.upgradeResult(json, expectedLevel));
     }
 
     @Override public ApiResult<SessionViewDto> startAttempt(StartAttemptRequest request) {

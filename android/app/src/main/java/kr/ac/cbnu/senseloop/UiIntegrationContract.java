@@ -2,11 +2,11 @@ package kr.ac.cbnu.senseloop;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Cross-team UI interface. Core/Backend implementations own real network,
- * timers, BLE/GPS proofs, server commits and idempotency. No concrete API
- * client is shipped with this UI-only preview.
+ * timers, BLE/GPS proofs, server commits and idempotency.
  */
 public interface UiIntegrationContract {
     enum Event {
@@ -50,7 +50,19 @@ public interface UiIntegrationContract {
         EARTH_NORMAL, EARTH_EPIC, EARTH_LEGEND,
         FIRE_NORMAL, FIRE_EPIC, FIRE_LEGEND,
         GHOST_NORMAL, GHOST_EPIC, GHOST_LEGEND,
-        GHOST_UNKNOWN
+        GHOST_UNKNOWN;
+
+        public static ArtworkKey forSpecies(String speciesId, String grade, String element) {
+            if (speciesId == null || grade == null || element == null) return null;
+            String gradeKey = grade.toUpperCase(Locale.ROOT);
+            String elementKey = element.toUpperCase(Locale.ROOT);
+            if (!speciesId.equals((gradeKey + "-" + elementKey).toLowerCase(Locale.ROOT))) return null;
+            try {
+                return valueOf(elementKey + "_" + gradeKey);
+            } catch (IllegalArgumentException unknownArtwork) {
+                return null;
+            }
+        }
     }
 
     /** Storage boundary is three-way. UNKNOWN must never enable cancel. */
@@ -194,11 +206,12 @@ public interface UiIntegrationContract {
 
     /** Pickaxe values are Backend-authoritative for the displayed CURRENT level. */
     final class PickaxeSummary {
-        public final int level, bonusHitDamage;
+        public final int level, miningDamageUnitsPerMs;
         public final Long nextUpgradeCostUnits; // null means MAX_LEVEL
-        public PickaxeSummary(int level, int bonusHitDamage, Long nextUpgradeCostUnits) {
-            this.level=level; this.bonusHitDamage=bonusHitDamage;
-            this.nextUpgradeCostUnits=nextUpgradeCostUnits;
+        public PickaxeSummary(int level, int miningDamageUnitsPerMs, Long nextUpgradeCostUnits) {
+            this.level = level;
+            this.miningDamageUnitsPerMs = miningDamageUnitsPerMs;
+            this.nextUpgradeCostUnits = nextUpgradeCostUnits;
         }
     }
 
