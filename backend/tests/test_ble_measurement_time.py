@@ -197,7 +197,8 @@ class BleMeasurementTimeTest(unittest.TestCase):
             clock.now.return_value = observed+timedelta(seconds=1)
             html = endpoint(sensor=SENSOR, need="ALL", _=None).body.decode()
         self.assertIn("3599.999초 · 노후 기준 미충족", html)
-        self.assertNotIn("BLE 측정 노후 · 관측 당시 1시간 이상", html)
+        # Filter choices are not active sensor findings.
+        self.assertNotIn("BLE 측정 노후 · 관측 당시 1시간 이상", html.split("</form>", 1)[1])
 
     def test_new_observation_of_old_packet_can_activate_staleness_again(self):
         self.store(event("fresh", NOW, NOW-timedelta(seconds=1)))
