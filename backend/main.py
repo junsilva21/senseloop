@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
+import game_economy as economy
 from admin_sensor_view import create_admin_router
 
 app = FastAPI(title="SenseLoop Day 1")
@@ -159,19 +160,83 @@ def game(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
         advance_attempts(db, current)
         active = occupied_attempt(db, account["user_id"])
         owned = owned_monster_count(db, account["user_id"])
-        balance = db.execute(
-            """SELECT
-                COALESCE((SELECT SUM(amount_units) FROM mission_collection_grants WHERE user_id=?), 0)
-                + COALESCE((SELECT SUM(amount_units) FROM mission_field_gap_grants WHERE user_id=?), 0)
-            """,
-            (account["user_id"], account["user_id"]),
-        ).fetchone()[0]
+        _, settled_at = economy.settle_production(db, account["user_id"], current, "game")
+        balance = economy.balance_units(db, account["user_id"])
+        level, _ = economy.wallet_state(db, account["user_id"])
     return GameState(
-        balanceUnits=balance, ownedCount=owned,
-        userId=account["user_id"], lastSettledAt=account["created_at"], serverNow=current,
+        balanceUnits=balance, ownedCount=owned, pickaxeLevel=level,
+        userId=account["user_id"], lastSettledAt=settled_at, serverNow=current,
         activeSessionId=active["session_id"] if active else None,
         reservedCount=int(active is not None),
     )
+
+
+class EconomyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    requestId: UUID
+
+
+class PickaxeUpgrade(EconomyRequest):
+    expectedLevel: int = Field(strict=True)
+
+
+def economy_request(credentials, action):
+    account = get_account(credentials)
+    if account is None:
+        return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
+    with closing(open_database()) as db, db:
+        prepare_attempts(db)
+        stamp = now()
+        return action(db, account["user_id"], stamp)
+
+
+def economy_mutation(credentials, operation, request_id, payload, action):
+    def execute(db, user_id, stamp):
+        code, body = economy.mutate(db, user_id, operation, request_id, stamp, payload, action)
+        return JSONResponse(status_code=code, content=body)
+
+    return economy_request(credentials, execute)
+
+
+@app.get("/api/v1/me/monsters")
+def monsters(credentials=Depends(bearer)):
+    def read(db, user_id, stamp):
+        advance_attempts(db, stamp)
+        return economy.inventory(db, user_id, int(occupied_attempt(db, user_id) is not None))
+
+    return economy_request(credentials, read)
+
+
+@app.get("/api/v1/me/collection")
+def collection(credentials=Depends(bearer)):
+    return economy_request(credentials, lambda db, user_id, _: economy.collection(db, user_id))
+
+
+@app.post("/api/v1/me/monsters/{instanceId}/release")
+def release_monster(instanceId: str, body: EconomyRequest, credentials=Depends(bearer)):
+    return economy_mutation(credentials, "release", body.requestId,
+                            {"instanceId": instanceId}, economy.release_monster)
+
+
+@app.get("/api/v1/me/wallet")
+def wallet(credentials=Depends(bearer)):
+    return economy_request(credentials, economy.wallet)
+
+
+@app.post("/api/v1/me/wallet/settlements")
+def settle_wallet(body: EconomyRequest, credentials=Depends(bearer)):
+    return economy_mutation(credentials, "settlement", body.requestId, {}, economy.claim_production)
+
+
+@app.get("/api/v1/me/pickaxe")
+def pickaxe(credentials=Depends(bearer)):
+    return economy_request(credentials, lambda db, user_id, _: economy.pickaxe(db, user_id))
+
+
+@app.post("/api/v1/me/pickaxe/upgrades")
+def upgrade_pickaxe(body: PickaxeUpgrade, credentials=Depends(bearer)):
+    return economy_mutation(credentials, "upgrade", body.requestId,
+                            {"expectedLevel": body.expectedLevel}, economy.upgrade_pickaxe)
 
 
 def demo_missions() -> list[MissionItem]:
@@ -251,7 +316,7 @@ class GpsRequest(BaseModel):
 
 CORE_VERSION = "ghost-core-v2"
 MIN_BLE_ANIMATION_INTERVAL_MS = 5_000
-MINING_DAMAGE_UNITS_PER_MS = {1: 10, 2: 12, 3: 14}
+MINING_DAMAGE_UNITS_PER_MS = economy.MINING_DAMAGE_UNITS_PER_MS
 GPS_MS = 180_000
 ACTIVE_MS = 300_000
 GRACE_MS = 600_000
@@ -263,7 +328,7 @@ FIELD_GAP_POLICY_VERSION = "field-gap-v1"
 FIELD_GAP_POLICIES = {
     "field-gap-v1": (timedelta(hours=48), (0, 25_000_000, 50_000_000, 80_000_000)),
 }
-MONSTER_CAPACITY = 20
+MONSTER_CAPACITY = economy.MONSTER_CAPACITY
 COMPLETION_COOLDOWN_MS = 6 * 60 * 60 * 1000
 GHOST_SCAN_REQUIRED_MS = 70_000
 OBSERVATION_RECONCILIATION_MS = 3_600_000
@@ -314,6 +379,7 @@ def prepare_attempts(db):
         WHERE status IN ('GPS_PENDING','ACTIVE','SUBMISSION_GRACE','COMPLETION_PENDING')""")
     db.execute("""CREATE INDEX IF NOT EXISTS completed_attempts_by_sensor
         ON attempts(sensor_id) WHERE status='COMPLETED'""")
+    economy.prepare_economy(db)
     db.execute("BEGIN IMMEDIATE")
 
 
@@ -335,13 +401,12 @@ def advance_attempts(db, stamp):
 
 def occupied_attempt(db, user_id):
     return db.execute("""SELECT session_id FROM attempts WHERE user_id=?
-        AND status IN ('GPS_PENDING','ACTIVE','SUBMISSION_GRACE','COMPLETION_PENDING')""", (user_id,)).fetchone()
+        AND status IN ('GPS_PENDING','ACTIVE','SUBMISSION_GRACE','COMPLETION_PENDING','REWARD_PENDING')""",
+        (user_id,)).fetchone()
 
 
 def owned_monster_count(db, user_id):
-    return db.execute(
-        "SELECT COUNT(*) FROM mission_monsters WHERE user_id=?", (user_id,)
-    ).fetchone()[0]
+    return len(economy.owned_monsters(db, user_id))
 
 
 def apply_availability(db, item, user_id, stamp, occupied):
@@ -439,6 +504,7 @@ def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
             elif draw >= 850 - 2 * score:
                 grade = "EPIC"
         opensrc = sensor.sensorId == "sensor 07"
+        equipped_level, _ = economy.wallet_state(db, user_id)
         snapshot = {
             "grade": grade, "recommendationScore": score,
             "gapPolicyVersion": FIELD_GAP_POLICY_VERSION,
@@ -449,8 +515,8 @@ def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
                          "activeLimitMs": ACTIVE_MS, "submissionGraceMs": GRACE_MS,
                          "startRadiusMeters": 50, "startAccuracyMeters": 30,
                          "maxFixAgeMs": FIX_AGE_MS, "minScanMs": 30_000, "initialHp": 75,
-                         "pickaxeLevel": 1,
-                         "miningDamageUnitsPerMs": MINING_DAMAGE_UNITS_PER_MS[1],
+                         "pickaxeLevel": equipped_level,
+                         "miningDamageUnitsPerMs": MINING_DAMAGE_UNITS_PER_MS[equipped_level],
                          "minBleAnimationIntervalMs": MIN_BLE_ANIMATION_INTERVAL_MS},
         }
         db.execute("""INSERT INTO attempts (
@@ -1045,6 +1111,8 @@ def field_gap_amount_units(db, sensor_id, completed, policy_version):
 def finalize_completion(db, row, body, snapshot, payload, received, stored):
     user_id = row["user_id"]
     sessionId = row["session_id"]
+    completed = now()
+    economy.settle_production(db, user_id, completed, f"acquire:{sessionId}")
     grants = []
     if body.outcomeClaim == "OBSERVED_COMPLETE" and has_collection_success(db, row, body, snapshot):
         db.execute(
@@ -1053,7 +1121,6 @@ def finalize_completion(db, row, body, snapshot, payload, received, stored):
         )
         grants.append({"type": "COLLECTION_SUCCESS", "amountUnits": COLLECTION_SUCCESS_UNITS})
 
-    completed = now()
     amount = field_gap_amount_units(
         db, row["sensor_id"], completed, snapshot.get("gapPolicyVersion", "field-gap-v1")
     )
