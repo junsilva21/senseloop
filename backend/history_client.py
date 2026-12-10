@@ -7,6 +7,9 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
+MIN_HISTORY_REQUEST_INTERVAL_SECONDS = 2.5
+
+
 class HistoryRetryLater(RuntimeError):
     def __init__(self, status: int, delay: float):
         self.status = status
@@ -16,14 +19,17 @@ class HistoryRetryLater(RuntimeError):
 
 def retry_delay(header: str | None) -> float:
     if not header:
-        return 2.0
+        return MIN_HISTORY_REQUEST_INTERVAL_SECONDS
     if header.isdecimal():
-        return max(2.0, float(header))
+        return max(MIN_HISTORY_REQUEST_INTERVAL_SECONDS, float(header))
     try:
         retry_at = parsedate_to_datetime(header)
-        return max(2.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        return max(
+            MIN_HISTORY_REQUEST_INTERVAL_SECONDS,
+            (retry_at - datetime.now(timezone.utc)).total_seconds(),
+        )
     except (ValueError, TypeError, OverflowError):
-        return 2.0
+        return MIN_HISTORY_REQUEST_INTERVAL_SECONDS
 
 
 class HistoryClient:
@@ -76,7 +82,7 @@ class HistoryClient:
         wait = self.next_request_at - monotonic()
         if wait > 0:
             sleep(wait)
-        self.next_request_at = monotonic() + 2.0
+        self.next_request_at = monotonic() + MIN_HISTORY_REQUEST_INTERVAL_SECONDS
 
         try:
             with urlopen(request, timeout=self.timeout) as response:

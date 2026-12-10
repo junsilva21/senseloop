@@ -46,6 +46,40 @@ class HistorySyncTest(unittest.TestCase):
             )
 
 class HistoryClientTest(unittest.TestCase):
+    def test_leaves_headroom_under_the_team_rate_limit(self):
+        from io import BytesIO
+        from unittest.mock import patch
+
+        from history_client import HistoryClient
+
+        elapsed = 0.0
+        request_times = []
+
+        def wait(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def record_request(*args, **kwargs):
+            request_times.append(elapsed)
+            return BytesIO(b'{"rows": [], "next_cursor": null}')
+
+        client = HistoryClient("https://research.example", "test-key")
+        with (
+            patch("history_client.monotonic", side_effect=lambda: elapsed),
+            patch("history_client.sleep", side_effect=wait),
+            patch("history_client.urlopen", side_effect=record_request),
+        ):
+            for sensor_number in range(1, 35):
+                client.fetch_page(
+                    sensor=f"sensor {sensor_number:02d}",
+                    start="2026-12-01T00:00:00+09:00",
+                    end="2026-12-01T00:05:00+09:00",
+                    mode="direct",
+                )
+
+        self.assertEqual([index * 2.5 for index in range(34)], request_times)
+        self.assertEqual(24, sum(at < 60 for at in request_times))
+
     def test_uses_saved_cursor_for_the_next_http_request(self):
         from functools import partial
         from io import BytesIO
