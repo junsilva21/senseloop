@@ -18,6 +18,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 from admin_auth import AdminError, authenticated_session
 from admin_measurement_history import render_measurement_history
+from admin_field_missions import render_field_mission_details
 from admin_quality_view import reason_label, render_quality_detail
 from analysis_snapshot import CHECKPOINT_ERRORS, configured_max_sync_lag, evaluate_sensor, read_analysis_inputs
 from measurement_quality_store import read_recent_quality_transitions
@@ -252,7 +253,8 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                 quality_events = tuple(sorted(
                     (*quality_events, *ble_events), key=lambda entry: entry[0].at, reverse=True
                 )[:20])
-            missions = recent_missions(db, selected) if selected else ""
+            missions = (recent_missions(db, selected) + render_field_mission_details(db, selected)
+                        if selected else "")
             history = read_direct_measurement_history(db, selected, as_of=now) if selected else None
             mobile_history = (
                 read_measurement_history(db, selected, mode="mobile", as_of=now) if selected else None
