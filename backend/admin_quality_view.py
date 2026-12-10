@@ -34,7 +34,7 @@ def sensor_quality_reasons(checkpoints, sensor):
 def quality_missing_inputs(checkpoints, sensor):
     # The four remaining analysis/operation areas must not become NORMAL
     # simply because no Research quality reason is currently active.
-    missing = ["현장 BLE 측정값 품질 평가 미연동"]
+    missing = ["현장 BLE 측정값 품질 평가 미연동(온도·가스)"]
     for mode in ("direct", "mobile"):
         stored = checkpoints.get((sensor, mode))
         if stored is None:
