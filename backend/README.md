@@ -26,6 +26,12 @@ Invoke-RestMethod http://127.0.0.1:8000/health | ConvertTo-Json -Compress
 
 예상 응답은 `{"status":"ok"}`입니다.
 
+## 연구실 map 동기화
+
+map은 별도 단일 운영 워커가 60초 이상 간격으로 수집하며 같은 SQLite 캐시를 재사용합니다.
+기존 history 워커와 게임 판정은 변경하지 않습니다.
+설치·조회·제한·모의 테스트는 [연구실 map 동기화 가이드](deploy/RESEARCH_MAP.md)를 참고하세요.
+
 ## Direct history 정기 수집 워커 실행 조건
 
 - **동일 `RESEARCH_API_KEY`당 수집 워커 프로세스는 반드시 하나만 실행합니다.** 여러 서버나 컨테이너에서 같은 키를 공유할 때도 전체 배포 기준으로 한 개만 실행합니다.
