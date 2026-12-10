@@ -38,6 +38,30 @@
     dt { color: #456063; } dd { margin: 0; }
     small { display: block; }
     .empty { text-align: center; }
+    .measurement-history h3 { font-size: 1rem; margin: .8rem 0 .3rem; }
+    .coverage-panel { border-bottom: 1px solid #deebe9; padding: .5rem 0 .8rem; }
+    .coverage-strip { width: 100%; height: 16px; display: block; margin: .65rem 0 .3rem; overflow: hidden; border-radius: .25rem; }
+    .coverage-confirmed { fill: #18756b; }
+    .coverage-unknown { fill: #e4ebeb; }
+    .coverage-labels { display: flex; flex-wrap: wrap; gap: .4rem 1rem; font-size: .88rem; }
+    .key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: .25rem; }
+    .key.confirmed { background: #18756b; } .key.unknown { background: #e4ebeb; border: 1px solid #b9c8c7; }
+    .coverage-panel details { margin-top: .5rem; font-size: .9rem; }
+    .coverage-panel summary { color: #096155; cursor: pointer; }
+    .coverage-panel ul { padding-left: 1.4rem; }
+    .measurement-graphs { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 360px),1fr)); gap: .8rem; margin: .9rem 0; }
+    .measurement-chart { margin: 0; min-width: 0; padding: .75rem; border: 1px solid #deebe9; border-radius: .5rem; }
+    .measurement-chart h3 { margin-top: 0; }
+    .latest-number { font-size: 1.3rem; }
+    .measurement-chart .muted { font-size: .85rem; }
+    .chart-frame { overflow-x: auto; margin-top: .5rem; }
+    .history-chart { width: 100%; min-width: 480px; height: auto; display: block; }
+    .history-chart text { fill: #456063; font-size: 14px; font-family: system-ui,sans-serif; }
+    .chart-grid { fill: none; stroke: #d9e5e3; stroke-width: 1; }
+    .measurement-point { fill: #10655e; }
+    .history-warnings { color: #762625; margin: .4rem 0; font-weight: 600; }
+    .measurement-table { min-width: 600px; }
+    .measurement-history .table-wrap { margin-top: .5rem; }
   </style>
 </head>
 <body>
@@ -55,6 +79,7 @@
       </form>
     </div>
     $detail
+    $history
     $missions
     <p class="results">센서 $result_count대</p>
     <div class="table-wrap" role="region" aria-label="센서 상태 목록" tabindex="0">

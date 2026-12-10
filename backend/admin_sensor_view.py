@@ -15,7 +15,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
+from admin_measurement_history import render_measurement_history
 from direct_history_pipeline import KST
+from sensor_measurement_history import read_direct_measurement_history
 from sensor_analysis.history import canonical_sensor
 from sensor_read_model import (
     ANALYSIS_RULE_VERSION, has_table, read_direct_snapshots, read_field_evidence,
@@ -120,6 +122,7 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
             direct = read_direct_snapshots(db, as_of=now, max_sync_lag=max_sync_lag)
             fields = read_field_evidence(db, as_of=now)
             missions = recent_missions(db, selected) if selected else ""
+            history = read_direct_measurement_history(db, selected, as_of=now) if selected else None
 
         listed = []
         selected_detail = ""
@@ -173,6 +176,7 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
             template.substitute(
                 evaluated_at=display_time(now), rows=rows, filters=filters,
                 result_count=str(len(listed)), detail=selected_detail, missions=missions,
+                history=render_measurement_history(history) if history else "",
             ),
             headers={
                 "Cache-Control": "no-store",
