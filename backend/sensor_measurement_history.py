@@ -146,6 +146,26 @@ class MeasurementComparison:
     mobile: HistoryRow | None
     direct: HistoryRow | None
     unavailable_reason: str | None = None
+    nearby_direct: HistoryRow | None = None
+
+
+def valid_gas(row: HistoryRow) -> bool:
+    return (
+        row.measured_at is not None and not row.input_errors
+        and row.gas.error is None and row.gas.value is not None
+    )
+
+
+def nearest_gas_reference(mobile: HistoryRow, direct: MeasurementHistory) -> HistoryRow | None:
+    candidates = (
+        row for row in direct.measurements
+        if row.sensor == mobile.sensor and row.mode == "direct" and valid_gas(row)
+        and abs(row.measured_at - mobile.measured_at) <= timedelta(seconds=60)
+    )
+    return min(
+        candidates, key=lambda row: (abs(row.measured_at - mobile.measured_at), row.measured_at),
+        default=None,
+    )
 
 
 def compare_latest_measurements(
@@ -167,7 +187,14 @@ def compare_latest_measurements(
             continue
         closest = nearest_direct(latest, direct.measurements, metric)
         if closest is None:
-            comparisons.append(MeasurementComparison(metric, latest, None, "NO_VALID_DIRECT_WITHIN_60_SECONDS"))
+            reference = nearest_gas_reference(latest, direct) if metric != "TEMP" else None
+            reason = "NO_VALID_DIRECT_WITHIN_60_SECONDS"
+            if reference is not None:
+                reason = (
+                    "DIRECT_GAS_KIND_UNCONFIRMED" if reference.gas_kind == "UNKNOWN"
+                    else "GAS_KIND_MISMATCH"
+                )
+            comparisons.append(MeasurementComparison(metric, latest, None, reason, reference))
             continue
         same_stamp_values = {
             row.usable_value(metric) for row in direct.measurements
@@ -178,7 +205,15 @@ def compare_latest_measurements(
             comparisons.append(MeasurementComparison(metric, latest, None, "DIRECT_VALUE_CONFLICT"))
             continue
         comparisons.append(MeasurementComparison(metric, latest, closest))
-    if not gas_metrics:
-        reason = "GAS_KIND_UNCONFIRMED" if mobile.measurements else "MOBILE_VALUE_UNAVAILABLE"
-        comparisons.append(MeasurementComparison("UNKNOWN", None, None, reason))
+    unknown_mobile = max(
+        (row for row in mobile.measurements if row.gas_kind == "UNKNOWN" and valid_gas(row)),
+        key=lambda row: row.measured_at, default=None,
+    )
+    if unknown_mobile is not None:
+        comparisons.append(MeasurementComparison(
+            "UNKNOWN", unknown_mobile, None, "MOBILE_GAS_KIND_UNCONFIRMED",
+            nearest_gas_reference(unknown_mobile, direct),
+        ))
+    elif not gas_metrics:
+        comparisons.append(MeasurementComparison("UNKNOWN", None, None, "MOBILE_VALUE_UNAVAILABLE"))
     return tuple(comparisons)

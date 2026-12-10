@@ -202,8 +202,10 @@ def comparison_table(direct: MeasurementHistory, mobile: MeasurementHistory) -> 
         "MOBILE_VALUE_UNAVAILABLE": "Mobile 유효값 없음",
         "MOBILE_VALUE_CONFLICT": "동일 Mobile 시각 값 충돌",
         "DIRECT_VALUE_CONFLICT": "동일 Direct 시각 값 충돌",
-        "NO_VALID_DIRECT_WITHIN_60_SECONDS": "같은 항목·종류의 60초 이내 Direct 유효값 없음",
-        "GAS_KIND_UNCONFIRMED": "가스 종류 미확정",
+        "NO_VALID_DIRECT_WITHIN_60_SECONDS": "60초 이내 유효 Direct 측정값 없음",
+        "GAS_KIND_MISMATCH": "CO₂/eCO₂ 종류 불일치",
+        "DIRECT_GAS_KIND_UNCONFIRMED": "Direct 가스 종류 미확정",
+        "MOBILE_GAS_KIND_UNCONFIRMED": "Mobile 가스 종류 미확정",
     }
     rows = []
     for item in compare_latest_measurements(direct, mobile):
@@ -215,16 +217,23 @@ def comparison_table(direct: MeasurementHistory, mobile: MeasurementHistory) -> 
         delta = "—"
         difference = "—"
         if item.mobile is not None:
+            mobile_kind = "" if metric == "TEMP" else f"{GAS_NAMES[item.mobile.gas_kind]} · "
             mobile_text = (
-                f"{item.mobile.usable_value(metric)} {unit}<small>{local_time(item.mobile.measured_at)}</small>"
+                f"{measurement_value(item.mobile, metric)} {unit}"
+                f"<small>{mobile_kind}{local_time(item.mobile.measured_at)}</small>"
             )
-        if item.direct is not None and item.mobile is not None:
+        displayed_direct = item.direct or item.nearby_direct
+        if displayed_direct is not None and item.mobile is not None:
+            direct_metric = "TEMP" if metric == "TEMP" else displayed_direct.gas_kind
+            direct_kind = "" if metric == "TEMP" else f"{GAS_NAMES[displayed_direct.gas_kind]} · "
             direct_text = (
-                f"{item.direct.usable_value(metric)} {unit}<small>{local_time(item.direct.measured_at)}</small>"
+                f"{measurement_value(displayed_direct, direct_metric)} {unit}"
+                f"<small>{direct_kind}{local_time(displayed_direct.measured_at)}</small>"
             )
-            delta = f"{abs((item.mobile.measured_at-item.direct.measured_at).total_seconds()):g}초"
+            delta = f"{abs((item.mobile.measured_at-displayed_direct.measured_at).total_seconds()):g}초"
+        if item.direct is not None and item.unavailable_reason is None:
             difference = f"{item.mobile.usable_value(metric)-item.direct.usable_value(metric):+} {unit}"
-        state = labels[item.unavailable_reason] if item.unavailable_reason else "비교 가능"
+        state = f"비교 불가 · {labels[item.unavailable_reason]}" if item.unavailable_reason else "비교 가능"
         rows.append(
             f"<tr><th scope='row'>{name}</th><td>{mobile_text}</td><td>{direct_text}</td>"
             f"<td>{delta}</td><td>{difference}</td><td>{state}</td></tr>"

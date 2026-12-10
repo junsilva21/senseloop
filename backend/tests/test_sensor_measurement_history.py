@@ -149,13 +149,15 @@ class SensorMeasurementHistoryTest(unittest.TestCase):
         self.assertEqual(early, temp.direct.measured_at)
         self.assertEqual("ECO2", gas.metric)
         self.assertIsNone(gas.direct)
+        self.assertEqual("DIRECT_GAS_KIND_UNCONFIRMED", gas.unavailable_reason)
+        self.assertEqual(early, gas.nearby_direct.measured_at)
         view = render_measurement_history(direct, mobile)
         self.assertIn("Mobile eCO₂", view)
         self.assertIn("60초", view)
         self.assertIn("+5 °C", view)
         self.assertIn("Mobile 조회 범위", view)
         self.assertIn("가스 종류 미확정", view)
-        self.assertIn("같은 항목·종류의 60초 이내 Direct 유효값 없음", view)
+        self.assertIn("비교 불가 · Direct 가스 종류 미확정", view)
 
     def test_gas_kind_must_match_and_conflicting_direct_values_are_not_compared(self):
         sensor = "sensor 31"
@@ -178,6 +180,9 @@ class SensorMeasurementHistoryTest(unittest.TestCase):
         temp, gas = compare_latest_measurements(direct, mobile)
         self.assertEqual("DIRECT_VALUE_CONFLICT", temp.unavailable_reason)
         self.assertIsNone(gas.direct)
+        self.assertEqual("GAS_KIND_MISMATCH", gas.unavailable_reason)
+        self.assertEqual("CO2", gas.nearby_direct.gas_kind)
+        self.assertIn("비교 불가 · CO₂/eCO₂ 종류 불일치", render_measurement_history(direct, mobile))
         # Future metadata can identify the same gas type. Matching is then allowed.
         with self.db:
             self.db.execute("UPDATE direct_history_assessments SET gas_kind='ECO2' WHERE mode='direct'")
@@ -185,6 +190,52 @@ class SensorMeasurementHistoryTest(unittest.TestCase):
         temp, gas = compare_latest_measurements(direct, mobile)
         self.assertIsNone(gas.unavailable_reason)
         self.assertEqual(50, gas.mobile.usable_value("ECO2") - gas.direct.usable_value("ECO2"))
+
+    def test_valid_direct_gas_outside_time_limit_has_separate_unavailable_reason(self):
+        sensor = "sensor 31"
+        measured = NOW - timedelta(minutes=10)
+        outside = measured - timedelta(seconds=60, microseconds=1000)
+        within = measured - timedelta(seconds=20)
+        self.collect(FIRST, NOW, ([
+            reading(outside, sensor=sensor, co2=500),
+            reading(within, sensor=sensor, co2=65000),
+        ], None), sensor=sensor)
+        with self.db:
+            self.db.execute("UPDATE direct_history_assessments SET gas_kind='ECO2' WHERE mode='direct'")
+        collect_mobile_window(
+            self.path, HistorySource([([
+                reading(measured, sensor=sensor, mode="mobile", co2=550),
+            ], None)]),
+            sensor=sensor, start=FIRST, end=NOW, clock=lambda: NOW,
+        )
+        direct = read_measurement_history(self.db, sensor, mode="direct", as_of=NOW)
+        mobile = read_measurement_history(self.db, sensor, mode="mobile", as_of=NOW)
+        temp, gas = compare_latest_measurements(direct, mobile)
+        self.assertEqual(within, temp.direct.measured_at)
+        self.assertEqual("NO_VALID_DIRECT_WITHIN_60_SECONDS", gas.unavailable_reason)
+        self.assertIsNone(gas.direct)
+        self.assertIsNone(gas.nearby_direct)
+        self.assertIn("비교 불가 · 60초 이내 유효 Direct 측정값 없음",
+                      render_measurement_history(direct, mobile))
+
+    def test_unknown_mobile_gas_displays_reference_time_but_cannot_compare_values(self):
+        measured = NOW - timedelta(minutes=10)
+        reference_at = measured - timedelta(seconds=30)
+        self.collect(FIRST, NOW, ([reading(reference_at, co2=500)], None))
+        collect_mobile_window(
+            self.path, HistorySource([([reading(measured, mode="mobile", co2=550)], None)]),
+            sensor=SENSOR, start=FIRST, end=NOW, clock=lambda: NOW,
+        )
+        direct = read_measurement_history(self.db, SENSOR, mode="direct", as_of=NOW)
+        mobile = read_measurement_history(self.db, SENSOR, mode="mobile", as_of=NOW)
+        temp, gas = compare_latest_measurements(direct, mobile)
+        self.assertEqual("MOBILE_GAS_KIND_UNCONFIRMED", gas.unavailable_reason)
+        self.assertIsNone(gas.direct)
+        self.assertEqual(reference_at, gas.nearby_direct.measured_at)
+        self.assertEqual(550, gas.mobile.gas.value)
+        page = render_measurement_history(direct, mobile)
+        self.assertIn("비교 불가 · Mobile 가스 종류 미확정", page)
+        self.assertNotIn("+50 ppm", page)
 
     def test_mobile_direct_cross_mode_response_is_excluded(self):
         sample = reading(NOW - timedelta(minutes=5), mode="mobile")
