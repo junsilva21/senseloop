@@ -55,7 +55,6 @@ public final class CoreIntegration {
                 serverTime);
         adapter.start();
         current = adapter;
-        CorePermissions.requestIfMissing(activity);
         activity.setIntegration(adapter); // UI가 LOAD_GAME·RESTORE_SESSIONS 등을 보낸다
         return adapter;
     }

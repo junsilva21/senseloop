@@ -2,7 +2,6 @@ package kr.ac.cbnu.senseloop.corebridge;
 
 import android.os.Handler;
 import android.os.HandlerThread;
-import android.widget.Toast;
 
 import com.senseloop.core.ble.AdvertisementInput;
 import com.senseloop.core.ble.SensorTarget;
@@ -19,7 +18,6 @@ import com.senseloop.core.session.CoreRules;
 import com.senseloop.core.session.DeviceState;
 import com.senseloop.core.session.DistanceCalculator;
 import com.senseloop.core.session.LocationSample;
-import com.senseloop.core.session.Phase;
 import com.senseloop.core.session.queue.ObservationQueue;
 import com.senseloop.core.session.store.CompletionEvidenceStore;
 
@@ -187,26 +185,19 @@ public final class CoreUiAdapter implements UiIntegrationContract, CoreSessionCo
     private boolean readyToStart() {
         if (!CorePermissions.granted(activity)) {
             CorePermissions.requestIfMissing(activity);
-            notifyStartBlocked("PERMISSION_REQUIRED", "위치(정밀)·근처 기기 권한을 허용한 뒤 다시 시작해 주세요.");
+            activity.showStartError("PERMISSION_REQUIRED");
             return false;
         }
         DeviceState s = monitor.current();
         if (!s.isBluetoothEnabled()) {
-            notifyStartBlocked("BLUETOOTH_OFF", "Bluetooth를 켠 뒤 다시 시작해 주세요.");
+            activity.showStartError("BLUETOOTH_OFF");
             return false;
         }
         if (!s.isLocationServiceEnabled()) {
-            notifyStartBlocked("LOCATION_SERVICE_OFF", "위치 서비스를 켠 뒤 다시 시작해 주세요.");
+            activity.showStartError("LOCATION_SERVICE_OFF");
             return false;
         }
         return true;
-    }
-
-    private void notifyStartBlocked(String code, final String message) {
-        activity.runOnUiThread(new Runnable() {
-            @Override public void run() { Toast.makeText(activity, message, Toast.LENGTH_LONG).show(); }
-        });
-        activity.showStartError(code); // 시작 버튼을 다시 켠다
     }
 
     private void post(Runnable r) {
@@ -252,11 +243,10 @@ public final class CoreUiAdapter implements UiIntegrationContract, CoreSessionCo
     }
 
     @Override public void onMiningDisplay(String sessionId, FieldSessionEngine.Display d) {
-        String remaining = d.remainingMs == null ? null
-                : (d.phase == Phase.ACTIVE ? "ACTIVE 활동 남은 시간 · " : "GPS 인증 남은 시간 · ") + mmss(d.remainingMs);
+        String remaining = d.remainingMs == null ? null : mmss(d.remainingMs);
         String gpsBle = "GPS " + (d.validGps ? "유효" : "확인 중") + " · BLE 스캔 "
                 + (scanner.isRunning() ? "실행 중" : "중지");
-        activity.applyCoreMiningDisplay(new MiningPresentation(d.hp, d.maxHp, d.pickaxeLevel, d.validGps,
+        activity.applyCoreMiningDisplay(sessionId, new MiningPresentation(d.hp, d.maxHp, d.pickaxeLevel, d.validGps,
                 d.targetObserved, d.packetParsed, d.measurementValid, remaining, gpsBle,
                 "연구실 업로드 · 아직 연결 전(Core 7단계)"));
     }

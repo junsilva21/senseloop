@@ -439,6 +439,7 @@ public class CoreSessionControllerTest {
         assertEquals("재제출은 처음과 같은 바이트", server.submitCalls.get(0), server.submitCalls.get(1));
         assertSame(Stage.COMPLETION_PENDING, last().stage);
         assertSame(Storage.CONFIRMED_STORED, last().storage);
+        assertTrue("202 cannot publish a reward", rewards.isEmpty());
 
         SessionViewDto done = view("COMPLETED");
         done.reward = new RewardDto();
@@ -522,7 +523,7 @@ public class CoreSessionControllerTest {
     }
 
     @Test
-    public void restore_doesNotResubmitAfterServerReceipt() {
+    public void restore_waitsForCommittedRewardWithoutResubmitting() {
         new OriginalSessionRegistry(kv).add("s9");
         evidence.saveSealed("s9", "{\"sealed\":true}");
         evidence.saveFrozen("s9", "{\"frozen\":true}", 59_000L);
@@ -530,9 +531,30 @@ public class CoreSessionControllerTest {
         SessionViewDto pending = view("COMPLETION_PENDING");
         pending.sessionId = "s9";
         server.attempt.add(ApiResult.success(200, pending));
-        controller.restore();
+        CoreSessionController restarted = newController();
+        restarted.restore();
         assertTrue(server.submitCalls.isEmpty());
         assertSame(Stage.COMPLETION_PENDING, last().stage);
+        assertEquals("s9", last().sessionId);
+        assertFalse(last().live);
+        assertTrue(rewards.isEmpty());
+
+        SessionViewDto completed = view("COMPLETED");
+        completed.sessionId = "s9";
+        completed.reward = new RewardDto();
+        completed.reward.monster = new RewardDto.Monster();
+        completed.reward.monster.speciesId = "normal-earth";
+        server.attempt.add(ApiResult.success(200, completed));
+        GameStateDto game = new GameStateDto();
+        game.balanceUnits = 5_000_000L;
+        server.game.add(ApiResult.success(200, game));
+        restarted.refresh("s9");
+
+        assertSame(Stage.COMPLETED, last().stage);
+        assertEquals("s9", last().sessionId);
+        assertEquals(Collections.singletonList(5_000_000L), rewards);
+        assertTrue(server.submitCalls.isEmpty());
+        assertEquals(0, fieldStarts);
     }
 
     @Test

@@ -35,6 +35,18 @@ public class UiPolicySmokeTest {
                 "Pending is not completed");
         yes(UiSessionPolicy.shouldDisplayReward(UiSessionPolicy.Stage.COMPLETED),
                 "Only COMPLETED allows reward display");
+        yes(!UiSessionPolicy.canRevealReward(UiSessionPolicy.Stage.COMPLETION_PENDING, "s1", "s1"),
+                "202 remains on the wait screen even if a matching reward arrives");
+        yes(!UiSessionPolicy.canRevealReward(UiSessionPolicy.Stage.COMPLETED, "s1", null),
+                "A completed response without a committed reward keeps waiting");
+        yes(!UiSessionPolicy.canRevealReward(UiSessionPolicy.Stage.COMPLETED, "s1", "s2"),
+                "A different session's reward cannot open the reveal");
+        yes(UiSessionPolicy.canRevealReward(UiSessionPolicy.Stage.COMPLETED, "s1", "s1"),
+                "A matching completed response and committed reward open the reveal");
+        yes(!UiSessionPolicy.canRequestCancel(UiSessionPolicy.Stage.EVIDENCE_SUBMITTING, true),
+                "A locally stored completion is already past the cancellation boundary");
+        yes(UiSessionPolicy.eggCracks(51, 75) == 0 && UiSessionPolicy.eggCracks(40, 60) == 1,
+                "The initial crack uses the configured two-thirds threshold");
         yes(!UiSessionPolicy.canAutoResumeMining(UiSessionPolicy.Stage.ACTIVE),
                 "Activity recreation cannot auto-resume ACTIVE mining");
         yes(UiSessionPolicy.needsLookupScreen(UiSessionPolicy.Stage.ACTIVE, false),
@@ -45,16 +57,18 @@ public class UiPolicySmokeTest {
                 "Live ACTIVE keeps the mining screen");
         yes(!UiSessionPolicy.needsLookupScreen(UiSessionPolicy.Stage.HP_ZERO_VERIFYING, false),
                 "HP0 verification keeps its own verify screen");
-        yes(UiSessionPolicy.reasonLabel("GPS_EXPIRED").contains("GPS"),
-                "GPS expiration has a specific user-facing reason");
-        yes(UiSessionPolicy.reasonLabel("OBSERVATION_EVIDENCE_INCOMPLETE").contains("근거"),
-                "Evidence failure has a specific user-facing reason");
-        yes(UiSessionPolicy.endedGuidance(UiSessionPolicy.Stage.CANCELLED, "USER_CANCELLED")
-                        .contains("보상"),
-                "Cancelled result explicitly denies a new reward");
-        yes(UiSessionPolicy.endedGuidance(UiSessionPolicy.Stage.EXPIRED,
-                        "SUBMISSION_DEADLINE_EXPIRED").contains("GPS"),
-                "Submission expiry is distinguished from GPS expiry");
+        yes(UiSessionPolicy.endedGuidance(UiSessionPolicy.Stage.EXPIRED, "GPS_EXPIRED").contains("도착"),
+                "Arrival expiry has a player-facing recovery hint");
+        yes(UiSessionPolicy.endedGuidance(UiSessionPolicy.Stage.EXPIRED, "SUBMISSION_DEADLINE_EXPIRED")
+                        .contains("부화"),
+                "Completion expiry has its own player-facing recovery hint");
+        yes(UiSessionPolicy.eggCracks(75, 75) == 0 && UiSessionPolicy.eggCracks(60, 60) == 0,
+                "Both supported egg health ranges start uncracked");
+        yes(UiSessionPolicy.eggCracks(50, 75) == 1 && UiSessionPolicy.eggCracks(25, 75) == 2,
+                "Cracks reflect the Core maximum in the 75 HP rules");
+        yes(UiSessionPolicy.eggCracks(0, 75) == 3
+                        && !UiSessionPolicy.shouldDisplayReward(UiSessionPolicy.Stage.HP_ZERO_VERIFYING),
+                "A heavily cracked egg remains closed before server completion");
         yes(UiSessionPolicy.isTerminal(UiSessionPolicy.Stage.FAILED),
                 "FAILED is terminal");
         yes(!UiSessionPolicy.isTerminal(UiSessionPolicy.Stage.RECEIVING),
@@ -63,6 +77,6 @@ public class UiPolicySmokeTest {
                 "Backend internal units: 100000 to 1 coin");
         yes(CoinFormat.hourlyProduction(1L) == 36.0,
                 "1 internal unit/ms equals 36 coins/hour");
-        System.out.println("PASS: 23 presentation policy / units assertions");
+        System.out.println("PASS: 30 presentation policy / units assertions");
     }
 }

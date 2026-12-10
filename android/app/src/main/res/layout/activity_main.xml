@@ -4,28 +4,45 @@
     android:layout_height="match_parent"
     android:orientation="vertical">
 
-    <TextView
+    <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="72dp"
+        android:layout_height="54dp"
         android:background="@color/navy_deep"
         android:gravity="center_vertical"
-        android:paddingStart="24dp"
-        android:paddingEnd="24dp"
-        android:text="SenseLoop"
-        android:textColor="@color/white"
-        android:textSize="26sp"
-        android:textStyle="bold" />
+        android:orientation="horizontal"
+        android:paddingStart="20dp"
+        android:paddingEnd="8dp">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="SenseLoop"
+            android:textColor="@color/white"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btnDeveloper"
+            style="?android:attr/borderlessButtonStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:text="개발"
+            android:textAllCaps="false"
+            android:textColor="@color/white"
+            android:visibility="gone" />
+    </LinearLayout>
 
     <TextView
         android:id="@+id/demoBanner"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="@drawable/bg_demo_banner"
+        android:background="@color/surface"
         android:gravity="center"
-        android:padding="7dp"
-        android:text="개발 미리보기 · MOCK DATA · 실제 GPS/BLE/서버 연동 없음"
-        android:textColor="@color/gold"
-        android:textSize="11sp" />
+        android:padding="5dp"
+        android:text="미리보기"
+        android:textColor="@color/soft"
+        android:textSize="12sp" />
 
     <FrameLayout
         android:layout_width="match_parent"
@@ -78,7 +95,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:gravity="center"
-                android:text="서버 확정 값을 기다리고 있습니다." />
+                android:text="잠시만 기다려 주세요." />
 
             <Button
                 android:id="@+id/btnStateRetry"
@@ -105,7 +122,7 @@
             android:layout_width="0dp"
             android:layout_height="match_parent"
             android:layout_weight="1"
-            android:text="미션" />
+            android:text="탐험" />
 
         <Button
             android:id="@+id/navCollection"

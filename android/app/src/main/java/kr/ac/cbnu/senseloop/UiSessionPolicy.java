@@ -40,6 +40,10 @@ public final class UiSessionPolicy {
 
     public static boolean shouldDisplayReward(Stage s) { return s == Stage.COMPLETED; }
 
+    public static boolean canRevealReward(Stage stage, String currentSessionId, String rewardSessionId) {
+        return shouldDisplayReward(stage) && currentSessionId != null && currentSessionId.equals(rewardSessionId);
+    }
+
     public static boolean isTerminal(Stage s) {
         return s == Stage.COMPLETED || s == Stage.FAILED || s == Stage.CANCELLED || s == Stage.EXPIRED;
     }
@@ -58,76 +62,72 @@ public final class UiSessionPolicy {
         return !liveFieldSession && (s == Stage.GPS_PENDING || s == Stage.ACTIVE);
     }
 
-    public static String lookupHeading() { return "진행 중이던 미션 상태 확인"; }
+    public static int eggCracks(int remainingHp, int maxHp) {
+        if (maxHp <= 0) return 0;
+        if (remainingHp <= 0) return 3;
+        long scaledHp = remainingHp * 3L;
+        if (scaledHp <= maxHp) return 2;
+        return scaledHp <= maxHp * 2L ? 1 : 0;
+    }
+
+    public static String lookupHeading() { return "지난 탐험 확인"; }
 
     public static String lookupGuidance() {
-        return "이 기기에서는 현장 확인이 이어지지 않습니다. 앱을 다시 실행해도 채굴을 자동으로 다시 시작하지 않습니다. "
-                + "서버 상태를 조회하세요. 이 기기에 정시 완료 근거가 보존돼 있으면 같은 근거만 다시 제출합니다.";
+        return "지난 탐험의 결과가 남아 있는지 확인해 보세요.";
     }
 
-    public static String reasonLabel(String reasonCode) {
-        if (reasonCode == null || reasonCode.isEmpty()) return "서버 종료 사유 확인 완료";
-        switch (reasonCode) {
-            case "GPS_EXPIRED": return "GPS 방문 인증 기한 만료";
-            case "OUT_OF_RANGE": return "인정 범위 밖으로 이동";
-            case "BLUETOOTH_OFF": return "Bluetooth 사용 중지";
-            case "OBSERVATION_EVIDENCE_INCOMPLETE": return "현장 관측 근거 부족";
-            case "USER_CANCELLED": return "사용자 취소 확정";
-            case "SAFETY_CANCELLED": return "안전 제한에 따른 취소";
-            case "SUBMISSION_DEADLINE_EXPIRED": return "완료 근거 최초 접수 기한 만료";
-            default: return "서버 종료 사유: " + reasonCode;
-        }
-    }
-
-    public static String endedGuidance(Stage s, String reasonCode) {
+    public static String endedGuidance(Stage stage, String reasonCode) {
         if ("GPS_EXPIRED".equals(reasonCode)) {
-            return "GPS 인증 기한 만료에만 서버의 5분 재참여 제한을 표시합니다. 부화와 보상은 없습니다.";
+            return "제시간에 도착하지 못했어요. 잠시 후 다시 오거나 다른 장소를 골라 보세요.";
         }
-        if (s == Stage.CANCELLED) {
-            return "서버가 취소를 확정했습니다. 저장된 기존 결과를 소급 취소하지 않으며 새 보상은 없습니다.";
+        if ("OUT_OF_RANGE".equals(reasonCode)) {
+            return "알이 있던 곳에서 너무 멀어졌어요. 다른 탐험을 시작해 볼까요?";
         }
-        if (s == Stage.EXPIRED) {
-            return "완료 근거가 최초 접수 기한 안에 확인되지 않았습니다. GPS 만료 제한과는 별개입니다.";
+        if ("BLUETOOTH_OFF".equals(reasonCode)) {
+            return "탐험 도중 블루투스가 꺼졌어요. 다시 켜고 탐험해 주세요.";
         }
-        return "서버가 실패를 확정했습니다. 사유를 확인한 뒤 미션 목록에서 참여 가능 여부를 다시 조회하세요.";
+        if (stage == Stage.CANCELLED) {
+            return "탐험을 그만뒀어요. 준비가 되면 다른 장소로 가 보세요.";
+        }
+        if (stage == Stage.EXPIRED) {
+            return "시간이 지나 알을 부화시킬 수 없었어요. 다른 장소에서 다시 시작해 보세요.";
+        }
+        return "이번에는 알을 부화시키지 못했어요. 다른 장소에서 다시 도전해 보세요.";
     }
 
-    public static String heading(Stage s) {
-        switch (s) {
-            case GPS_PENDING: return "GPS 방문 인증 중";
-            case ACTIVE: return "에그 채굴 진행 중";
-            case HP_ZERO_VERIFYING: return "현장 검증 확인 중";
-            case EVIDENCE_SUBMITTING: return "현장 확인 완료 · 서버 접수 대기";
-            case SUBMISSION_GRACE: return "기존 완료 근거 제출 대기";
-            case RECEIVING: return "서버 접수 완료 · 저장 처리 중";
-            case COMPLETION_PENDING: return "완료 근거 검증 중";
-            case OBSERVATION_RECONCILIATION_PENDING: return "현장 검증 자료 추가 확인 중";
-            case REWARD_PENDING: return "보상 처리 중";
-            case SUBMISSION_UNCONFIRMED: return "서버 접수 여부 확인 중";
-            case COMPLETED: return "미션 완료";
-            case FAILED: return "미션 실패";
-            case CANCELLED: return "미션 취소";
-            case EXPIRED: return "완료 근거 제출 기한 만료";
-            default: return "상태 조회 중";
+    public static String heading(Stage stage) {
+        switch (stage) {
+            case GPS_PENDING: return "알이 있는 곳으로";
+            case ACTIVE: return "알을 발견했어요!";
+            case HP_ZERO_VERIFYING: return "알을 길들이는 중";
+            case EVIDENCE_SUBMITTING: return "탐험 결과를 보내는 중";
+            case SUBMISSION_GRACE: return "탐험 결과 보내기";
+            case RECEIVING: return "탐험 결과를 받는 중";
+            case COMPLETION_PENDING:
+            case OBSERVATION_RECONCILIATION_PENDING: return "알이 깨어날 준비를 하고 있어요";
+            case REWARD_PENDING:
+            case COMPLETED: return "부화 결과를 불러오는 중";
+            case SUBMISSION_UNCONFIRMED: return "탐험 결과 확인하기";
+            case FAILED: return "이번 탐험이 끝났어요";
+            case CANCELLED: return "탐험을 그만뒀어요";
+            case EXPIRED: return "탐험 시간이 지났어요";
+            default: return "탐험 확인 중";
         }
     }
 
-    public static String guidance(Stage s) {
-        switch (s) {
-            case HP_ZERO_VERIFYING: return "HP가 0이어도 아직 완료가 아닙니다. 같은 세션의 현장 검증을 확인합니다.";
-            case EVIDENCE_SUBMITTING: return "완료 근거를 이 기기에 저장했습니다. 서버 접수·검증·보상 결과를 기다립니다. 확정 전에는 몬스터를 표시하지 않습니다.";
-            case SUBMISSION_GRACE: return "새 채굴·타격·스캔시간 누적 불가. 정시 보존한 기존 완료 근거만 제출할 수 있습니다.";
-            case RECEIVING: return "최초 접수와 전체 영속 저장은 다릅니다. 제때 접수됐다면 저장 지연만으로 만료되지 않습니다.";
-            case COMPLETION_PENDING: return "전체 영속 저장이 완료되어 취소할 수 없습니다. 서버 검증 결과를 조회하세요.";
-            case OBSERVATION_RECONCILIATION_PENDING: return "현장 검증 자료를 추가로 확인하고 있습니다. 결과를 기다리거나 다시 조회하세요.";
-            case REWARD_PENDING: return "검증을 마쳤으며 보상을 처리 중입니다. 확정 전에는 몬스터를 표시하지 않습니다.";
-            case SUBMISSION_UNCONFIRMED: return "전송 응답이 없어 접수 여부가 불명확합니다. 원세션을 조회하고 동일한 근거만 복구합니다.";
-            case COMPLETED: return "서버가 완료를 확정했습니다. 기존 결과만 조회할 수 있습니다.";
-            case FAILED: return "서버가 실패를 확정했습니다. 부화나 보상 지급은 없습니다.";
-            case CANCELLED: return "서버가 취소를 확정했습니다. 부화나 보상 지급은 없습니다.";
-            case EXPIRED: return "완료 근거가 기한 내 처음 접수되지 않아 만료됐습니다. GPS 만료 5분 제한과 다릅니다.";
-            case GPS_PENDING: return "서버 ACTIVE 승인 전에는 채굴하지 않습니다.";
-            case ACTIVE: return "Android Core가 전달하는 GPS·BLE·HP 상태를 표시합니다.";
+    public static String guidance(Stage stage) {
+        switch (stage) {
+            case HP_ZERO_VERIFYING: return "알이 조금씩 움직여요. 지금 있는 곳에 잠시 더 머물러 주세요.";
+            case EVIDENCE_SUBMITTING: return "이곳에서 할 일은 끝났어요. 결과를 보내는 동안 잠시 기다려 주세요.";
+            case SUBMISSION_GRACE: return "마친 탐험의 결과를 보내면 부화를 이어갈 수 있어요.";
+            case RECEIVING: return "탐험 결과를 받고 있어요. 잠시만 기다려 주세요.";
+            case COMPLETION_PENDING:
+            case OBSERVATION_RECONCILIATION_PENDING: return "부화가 끝나면 어떤 몬스터를 만났는지 보여 드릴게요.";
+            case REWARD_PENDING:
+            case COMPLETED: return "잠시 후 알에서 깨어난 몬스터를 확인해 보세요.";
+            case SUBMISSION_UNCONFIRMED: return "아직 결과를 확인하지 못했어요. 먼저 결과를 확인해 주세요.";
+            case GPS_PENDING: return "장소에 도착하면 잠시 그 자리에 머물러 주세요.";
+            case ACTIVE: return "알이 깨어날 때까지 이곳에 머물러 주세요.";
             default: return "";
         }
     }

@@ -32,7 +32,7 @@
 | `applyGameSummary` | `GameSummary` | 확정 잔액, 보유/예약 슬롯, 점유 세션 표시 |
 | `applyMissionList` | `List<MissionItem>`, manual 플래그 | 서버 정렬 순서 그대로 추천/수동 탭에 표시 |
 | `applySessionPresentation` | sessionId, UI stage, storage boundary, hasTimelyProof, reason, liveFieldSession | GPS/채굴/검증/종료 화면 전환 및 허용 버튼 갱신. `liveFieldSession=false`이고 stage가 GPS_PENDING·ACTIVE면 GPS·채굴 화면 대신 상태 조회 화면 |
-| `applyCoreMiningDisplay` | 현재 HP·유효 GPS·관측/파싱/측정 상태 설명 | Core 정보만 표시, UI가 HP/시간을 계산하지 않음 |
+| `applyCoreMiningDisplay` | 현재·최대 HP, 곡괭이 단계, 위치 상태, 남은 시간 | 알 균열·진행 바·남은 시간 표시. 현장 관측/파싱 정보는 플레이어 화면에 표시하지 않음 |
 | `applyWalletSummary` | WalletSummary | 확정 잔액과 미정산 예상 생산 구분 |
 | `applyPickaxeSummary` | PickaxeSummary | 실제 강화 단계·비용 표시, MAX_LEVEL 비활성 |
 | `applyCollectionSnapshot` | `CollectionSnapshot` | 서버 공개 상태와 확인된 `ArtworkKey`로 12칸 도감 표시 |
@@ -67,7 +67,7 @@
 - 도감 `slotId`와 몬스터 `speciesId`의 실 ID가 정해지기 전까지 리소스 `designKey`를 **Backend ID처럼 사용하지 않습니다**.
 - 미발견 기본 몬스터 9종은 각각의 실루엣, 미발견 GHOST 3칸은 공통 `ghost_unknown` 이미지를 보여줍니다.
 - 플레이어에게 시작/채굴/검증 단계의 **실제 추첨 등급·확률·GHOST 인정 조건**을 노출하지 않습니다.
-- 실제 서버 `RewardSummary`를 보여줄 때 캐릭터 리소스 ID가 아직 매핑되지 않았다면 **임의의 다른 몬스터를 표시하지 않고 이미지 영역을 숨깁니다**.
+- 완료 응답의 `speciesId`가 백엔드의 `grade-element` 형식이고 응답의 등급·속성과 일치하면 해당 일러스트를 보여줍니다. 아직 매핑할 수 없는 종은 이미지 영역을 숨깁니다.
 - `ArtworkKey`는 Adapter가 확정 매핑을 완료한 후에만 전달하며 `speciesId`나 `slotId`를 디자인 키로 대체하지 않습니다.
 - 발견 기록은 보유 개체를 방출해 **0마리**가 되어도 유지합니다.
 
