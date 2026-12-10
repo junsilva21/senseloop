@@ -137,14 +137,14 @@ def _clear(tracker, scope, code, evidence, at, transitions):
         transitions.append(QualityTransition(scope, code, "CLEARED", at, evidence))
 
 
-def _evaluate_fields(tracker, scope, at, transitions):
+def _evaluate_fields(tracker, scope, at, transitions, recovery_exclusions=()):
     latest = _latest(tracker)
     if not latest:
         return
     newest = latest[-1]
     if newest.invalid:
         _activate(tracker, scope, "MEASUREMENT_ERROR", (newest,), at, transitions)
-    elif newest.valid:
+    elif newest.valid and newest.measured_at not in recovery_exclusions:
         _clear(tracker, scope, "MEASUREMENT_ERROR", (newest,), at, transitions)
     # An ambiguous same-time input cannot clear a previously confirmed warning.
 
@@ -155,7 +155,7 @@ def _evaluate_fields(tracker, scope, at, transitions):
     ):
         _activate(tracker, scope, "PERSISTENT_MEASUREMENT_ERROR", latest,
                   at, transitions, persistent=True)
-    elif all(item.valid for item in latest):
+    elif all(item.valid and item.measured_at not in recovery_exclusions for item in latest):
         previous = tracker.reasons.get("PERSISTENT_MEASUREMENT_ERROR")
         if previous is not None and latest[0].measured_at > previous.evidence[-1].measured_at:
             _clear(tracker, scope, "PERSISTENT_MEASUREMENT_ERROR", latest, at, transitions)
@@ -183,6 +183,27 @@ def evaluate_measurement_quality(
         (row for row in rows if _utc(row.evaluated_at) <= as_of),
         key=lambda row: (_utc(row.evaluated_at), history_row_fingerprint(row.raw)),
     )
+    # Field BLE is a reconstructed view of all stored observations as of
+    # this query. An independently measured timestamp with contradictory
+    # variants cannot prove recovery, even if a variant arrived later.
+    # Keep original activation chronology; never erase an already observed
+    # persistent error merely because a later conflict invalidates a sample.
+    # Research paths retain their existing durable checkpoint semantics.
+    variants = defaultdict(set)
+    for row in ordered:
+        if (row.mode != "ble" or row.sensor not in SENSORS
+                or row.input_errors or row.measured_at is None):
+            continue
+        gas_metric = row.gas_kind if row.gas_kind in ("CO2", "ECO2") else "GAS_UNKNOWN"
+        for metric, item in (("TEMP", row.temperature), (gas_metric, row.gas)):
+            valid = item.error is None and item.value is not None
+            variants[(QualityScope(row.sensor, row.mode, metric), _utc(row.measured_at))].add(
+                (valid, item.value if valid else None)
+            )
+    recovery_exclusions = defaultdict(set)
+    for (scope, stamp), values in variants.items():
+        if len(values) > 1:
+            recovery_exclusions[scope].add(stamp)
     seen = set()
     trackers = defaultdict(_Tracker)
     transitions = []
@@ -205,7 +226,7 @@ def evaluate_measurement_quality(
         timestamp_errors = defaultdict(list)
         valid_timestamps = {}
         for row in batch:
-            if row.sensor not in SENSORS or row.mode not in ("direct", "mobile"):
+            if row.sensor not in SENSORS or row.mode not in ("direct", "mobile", "ble"):
                 continue
             fingerprint = history_row_fingerprint(row.raw)
             if fingerprint in seen:
@@ -251,7 +272,7 @@ def evaluate_measurement_quality(
                 _record(tracker, valid)
 
         for scope in sorted(touched):
-            _evaluate_fields(trackers[scope], scope, at, transitions)
+            _evaluate_fields(trackers[scope], scope, at, transitions, recovery_exclusions[scope])
 
     # Advancing the clock without a new assessment does not create a new
     # measurement, promote stale data, or erase a confirmed reason.

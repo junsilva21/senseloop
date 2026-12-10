@@ -192,7 +192,7 @@ class QualityStoreTest(unittest.TestCase):
         self.assertIn("Direct · 온도 · 지속 측정 오류", html)
         self.assertIn("측정 품질 판정 및 이력", html)
         self.assertIn("최근 품질 상태 변경 이력", html)
-        self.assertIn("현장 BLE 측정값 품질 평가 미연동", html)
+        self.assertIn("현장 BLE 품질 근거 부족", html)
         self.assertIn("센서 1대", html)
         self.assertIn("센서 읽기 실패", html)
         self.assertEqual(2, len(self.events()))  # Admin view did not append events.

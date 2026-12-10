@@ -13,6 +13,7 @@ from sensor_analysis.ble_timestamp import (
     BleMeasurementTime, aware_timestamp, latest_evidence, measurement_time_evidence,
 )
 from sensor_analysis.quality import QualityReason
+from sensor_analysis.ble_quality import BleQualityReplay, assess_ble_quality, replay_ble_quality
 
 ANALYSIS_RULE_VERSION = "v2026-11-22"
 STRICT_NEGATIVE_MS = 75_000
@@ -132,6 +133,7 @@ class FieldEvidence:
     no_completion_history: bool
     ble_reason: str | None
     ble_measurement: BleMeasurementTime | None = None
+    ble_quality: BleQualityReplay | None = None
 
     @property
     def ble_data_reason(self) -> str | None:
@@ -169,6 +171,7 @@ def read_field_evidence(
     observed: dict[str, datetime] = {}
     ble_measurements: dict[str, BleMeasurementTime] = {}
     negatives = defaultdict(list)
+    ble_quality_rows = defaultdict(list)
     placeholders = ", ".join("?" for _ in ids)
     if has_table(db, "attempts"):
         for sensor, stamp in db.execute(
@@ -220,9 +223,11 @@ def read_field_evidence(
                     observed[sensor] = observed_at
                 # A parsed/valid measurement is separate from target presence:
                 # invalid timestamp or packet never cancels actual observation.
-                evidence = measurement_time_evidence(
-                    event, json.loads(binding) if binding is not None else None, session,
-                )
+                bound = json.loads(binding) if binding is not None else None
+                evidence = measurement_time_evidence(event, bound, session)
+                assessed = assess_ble_quality(event, bound, session)
+                if assessed is not None:
+                    ble_quality_rows[sensor].append(assessed)
                 if evidence is not None:
                     ble_measurements[sensor] = latest_evidence(ble_measurements.get(sensor), evidence)
 
@@ -234,6 +239,7 @@ def read_field_evidence(
             sensor not in completed,
             negative_reason(negatives[sensor], observed.get(sensor)),
             ble_measurements.get(sensor),
+            replay_ble_quality(ble_quality_rows[sensor], as_of=as_of),
         )
         for sensor in ids
     }
