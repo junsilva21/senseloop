@@ -137,3 +137,8 @@ DB 삭제나 초기화, API 서비스 중단으로 해결하지 않는다.
 실제 OCI에서 수집과 조회가 동시에 발생할 때 목록/상세 응답시간, HTTP 실패,
 DB 잠금, 갱신 지연을 확인한다. 로컬 측정과 재현 방법 및 Raw 보존 주의사항은
 [현장 BLE 체크포인트 가이드](../sensor_analysis/BLE_CHECKPOINT.md)를 참고한다.
+
+## 운영 성능 측정
+
+수집 주기와 BLE 재생 범위, 관리자 GET 응답 시간의 실제 OCI 측정 및 결과 집계는
+[운영 성능 검증 가이드](OPERATIONAL_PERFORMANCE.md)를 참고한다.
