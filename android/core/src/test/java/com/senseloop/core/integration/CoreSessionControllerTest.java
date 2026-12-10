@@ -29,6 +29,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -121,6 +123,23 @@ public class CoreSessionControllerTest {
     }
 
     CoreSessionController newController() {
+        return newController(new Executor() {
+            @Override public void execute(Runnable r) { r.run(); }
+        });
+    }
+
+    /** 관측 전송을 바로 실행하지 않고 쌓아 두는 sender. runAll()을 불러야 HTTP 요청이 실제로 실행된다. */
+    static final class HeldSender implements Executor {
+        final List<Runnable> held = new ArrayList<Runnable>();
+        @Override public void execute(Runnable r) { held.add(r); }
+        void runAll() {
+            List<Runnable> now = new ArrayList<Runnable>(held);
+            held.clear();
+            for (Runnable r : now) r.run();
+        }
+    }
+
+    CoreSessionController newController(Executor observationSender) {
         return new CoreSessionController(server, new CoreSessionController.Sink() {
             @Override public void onSession(String id, Stage stage, Storage storage, boolean proof, String reason,
                                             SessionViewDto view, boolean live) {
@@ -135,7 +154,8 @@ public class CoreSessionControllerTest {
             @Override public DeviceState currentDeviceState() { return DeviceState.allOk(); }
         }, new CoreSessionController.Ids() {
             @Override public String newUuid() { return "u" + (++uuid); }
-        }, clock, CoreRules.defaults(), FieldSessionEngineTest.LAT_DIFF_METERS, queue, evidence, kv, tracker);
+        }, clock, CoreRules.defaults(), FieldSessionEngineTest.LAT_DIFF_METERS, queue, evidence, kv, tracker,
+                observationSender);
     }
 
     static SessionViewDto view(String status) {
@@ -143,6 +163,7 @@ public class CoreSessionControllerTest {
         v.sessionId = "s1";
         v.sensorId = "sensor 01";
         v.status = status;
+        v.activeAt = "2026-11-22T06:00:00Z";
         v.serverNow = "2026-11-22T06:00:00Z";
         v.coreRuleVersion = CoreRules.DEFAULT_VERSION;
         return v;
@@ -171,6 +192,21 @@ public class CoreSessionControllerTest {
     }
 
     // ---------------------------------------------------------------- 시작
+
+    @Test
+    public void activeResponseWithoutActiveAt_stopsFieldInputsInsteadOfCrashing() {
+        server.start.add(ApiResult.success(201, FieldSessionEngineTest.startView(CoreRules.DEFAULT_VERSION)));
+        controller.startMission("sensor 01", "ui-1");
+        controller.onLocation(fix(35));
+        SessionViewDto active = view("ACTIVE");
+        active.activeAt = null;
+        server.gps.add(ApiResult.success(200, active));
+        controller.tick();
+        assertEquals(1, fieldStops);
+        assertNull("현장 엔진을 내렸다", controller.getFieldSessionId());
+        assertSame("세션은 서버 상태로 보여 준다", Stage.ACTIVE, last().stage);
+        controller.tick(); // 엔진이 없어도 이어서 돈다
+    }
 
     @Test
     public void startResponseLost_nextClickReusesRequestIdThenStartsField() {
@@ -278,10 +314,91 @@ public class CoreSessionControllerTest {
 
     // ---------------------------------------------------------------- 완료 제출
 
+    /**
+     * PR #11 리뷰 P1: 관측 요청이 느려도 tick이 막히지 않아야 한다.
+     * 관측 요청이 끝나지 않은 채로 완료 조건이 성립해도, 근거는 대기 시간(1초) 뒤 tick에서 바로 동결·제출된다.
+     */
+    @Test
+    public void slowObservationRequest_doesNotDelayEvidenceFreeze() {
+        HeldSender sender = new HeldSender();
+        controller = newController(sender);
+        startAndActivate();
+        for (int t = 15; t <= 60; t += 15) {
+            clock.advanceMs(15_000);
+            controller.onLocation(fix(35));
+            if (t == 30) controller.onAdvertisement(ad());
+            controller.tick();
+        }
+        assertEquals("관측 요청은 전송 스레드에 넘겼고 아직 실행되지 않았다", 1, sender.held.size());
+        assertEquals(0, server.observationCalls.size());
+        assertEquals(QueuedObservation.State.PENDING, queue.entries("s1").get(0).getState());
+
+        server.submit.add(ApiResult.success(202, view("COMPLETION_PENDING")));
+        clock.advanceMs(15_000); // offset 75,000: 조건 성립
+        controller.tick();
+        clock.advanceMs(FieldSessionEngine.BLE_CALLBACK_SETTLE_MS); // offset 76,000
+        controller.tick();
+        assertEquals("관측 응답을 기다리는 중에도 근거를 동결·제출한다", 1, server.submitCalls.size());
+        assertTrue(server.submitCalls.get(0).contains("\"evidencePersistedOffsetMs\":76000"));
+        assertEquals("응답을 기다리는 묶음이 있으면 새 관측 요청을 만들지 않는다", 1, sender.held.size());
+
+        sender.runAll();                 // 전송 스레드가 요청을 끝냈다
+        assertEquals(QueuedObservation.State.PENDING, queue.entries("s1").get(0).getState());
+        controller.tick();               // 결과는 Core 스레드의 다음 tick에서 큐에 반영한다
+        assertEquals(1, server.observationCalls.size());
+        assertEquals(QueuedObservation.State.CONFIRMED, queue.entries("s1").get(0).getState());
+    }
+
+    @Test
+    public void closeWithRequestInFlight_letsNextControllerResend() {
+        HeldSender sender = new HeldSender();
+        controller = newController(sender);
+        startAndActivate();
+        clock.advanceMs(15_000);
+        controller.onLocation(fix(35));
+        controller.onAdvertisement(ad());
+        controller.tick();
+        assertEquals(1, sender.held.size());
+        assertNull("응답을 기다리는 동안 큐는 새 묶음을 만들지 않는다", queue.poll());
+
+        controller.close(); // 화면 재생성 등으로 어댑터를 바꾼다. 큐는 그대로 쓴다
+        controller = newController();
+        clock.advanceMs(60_000);
+        controller.tick();
+        assertEquals("다음 컨트롤러가 같은 사건을 다시 보낸다", 1, server.observationCalls.size());
+        assertEquals(QueuedObservation.State.CONFIRMED, queue.entries("s1").get(0).getState());
+        sender.runAll(); // 버린 컨트롤러의 늦은 결과는 큐에 반영되지 않는다
+        controller.tick();
+        assertEquals(QueuedObservation.State.CONFIRMED, queue.entries("s1").get(0).getState());
+    }
+
+    @Test
+    public void observationSenderFailure_releasesBatchForRetry() {
+        final int[] calls = {0};
+        controller = newController(new Executor() {
+            @Override public void execute(Runnable r) {
+                if (calls[0]++ == 0) throw new RejectedExecutionException("sender stopped");
+                r.run();
+            }
+        });
+        startAndActivate();
+        clock.advanceMs(15_000);
+        controller.onLocation(fix(35));
+        controller.onAdvertisement(ad());
+        controller.tick();
+        assertEquals("거절된 묶음은 전송 실패로 돌려 큐가 멈추지 않는다", 0, server.observationCalls.size());
+        assertEquals(1, queue.entries("s1").get(0).getFailedAttempts());
+        clock.advanceMs(60_000);
+        controller.onLocation(fix(35));
+        controller.tick();
+        assertEquals("재시도 간격 뒤 다시 보낸다", 1, server.observationCalls.size());
+        assertEquals(QueuedObservation.State.CONFIRMED, queue.entries("s1").get(0).getState());
+    }
+
     @Test
     public void completion_submits503ThenSameJsonThenReward() {
         startAndActivate();
-        for (int t = 15; t <= 45; t += 15) {
+        for (int t = 15; t <= 60; t += 15) {
             clock.advanceMs(15_000);
             controller.onLocation(fix(35));
             if (t == 30) controller.onAdvertisement(ad());
@@ -292,12 +409,19 @@ public class CoreSessionControllerTest {
 
         server.submit.add(ApiResult.<SessionViewDto>httpError(503, "SUBMISSION_UNCONFIRMED", null));
         server.attempt.add(ApiResult.success(200, view("ACTIVE"))); // 아직 최초 수신 전
-        clock.advanceMs(13_000); // offset 58,000
+        clock.advanceMs(15_000); // offset 75,000: HP 0과 동시에 일반 완료 조건 성립
+        controller.tick();
+        assertEquals("늦은 BLE 콜백을 기다리는 동안은 동결·제출하지 않는다", 0, server.submitCalls.size());
+        assertEquals("기다리는 동안 현장 입력은 계속 받는다", 0, fieldStops);
+        clock.advanceMs(FieldSessionEngine.BLE_CALLBACK_SETTLE_MS); // offset 76,000: 대기 끝
         controller.tick();
         assertEquals(1, server.submitCalls.size());
         assertEquals(1, fieldStops);
         Recorded beforeSubmit = sessions.get(sessions.size() - 2);
-        assertSame("조건 성립 직후 제출 전에 검증 대기 화면을 연다", Stage.HP_ZERO_VERIFYING, beforeSubmit.stage);
+        assertSame("조건이 이미 충족됐으면 실루엣 없이 근거 제출 대기로 간다", Stage.EVIDENCE_SUBMITTING, beforeSubmit.stage);
+        for (Recorded r : sessions) {
+            assertFalse("HP 0과 동시에 조건이 성립하면 HP_ZERO_VERIFYING을 거치지 않는다", r.stage == Stage.HP_ZERO_VERIFYING);
+        }
         assertSame(Stage.SUBMISSION_UNCONFIRMED, last().stage);
         assertSame(Storage.UNKNOWN, last().storage);
         assertTrue(controller.hasTimelyProof("s1"));
@@ -315,6 +439,7 @@ public class CoreSessionControllerTest {
         assertEquals("재제출은 처음과 같은 바이트", server.submitCalls.get(0), server.submitCalls.get(1));
         assertSame(Stage.COMPLETION_PENDING, last().stage);
         assertSame(Storage.CONFIRMED_STORED, last().storage);
+        assertTrue("202 cannot publish a reward", rewards.isEmpty());
 
         SessionViewDto done = view("COMPLETED");
         done.reward = new RewardDto();
@@ -398,7 +523,7 @@ public class CoreSessionControllerTest {
     }
 
     @Test
-    public void restore_doesNotResubmitAfterServerReceipt() {
+    public void restore_waitsForCommittedRewardWithoutResubmitting() {
         new OriginalSessionRegistry(kv).add("s9");
         evidence.saveSealed("s9", "{\"sealed\":true}");
         evidence.saveFrozen("s9", "{\"frozen\":true}", 59_000L);
@@ -406,9 +531,30 @@ public class CoreSessionControllerTest {
         SessionViewDto pending = view("COMPLETION_PENDING");
         pending.sessionId = "s9";
         server.attempt.add(ApiResult.success(200, pending));
-        controller.restore();
+        CoreSessionController restarted = newController();
+        restarted.restore();
         assertTrue(server.submitCalls.isEmpty());
         assertSame(Stage.COMPLETION_PENDING, last().stage);
+        assertEquals("s9", last().sessionId);
+        assertFalse(last().live);
+        assertTrue(rewards.isEmpty());
+
+        SessionViewDto completed = view("COMPLETED");
+        completed.sessionId = "s9";
+        completed.reward = new RewardDto();
+        completed.reward.monster = new RewardDto.Monster();
+        completed.reward.monster.speciesId = "normal-earth";
+        server.attempt.add(ApiResult.success(200, completed));
+        GameStateDto game = new GameStateDto();
+        game.balanceUnits = 5_000_000L;
+        server.game.add(ApiResult.success(200, game));
+        restarted.refresh("s9");
+
+        assertSame(Stage.COMPLETED, last().stage);
+        assertEquals("s9", last().sessionId);
+        assertEquals(Collections.singletonList(5_000_000L), rewards);
+        assertTrue(server.submitCalls.isEmpty());
+        assertEquals(0, fieldStarts);
     }
 
     @Test
@@ -447,10 +593,10 @@ public class CoreSessionControllerTest {
 
     // ---------------------------------------------------------------- HP 0 검증 화면 (PR #2 리뷰 1)
 
-    /** 신호 없이 GPS 일반 조건만 60초 유지한다. 35m 표본은 엄격 조건(d+accuracy ≤ 40m)을 넘어 GHOST 누적도 없다. */
+    /** 신호 없이 GPS 일반 조건만 75초 유지한다(Lv.1 HP 0). 35m 표본은 엄격 조건(d+accuracy ≤ 40m)을 넘어 GHOST 누적도 없다. */
     void mineWithoutSignalUntilHpZero() {
         startAndActivate();
-        for (int t = 15; t <= 60; t += 15) {
+        for (int t = 15; t <= 75; t += 15) {
             clock.advanceMs(15_000);
             controller.onLocation(fix(35));
             controller.tick();
@@ -476,16 +622,21 @@ public class CoreSessionControllerTest {
         controller.refresh("s1");
         assertSame("서버가 아직 ACTIVE면 Core 검증 상태를 유지한다", Stage.HP_ZERO_VERIFYING, last().stage);
 
-        // 길들이는 중 신호가 들어오면 일반 완료 조건이 성립한다 → 제출 → 서버 상태가 우선
-        clock.advanceMs(4_500); // offset 65,000
+        // 현장 확인 중 신호가 들어오면 일반 완료 조건이 성립한다 → 근거 제출 대기 → 서버 상태가 우선
+        clock.advanceMs(4_500); // offset 80,000
         controller.onLocation(fix(35));
         controller.onAdvertisement(ad());
         SessionViewDto pending = view("COMPLETION_PENDING");
-        pending.receivedAt = "2026-11-22T06:01:06Z";
-        pending.storedAt = "2026-11-22T06:01:06Z";
+        pending.receivedAt = "2026-11-22T06:01:21Z";
+        pending.storedAt = "2026-11-22T06:01:21Z";
         server.submit.add(ApiResult.success(202, pending));
         controller.tick();
+        assertEquals("늦은 BLE 콜백을 기다리는 동안은 제출하지 않는다", 0, server.submitCalls.size());
+        clock.advanceMs(FieldSessionEngine.BLE_CALLBACK_SETTLE_MS); // offset 81,000
+        controller.tick();
         assertEquals(1, server.submitCalls.size());
+        assertSame("근거를 저장한 뒤에는 실루엣이 아니라 제출 대기다", Stage.EVIDENCE_SUBMITTING,
+                sessions.get(sessions.size() - 2).stage);
         assertSame("서버의 접수·저장 상태가 오면 그 값을 쓴다", Stage.COMPLETION_PENDING, last().stage);
         assertSame(Storage.CONFIRMED_STORED, last().storage);
     }

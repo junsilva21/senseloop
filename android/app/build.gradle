@@ -8,6 +8,13 @@ android {
         targetSdk 35
         versionCode 1
         versionName '0.1-ui-demo'
+        // SenseLoop Backend 주소. 기본값은 폰의 127.0.0.1:8000이다. PC 서버에는 `adb reverse tcp:8000 tcp:8000`으로 연결한다.
+        // 다른 주소를 쓰려면 빌드 때 -PsenseloopServerUrl=http://192.168.0.10:8000 을 준다(http는 network_security_config에 허용한 주소만 된다).
+        buildConfigField 'String', 'SENSELOOP_SERVER_URL',
+                '"' + (project.findProperty('senseloopServerUrl') ?: 'http://127.0.0.1:8000') + '"'
+    }
+    buildFeatures {
+        buildConfig true
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

@@ -14,7 +14,7 @@
 |---|---|---|
 | `com.senseloop.core.ble` | 광고 전체 AD 바이트 해석, 대상 식별(Local Name 정확 일치 + UUID 0x181A, MAC 미사용), 일반 8바이트·opensrc 13바이트 파싱, 항목 유효성(온도·CO₂ 범위, timestamp 부호·미래 +30초) | F3 FR-33~48 |
 | `com.senseloop.core.ble.api` | 관측 A의 BLE 필드를 API 형식으로 변환 | API v1.3 §5 |
-| `com.senseloop.core.session` | GPS 일반·엄격 판정, 단계 기준점(`PhaseClock`), 두 누적시간(`PhaseTimeline`), HP·추가 타격·완료 조건(`MiningSession`) | F3 FR-15~31·51~59·96 |
+| `com.senseloop.core.session` | GPS 일반·엄격 판정, 단계 기준점(`PhaseClock`), 두 누적시간(`PhaseTimeline`), HP(곡괭이 DPS)·타격 연출·완료 조건(`MiningSession`) | F3 FR-15~31·51~59·96 |
 | `com.senseloop.core.session.api` | 관측 A 한 건과 완료 근거 본문 DTO, JSON 직렬화 | API v1.3 §5·§6 |
 | `com.senseloop.core.session.store` | 완료 근거 2단계 영속 저장과 동결(`CompletionFreezer`). 같은 세션은 항상 같은 JSON 바이트를 제출한다 | F3 FR-63·64, API §6 |
 | `com.senseloop.core.session.queue` | 관측 A 영속 큐: 첫 적격 관측 즉시, 후속 10초 배치, 원 eventId 재시도, 7일 | F3 FR-92~95, API §5 |
@@ -29,7 +29,7 @@
 | `PendingStartRegistry` | 결과를 모르는 시작 요청을 **보내기 전에** 저장한다. 응답이 유실되면 UI가 새 UUID를 줘도 원 requestId·같은 본문으로 다시 보낸다(§4 원세션 복구, TC-07) |
 | `OriginalSessionRegistry` | 최종 결과를 화면에 반영하기 전까지 원 sessionId를 남긴다. 재실행 때 `activeSessionId=null`이어도 로컬 ID를 조회한다(§3·§4, BT-02) |
 | `SessionStageMapper` | SessionView → UI 단계(`UiSessionPolicy.Stage`와 같은 이름)와 저장 경계 3값(UNKNOWN이면 취소 불가) |
-| `FieldSessionEngine` | 세션 하나의 현장 진행: GPS_PENDING 기준점 → GPS 인증 요청 후보 → ACTIVE 기준점 → 광고마다 타격·관측 큐 → 조건 성립 즉시 동결, 그 뒤 입력 차단 |
+| `FieldSessionEngine` | 세션 하나의 현장 진행: GPS_PENDING 기준점 → GPS 인증 요청 후보 → ACTIVE 기준점 → 광고마다 타격·관측 큐 → 조건 성립 뒤 늦은 BLE 콜백을 1초 기다려 동결(300초 한도 근처는 바로), 그 뒤 입력 차단 |
 | `CoreSessionController` | UI의 Core 이벤트 처리와 0.5초 주기 작업(화면 값, GPS 자동 인증, 완료 제출, 503 뒤 원세션 조회·같은 본문 재전송, 관측 큐 전송, 재실행 복원) |
 | `ServerTimeTracker` | 응답마다 받은 serverNow로 지금 서버 시각을 추정한다. 관측 큐의 7일 판정에 쓴다 |
 

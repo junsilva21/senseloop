@@ -13,16 +13,17 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * ACTIVE 단계의 채굴 계산기: HP·기본 피해·추가 타격과 완료 조건을 판정한다
- * (F3 FR-51~59·96, TC-54~64·108, Backend API v1.3 §6).
+ * ACTIVE 단계의 채굴 계산기: HP·타격 연출과 완료 조건을 판정한다
+ * (F3 FR-51~59·96, TC-54~64·108, Backend API v1.3 §6 · 2026-12-01 확정 계약).
  *
  * 무엇인지: 4단계의 ACTIVE PhaseTimeline(위치·기기 상태·관측 기록) 위에서 게임 규칙을 계산하는 객체다.
  * 왜 필요한지: HP와 완료 판정은 두 누적시간에서 나온다. 그래서 같은 기록을 쓰는 한곳에서 계산해야
- *   화면 HP, 완료 근거(totalValidScanMs·miningActiveMs·bonusHits), 서버 검증이 서로 어긋나지 않는다.
+ *   화면 HP, 완료 근거(totalValidScanMs·miningActiveMs), 서버 검증이 서로 어긋나지 않는다.
  * 어떻게 동작하는지:
- *   1) 기본 피해 = 일반 유효시간(ms) × 1초당 피해. GPS 품질 정지·기기 조건 미충족 구간은 유효시간이 아니므로 피해도 없다.
- *   2) 추가 타격은 관측이 들어오는 순간 판정해 기록한다. 화면은 이 판정을 즉시 보여 준다(서버 응답을 기다리지 않음, FR-52).
- *      조건: 구조 파싱 성공 + ACTIVE 일반 유효 구간 + HP > 0 + 마지막 인정 타격과 실제 간격 ≥ 5.000초.
+ *   1) 피해는 일반 유효 채굴시간에서만 나온다. HP단위 = max(0, 10000 × initialHp − miningActiveMs × DPS단위/ms).
+ *      miningActiveMs = min(일반 유효시간, HP 0 경계)다. GPS 품질 정지·기기 조건 미충족 구간은 유효시간이 아니므로 피해도 없다.
+ *   2) BLE 광고는 피해를 주지 않는다. 대신 타격 연출(StrikeCue)을 관측이 들어오는 순간 판정한다.
+ *      조건: 구조 파싱 성공 + ACTIVE 일반 유효 구간 + HP > 0 + 마지막 연출과 실제 간격 ≥ minBleAnimationIntervalMs.
  *   3) 완료 조건은 묻는 시점에 기록 전체로 다시 계산한다. 조건마다 처음 성립한 오프셋을 구하고,
  *      그중 가장 늦은 값이 조건 성립 시각이다. 예를 들어 일반 완료는 max(첫 ACTIVE 적격 관측, total 30초, HP 0)이다.
  *
@@ -58,7 +59,7 @@ public final class MiningSession {
     private final PhaseTimeline timeline;
     private final MiningRules rules;
     private final long activeLimitMs;
-    private final List<BonusHit> hits = new ArrayList<BonusHit>();
+    private final List<StrikeCue> strikes = new ArrayList<StrikeCue>();
     private final List<ActiveObservation> observations = new ArrayList<ActiveObservation>();
     private final Set<String> eventIds = new HashSet<String>();
 
@@ -111,26 +112,27 @@ public final class MiningSession {
         observations.add(new ActiveObservation(eventId, ctx.getOffsetMs(), ctx.isActiveQualifiedCandidate(),
                 temp, measurementId));
 
-        ObservationOutcome.HitDecision decision = decideHit(observation, ctx, scanElapsedNanos);
-        BonusHit hit = null;
+        ObservationOutcome.HitDecision decision = decideStrike(observation, ctx, scanElapsedNanos);
+        StrikeCue cue = null;
         if (decision == ObservationOutcome.HitDecision.ACCEPTED) {
-            hit = new BonusHit(eventId, ctx.getOffsetMs(), scanElapsedNanos, rules.getBonusHitDamage());
-            hits.add(hit);
+            cue = new StrikeCue(eventId, ctx.getOffsetMs(), scanElapsedNanos);
+            strikes.add(cue);
         }
-        return new ObservationOutcome(eventId, ctx, decision, hit);
+        return new ObservationOutcome(eventId, ctx, decision, cue);
     }
 
-    private ObservationOutcome.HitDecision decideHit(BleObservation observation, ObservationContext ctx,
-                                                     long scanElapsedNanos) {
+    /** 타격 연출 판정. HP에는 영향을 주지 않는다. */
+    private ObservationOutcome.HitDecision decideStrike(BleObservation observation, ObservationContext ctx,
+                                                        long scanElapsedNanos) {
         if (!observation.isPacketParsed()) return ObservationOutcome.HitDecision.NOT_PARSED;
         if (!ctx.isActiveQualifiedCandidate()) return ObservationOutcome.HitDecision.NOT_QUALIFIED;
         if (hpAt(ctx.getOffsetMs()).isZero()) return ObservationOutcome.HitDecision.HP_ZERO;
-        BonusHit last = hits.isEmpty() ? null : hits.get(hits.size() - 1);
+        StrikeCue last = strikes.isEmpty() ? null : strikes.get(strikes.size() - 1);
         if (last != null) {
             if (scanElapsedNanos < last.getScanElapsedNanos()) return ObservationOutcome.HitDecision.OUT_OF_ORDER;
             // 실제 간격은 나노초 원값으로 비교한다. ms로 내림한 두 오프셋을 빼면 4,999.6ms가 5,000ms로 보일 수 있다.
             long gapNanos = scanElapsedNanos - last.getScanElapsedNanos();
-            if (gapNanos < rules.getMinBonusHitIntervalMs() * 1_000_000L) {
+            if (gapNanos < rules.getMinBleAnimationIntervalMs() * 1_000_000L) {
                 return ObservationOutcome.HitDecision.TOO_SOON;
             }
         }
@@ -139,20 +141,15 @@ public final class MiningSession {
 
     // ---------------------------------------------------------------- 조회
 
-    /** 오프셋 t의 HP. t까지의 일반 유효시간과, t 이전(같은 시각 포함)에 인정된 타격으로 계산한다. */
+    /**
+     * 오프셋 t의 HP. t까지의 일반 유효시간만으로 계산한다(API §6).
+     * miningActiveMs = min(일반 유효시간, HP 0 경계)이므로 HP 0 뒤에는 채굴시간이 늘지 않는다.
+     */
     public HpState hpAt(long offsetMs) {
         long total = timeline.totalsAt(offsetMs).getTotalValidScanMs();
-        long baseMilli = total * rules.getBaseDamagePerSecond(); // 1ms × (HP/초) = 1/1000 HP × (HP/초)
-        int bonus = 0;
-        int count = 0;
-        for (BonusHit h : hits) {
-            if (h.getOffsetMs() <= offsetMs) {
-                bonus += h.getDamage();
-                count++;
-            }
-        }
-        long hpMilli = Math.max(0L, rules.initialHpMilli() - baseMilli - bonus * 1000L);
-        return new HpState(hpMilli, baseMilli, bonus, count);
+        long miningActiveMs = Math.min(total, rules.hpZeroMiningMs());
+        long hpUnits = Math.max(0L, rules.initialHpUnits() - miningActiveMs * rules.getMiningDamageUnitsPerMs());
+        return new HpState(hpUnits, miningActiveMs);
     }
 
     /** HP가 처음 0이 된 오프셋. ACTIVE 300초 안에 0이 되지 않으면 null. */
@@ -201,8 +198,7 @@ public final class MiningSession {
         if (!e.isConditionMet()) return null;
         final long c = e.getConditionMetOffsetMs();
         ScanTotals totals = timeline.totalsAt(c);
-        Long hpZero = hpZeroOffsetMs();
-        long miningActiveMs = timeline.totalsAt(hpZero == null ? c : Math.min(hpZero, c)).getTotalValidScanMs();
+        long miningActiveMs = hpAt(c).getMiningActiveMs();
 
         List<ActiveObservation> upToC = new ArrayList<ActiveObservation>();
         for (ActiveObservation o : observations) if (o.offsetMs <= c) upToC.add(o);
@@ -223,18 +219,15 @@ public final class MiningSession {
                 lastTempId = o.measurementId;
             }
         }
-        List<BonusHit> hitsUpToC = new ArrayList<BonusHit>();
-        for (BonusHit h : hits) if (h.getOffsetMs() <= c) hitsUpToC.add(h);
-
         return new CompletionSnapshot(e.getClaim(), c, timeline.getClock().getPhaseAnchorAtEpochMs(),
                 totals.getTotalValidScanMs(), totals.getQualifiedNegativeScanMs(), miningActiveMs,
                 e.getHp().getDisplayHp(), timeline.isSessionTargetObserved(), timeline.isPreActiveTargetObserved(),
-                firstQualifiedObservationOffsetMs() != null, ids, hitsUpToC,
+                firstQualifiedObservationOffsetMs() != null, ids,
                 timeline.gpsIntervalsUntil(c), lastTemp, lastTempId);
     }
 
-    /** 인정된 추가 타격 목록(인정 순서 = 시간 순서). */
-    public List<BonusHit> getBonusHits() { return Collections.unmodifiableList(hits); }
+    /** 재생한 타격 연출 목록(시간 순서). 완료 근거에는 넣지 않는다. */
+    public List<StrikeCue> getStrikeCues() { return Collections.unmodifiableList(strikes); }
 
     /** ACTIVE 적격 대상 관측(active_qualified 후보) 중 가장 이른 오프셋. 없으면 null. */
     public Long firstQualifiedObservationOffsetMs() {
@@ -262,10 +255,14 @@ public final class MiningSession {
 
     /**
      * 기록 전체로 본 완료 조건 성립 시각. 성립하지 않으면 null.
-     * - 일반 완료(FR-57): ACTIVE 적격 관측 + total ≥ 30초 + HP 0. 엄격 GPS·75초·측정 유효는 요구하지 않는다.
-     * - GHOST 후보(FR-58·59): 세션 전체(GPS_PENDING 포함) 미관측 + total ≥ 30초 + negative ≥ 75초 + HP 0.
-     *   대상을 한 번이라도 관측했으면 그 뒤 광고가 없어도 영구 제외한다.
-     * 두 경로는 동시에 성립하지 않는다. 일반 완료에는 관측이 필요하고, GHOST에는 관측이 없어야 하기 때문이다.
+     * - 일반 완료: ACTIVE 적격 관측 + total ≥ 30초 + HP 0. 엄격 GPS·70초·측정 유효는 요구하지 않는다.
+     * - GHOST 후보: 세션 전체(GPS_PENDING 포함) 미관측 + total ≥ 30초 + negative ≥ 70초 + HP 0.
+     *
+     * 같은 밀리초 규칙(API §6 "엄격 구간 검증"): 첫 대상 관측이 GHOST 후보 시각과 같거나 이르면 GHOST가 아니다.
+     *   그 관측이 ACTIVE 적격이면 일반 완료 요건을 심사하고, 비적격뿐이면 새 적격 관측을 기다린다.
+     *   반대로 첫 관측이 GHOST 후보 시각보다 늦으면, 후보 시각에는 미관측이었으므로 GHOST가 그대로 먼저 성립한다.
+     *   negative는 첫 관측 시각에서 멈추므로(PhaseTimeline) 관측 뒤 증가분은 애초에 들어가지 않는다.
+     * 두 후보가 다 있으면 GHOST가 항상 더 이르다. GHOST가 있으면 첫 관측 > GHOST 시각이고, 일반 완료 시각 ≥ 첫 적격 관측 ≥ 첫 관측이기 때문이다.
      */
     private Candidate candidate() {
         Long total30 = firstOffsetWhere(new OffsetPredicate() {
@@ -275,20 +272,26 @@ public final class MiningSession {
         if (total30 == null) return null;
         Long hpZero = hpZeroOffsetMs();
         if (hpZero == null) return null;
+        long base = Math.max(total30, hpZero);
 
-        Long observed = firstQualifiedObservationOffsetMs();
-        if (observed != null) {
-            return new Candidate(OutcomeClaim.OBSERVED_COMPLETE, max(observed, total30, hpZero));
+        if (!timeline.isPreActiveTargetObserved()) {
+            Long negative = firstOffsetWhere(new OffsetPredicate() {
+                @Override
+                public boolean test(long t) { return timeline.totalsAt(t).meetsMinNegativeScan(); }
+            });
+            if (negative != null) {
+                long ghostAt = Math.max(negative, base);
+                Long firstObserved = timeline.getFirstTargetObservationOffsetMs();
+                if (firstObserved == null || firstObserved > ghostAt) {
+                    return new Candidate(OutcomeClaim.NEGATIVE_COMPLETE, ghostAt);
+                }
+            }
         }
-        if (timeline.isSessionTargetObserved()) {
-            return null; // GPS_PENDING 관측이나 비적격 관측만 있음: GHOST 제외, 일반 완료는 새 적격 관측을 기다린다(FR-56 4항)
+        Long qualified = firstQualifiedObservationOffsetMs();
+        if (qualified != null) {
+            return new Candidate(OutcomeClaim.OBSERVED_COMPLETE, Math.max(qualified, base));
         }
-        Long negative75 = firstOffsetWhere(new OffsetPredicate() {
-            @Override
-            public boolean test(long t) { return timeline.totalsAt(t).meetsMinNegativeScan(); }
-        });
-        if (negative75 == null) return null;
-        return new Candidate(OutcomeClaim.NEGATIVE_COMPLETE, max(negative75, total30, hpZero));
+        return null; // 관측이 없거나 비적격 관측만 있음: 기다린다(FR-56 4항)
     }
 
     /**
@@ -304,9 +307,5 @@ public final class MiningSession {
             if (p.test(mid)) hi = mid; else lo = mid + 1;
         }
         return lo;
-    }
-
-    private static long max(long a, long b, long c) {
-        return Math.max(a, Math.max(b, c));
     }
 }

@@ -43,6 +43,7 @@ public class MainActivity extends Activity {
             UiSessionPolicy.Stage.GPS_PENDING,
             UiSessionPolicy.Stage.ACTIVE,
             UiSessionPolicy.Stage.HP_ZERO_VERIFYING,
+            UiSessionPolicy.Stage.EVIDENCE_SUBMITTING,
             UiSessionPolicy.Stage.SUBMISSION_GRACE,
             UiSessionPolicy.Stage.RECEIVING,
             UiSessionPolicy.Stage.COMPLETION_PENDING,
@@ -145,7 +146,7 @@ public class MainActivity extends Activity {
 
     private void showSessionScreen() {
         Screen next;
-        if (UiSessionPolicy.shouldDisplayReward(stage) && committedReward != null) {
+        if (canRevealCommittedReward()) {
             next = Screen.REWARD;
         } else if (UiSessionPolicy.isTerminal(stage)) {
             next = stage == UiSessionPolicy.Stage.COMPLETED ? Screen.VERIFY : Screen.ENDED;
@@ -284,7 +285,7 @@ public class MainActivity extends Activity {
             if (sessionId != null && !sessionId.equals(activeSessionId)) return;
             int previousCracks = UiSessionPolicy.eggCracks(miningHp, miningMaxHp);
             boolean hadMiningDisplay = hasCoreMiningState;
-            miningMaxHp = Math.max(1, state.maxHp);
+            if (state.maxHp > 0) miningMaxHp = state.maxHp;
             miningHp = Math.max(0, Math.min(miningMaxHp, state.hp));
             miningPickaxeLevel = state.pickaxeLevel;
             gpsQualityOk = state.validGps;
@@ -354,11 +355,16 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> {
             if (integrations == null || activeSessionId == null || !activeSessionId.equals(reward.sessionId)) return;
             committedReward = reward;
-            if (stage == UiSessionPolicy.Stage.COMPLETED) {
+            if (canRevealCommittedReward()) {
                 if (screen == Screen.REWARD) bindReward();
                 else if (screen != Screen.DEVELOPER) show(Screen.REWARD);
             }
         });
+    }
+
+    private boolean canRevealCommittedReward() {
+        return committedReward != null &&
+                UiSessionPolicy.canRevealReward(stage, activeSessionId, committedReward.sessionId);
     }
 
     @Override public void onCreate(Bundle savedInstanceState) {
@@ -694,6 +700,9 @@ public class MainActivity extends Activity {
     private void updateVerify() {
         boolean lookup = UiSessionPolicy.needsLookupScreen(stage, liveFieldSession);
         boolean stay = stage == UiSessionPolicy.Stage.HP_ZERO_VERIFYING;
+        boolean submitting = stage == UiSessionPolicy.Stage.EVIDENCE_SUBMITTING;
+        visibility(R.id.waitingEggPanel, !submitting);
+        visibility(R.id.progressSubmitting, submitting);
         ImageView egg = findViewById(R.id.imgWaitingEgg);
         egg.setImageResource(lookup ? R.drawable.egg_0 : R.drawable.egg_3);
         egg.setContentDescription(lookup ? "알" : "금이 간 알");
@@ -701,7 +710,7 @@ public class MainActivity extends Activity {
         setText(R.id.txtVerifyGuidance, lookup ? UiSessionPolicy.lookupGuidance()
                 : stay && integrations == null ? "알이 조금씩 움직여요. 탐험에서는 이 자리에 잠시 더 머물러 주세요."
                 : UiSessionPolicy.guidance(stage));
-        visibility(R.id.btnRefresh, integrations != null && activeSessionId != null && !stay);
+        visibility(R.id.btnRefresh, integrations != null && activeSessionId != null && !stay && !submitting);
         visibility(R.id.btnSubmitProof, integrations != null &&
                 UiSessionPolicy.canSubmitOriginal(stage, hasTimelyPersistedProof));
         visibility(R.id.btnCancelVerify, UiSessionPolicy.canRequestCancel(stage, knownNotStored));
@@ -723,7 +732,10 @@ public class MainActivity extends Activity {
 
     private void bindReward() {
         UiIntegrationContract.RewardSummary reward = integrations == null ? previewReward : committedReward;
-        if (!UiSessionPolicy.shouldDisplayReward(stage) || reward == null) {
+        boolean canReveal = integrations == null
+                ? reward != null && UiSessionPolicy.shouldDisplayReward(stage)
+                : canRevealCommittedReward();
+        if (!canReveal) {
             show(Screen.VERIFY);
             return;
         }

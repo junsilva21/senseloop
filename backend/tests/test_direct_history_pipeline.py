@@ -39,10 +39,11 @@ class DirectHistoryPipelineTest(unittest.TestCase):
         self.db = Path(directory.name) / "pipeline.sqlite3"
         self.client = HistoryClient("https://research.example", "test-key")
 
-    def collect(self, end=NOW, now=NOW):
+    def collect(self, end=NOW, now=NOW, *, start=None):
         return collect_direct_window(
             self.db, self.client, sensor="sensor 01",
-            start=end - timedelta(hours=1), end=end, clock=lambda: now,
+            start=start if start is not None else end - timedelta(hours=1),
+            end=end, clock=lambda: now,
         )
 
     @patch("history_client.sleep")
@@ -121,6 +122,71 @@ class DirectHistoryPipelineTest(unittest.TestCase):
                 "SELECT evaluated_at, input_errors FROM direct_history_assessments",
             ).fetchall()
         self.assertEqual([(NOW.isoformat(), '["FUTURE_TIMESTAMP"]')], saved)
+
+    @patch("history_client.sleep")
+    @patch("history_client.urlopen")
+    def test_completed_empty_windows_age_last_measurement_at_exact_boundaries(self, open_url, _):
+        minute = timedelta(minutes=1)
+        recovered_at = NOW + timedelta(hours=1, seconds=20)
+        open_url.side_effect = (
+            [http_page([reading(NOW)])] + [http_page([]) for _ in range(4)]
+            + [http_page([reading(recovered_at)])]
+        )
+        seed = self.collect(NOW + minute, NOW + minute)
+        self.assertEqual("LOW", seed.status.recheck_need)
+        boundaries = (
+            (4 * minute, None),
+            (5 * minute, DirectReason.DELAYED),
+            (60 * minute - timedelta(microseconds=1), DirectReason.DELAYED),
+            (60 * minute, DirectReason.STALE),
+        )
+        start = NOW + minute
+        for elapsed, expected in boundaries:
+            with self.subTest(elapsed=elapsed):
+                end = NOW + elapsed
+                result = self.collect(end, end, start=start)
+                self.assertTrue(result.status.latest_available)
+                self.assertEqual(expected, result.status.reason)
+                self.assertEqual(NOW, result.last_direct_at)
+                self.assertEqual(elapsed, result.status.age)
+                calls = open_url.call_count
+                self.assertEqual(result, self.collect(end, end + minute, start=start))
+                self.assertEqual(calls, open_url.call_count)
+                start = end
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual((None, DirectReason.STALE.value), db.execute(
+                "SELECT last_direct_at, reason FROM direct_history_windows WHERE end_at=?",
+                (end.isoformat(),),
+            ).fetchone())
+        recovered = self.collect(end + minute, end + minute, start=end)
+        self.assertEqual(recovered_at, recovered.last_direct_at)
+        self.assertIsNone(recovered.status.reason)
+
+    @patch("history_client.sleep")
+    @patch("history_client.urlopen")
+    def test_incomplete_history_does_not_bridge_the_gap_to_an_earlier_measurement(self, open_url, _):
+        minute = timedelta(minutes=1)
+        first_end = NOW + minute
+        resume_at = NOW + timedelta(hours=1)
+        last = resume_at + minute
+        open_url.side_effect = [
+            http_page([reading(NOW)]), http_page([], "next"),
+            TimeoutError(), http_page([]), http_page([]), http_page([]),
+        ]
+        self.collect(first_end, first_end)
+        missing = self.collect(resume_at, resume_at, start=first_end)
+        self.assertFalse(missing.status.latest_available)
+        self.assertIsNone(missing.status.reason)
+        later = self.collect(last, last, start=resume_at)
+        self.assertTrue(later.complete)
+        self.assertIsNone(later.status.reason)
+        self.assertIsNone(later.last_direct_at)
+
+        # After the missing pages arrive, a new window has continuous coverage.
+        self.collect(resume_at, last, start=first_end)
+        latest = self.collect(last + minute, last + minute, start=last)
+        self.assertEqual(DirectReason.STALE, latest.status.reason)
+        self.assertEqual(NOW, latest.last_direct_at)
 
     @patch("history_client.sleep")
     @patch("history_client.urlopen")

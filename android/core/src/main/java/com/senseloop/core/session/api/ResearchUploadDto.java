@@ -13,7 +13,7 @@ public final class ResearchUploadDto {
     public final String reportedAt;
     public final String recordId;
 
-    ResearchUploadDto(String clientUploadId, String measurementId, String measuredAt, long statusRevision,
+    public ResearchUploadDto(String clientUploadId, String measurementId, String measuredAt, long statusRevision,
                       String status, String reportedAt, String recordId) {
         this.clientUploadId = clientUploadId;
         this.measurementId = measurementId;

@@ -45,7 +45,8 @@
 ### 반드시 구분할 서버·Core 상태
 
 - `GPS_PENDING` → 서버에서 유효한 GPS 인증을 승인한 경우에만 `ACTIVE`.
-- `HP_ZERO_VERIFYING` → 현장 조건 확인 중, **부화·확정 등급·보상 금지**.
+- `HP_ZERO_VERIFYING` → HP 0이고 현장 조건 확인 중, **부화·확정 등급·보상 금지**. 공통 실루엣·일반 안내만 표시(GHOST 조건·진척도 비공개, OP-12).
+- `EVIDENCE_SUBMITTING` (Core 전용, 2026-12-01 추가) → 현장 조건이 성립해 완료 근거를 기기에 저장했고 서버 접수를 기다림. 실루엣 없이 접수·검증·보상 대기 표시, 취소 불가.
 - `SUBMISSION_GRACE` → 활동 이후 **기존 정시 근거만** 제출·재제출; 신규 채굴·인정시간 금지.
 - `RECEIVING` → 독립 `SessionView.status`가 아니라 **processingPhase**. `receivedAt`이 존재해도 `storedAt` 미발생 가능.
 - `COMPLETION_PENDING` 및 관측 근거 대조 → 전체 영속 저장 이후, **취소 불가**.

@@ -17,6 +17,8 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
+from admin_sensor_view import create_admin_router
+
 app = FastAPI(title="SenseLoop Day 1")
 bearer = HTTPBearer(auto_error=False)
 View = Literal["recommended", "manual", "all"]
@@ -82,9 +84,16 @@ def now() -> str:
     return truncate_to_milliseconds(datetime.now(timezone.utc)).isoformat(timespec="microseconds")
 
 
-def open_database():
+def database_path() -> Path:
     default_path = Path(__file__).with_name("senseloop_dev.sqlite3")
-    connection = sqlite3.connect(os.environ.get("SENSELOOP_DB", str(default_path)))
+    return Path(os.environ.get("SENSELOOP_DB", str(default_path)))
+
+
+app.include_router(create_admin_router(database_path))
+
+
+def open_database():
+    connection = sqlite3.connect(database_path())
     connection.row_factory = sqlite3.Row
     connection.execute(
         """CREATE TABLE IF NOT EXISTS accounts (

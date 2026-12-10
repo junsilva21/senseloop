@@ -143,7 +143,11 @@ public class CoreIntegrationLogicTest {
     @Test
     public void firstSubmissionAllowedOnlyBeforeReceipt() {
         assertTrue(SessionStageMapper.acceptsFirstSubmission(view("SUBMISSION_GRACE")));
-        assertTrue(SessionStageMapper.acceptsFirstSubmission(view("HP_ZERO_VERIFYING")));
+        assertTrue(SessionStageMapper.acceptsFirstSubmission(view("ACTIVE")));
+        // Core 전용 단계 이름은 서버 status가 아니다(API §2). 서버가 이 값을 보내도 화면 단계로 쓰지 않는다.
+        assertNull(SessionStageMapper.stageOf(view("HP_ZERO_VERIFYING")));
+        assertNull(SessionStageMapper.stageOf(view("EVIDENCE_SUBMITTING")));
+        assertFalse(SessionStageMapper.acceptsFirstSubmission(view("HP_ZERO_VERIFYING")));
         assertFalse(SessionStageMapper.acceptsFirstSubmission(view("GPS_PENDING")));
         assertFalse(SessionStageMapper.acceptsFirstSubmission(view("COMPLETION_PENDING")));
         assertFalse(SessionStageMapper.acceptsFirstSubmission(view("EXPIRED")));

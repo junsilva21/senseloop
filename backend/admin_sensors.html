@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>센서 현황 | SenseLoop 관리자</title>
+  <style>
+    :root { font: 15px/1.5 system-ui, sans-serif; color: #142b2d; background: #f1f6f5; }
+    body { margin: 0; }
+    header { background: #123b3c; color: white; padding: 1.15rem max(1.25rem, calc((100vw - 1220px) / 2)); }
+    main { max-width: 1220px; margin: 0 auto; padding: 1.5rem 1.25rem 3rem; }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: 1.85rem; font-weight: 730; }
+    h2 { font-size: 1.1rem; margin-bottom: .6rem; }
+    .summary { display: flex; align-items: end; justify-content: space-between; flex-wrap: wrap; gap: 1rem; }
+    .muted, small { color: #456063; }
+    .muted { margin-top: .3rem; }
+    form { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+    select, button { font: inherit; padding: .35rem .65rem; border-radius: .35rem; border: 1px solid #819a98; }
+    select { background: white; color: inherit; }
+    button { background: #10655e; border-color: #10655e; color: white; cursor: pointer; }
+    .results { margin: .85rem 0 .3rem; }
+    .table-wrap, .detail { background: white; border: 1px solid #c5dbd7; border-radius: .65rem; }
+    .table-wrap { overflow: auto; }
+    table { width: 100%; min-width: 835px; border-collapse: collapse; }
+    th, td { border-bottom: 1px solid #deebe9; padding: .68rem .78rem; text-align: left; }
+    thead th { background: #e3f2ee; font-weight: 690; }
+    tbody tr:last-child > * { border-bottom: 0; }
+    tbody tr:hover { background: #f4faf8; }
+    a { color: #096155; font-weight: 660; }
+    a:focus-visible, select:focus-visible, button:focus-visible { outline: 3px solid #006a60; outline-offset: 2px; }
+    .state { display: inline-block; font-size: .9rem; font-weight: 650; border-radius: .3rem; padding: .1rem .38rem; white-space: nowrap; }
+    .pending { background: #e9efef; } .caution { background: #fae9bf; color: #5b3f03; }
+    .inspection_candidate { background: #fae2dc; color: #762625; }
+    .normal { background: #d8f0e3; color: #163f33; }
+    .detail { padding: 1rem; margin-top: 1rem; }
+    dl { display: grid; grid-template-columns: auto 1fr; gap: .3rem 1rem; margin: 0; }
+    dt { color: #456063; } dd { margin: 0; }
+    small { display: block; }
+    .empty { text-align: center; }
+  </style>
+</head>
+<body>
+  <header><strong>SenseLoop 관리자</strong></header>
+  <main>
+    <div class="summary">
+      <div>
+        <h1>센서 현황</h1>
+        <p class="muted">Direct 갱신과 검증된 BLE 현장 근거 · $evaluated_at KST 기준</p>
+      </div>
+      <form method="get" action="/admin/">
+        <label for="need">재확인 필요도</label>
+        <select name="need" id="need">$filters</select>
+        <button type="submit">조회</button>
+      </form>
+    </div>
+    $detail
+    $missions
+    <p class="results">센서 $result_count대</p>
+    <div class="table-wrap" role="region" aria-label="센서 상태 목록" tabindex="0">
+      <table>
+        <thead><tr>
+          <th scope="col">센서</th><th scope="col">상태</th><th scope="col">재확인 필요도</th>
+          <th scope="col">활성 사유</th><th scope="col">마지막 Direct 측정</th>
+          <th scope="col">최근 적격 BLE 관측</th><th scope="col">마지막 미션 최종 완료</th>
+        </tr></thead>
+        <tbody>$rows</tbody>
+      </table>
+    </div>
+  </main>
+</body>
+</html>

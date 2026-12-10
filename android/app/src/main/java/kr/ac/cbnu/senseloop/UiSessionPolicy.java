@@ -9,7 +9,7 @@ public final class UiSessionPolicy {
     private UiSessionPolicy() { }
 
     public enum Stage {
-        GPS_PENDING, ACTIVE, HP_ZERO_VERIFYING, SUBMISSION_GRACE,
+        GPS_PENDING, ACTIVE, HP_ZERO_VERIFYING, EVIDENCE_SUBMITTING, SUBMISSION_GRACE,
         RECEIVING, COMPLETION_PENDING, OBSERVATION_RECONCILIATION_PENDING,
         REWARD_PENDING, SUBMISSION_UNCONFIRMED,
         COMPLETED, FAILED, CANCELLED, EXPIRED
@@ -40,6 +40,10 @@ public final class UiSessionPolicy {
 
     public static boolean shouldDisplayReward(Stage s) { return s == Stage.COMPLETED; }
 
+    public static boolean canRevealReward(Stage stage, String currentSessionId, String rewardSessionId) {
+        return shouldDisplayReward(stage) && currentSessionId != null && currentSessionId.equals(rewardSessionId);
+    }
+
     public static boolean isTerminal(Stage s) {
         return s == Stage.COMPLETED || s == Stage.FAILED || s == Stage.CANCELLED || s == Stage.EXPIRED;
     }
@@ -59,9 +63,11 @@ public final class UiSessionPolicy {
     }
 
     public static int eggCracks(int remainingHp, int maxHp) {
-        if (maxHp <= 0 || remainingHp >= maxHp) return 0;
+        if (maxHp <= 0) return 0;
         if (remainingHp <= 0) return 3;
-        return 1 + (remainingHp * 3L <= maxHp ? 1 : 0);
+        long scaledHp = remainingHp * 3L;
+        if (scaledHp <= maxHp) return 2;
+        return scaledHp <= maxHp * 2L ? 1 : 0;
     }
 
     public static String lookupHeading() { return "지난 탐험 확인"; }
@@ -94,6 +100,7 @@ public final class UiSessionPolicy {
             case GPS_PENDING: return "알이 있는 곳으로";
             case ACTIVE: return "알을 발견했어요!";
             case HP_ZERO_VERIFYING: return "알을 길들이는 중";
+            case EVIDENCE_SUBMITTING: return "탐험 결과를 보내는 중";
             case SUBMISSION_GRACE: return "탐험 결과 보내기";
             case RECEIVING: return "탐험 결과를 받는 중";
             case COMPLETION_PENDING:
@@ -111,6 +118,7 @@ public final class UiSessionPolicy {
     public static String guidance(Stage stage) {
         switch (stage) {
             case HP_ZERO_VERIFYING: return "알이 조금씩 움직여요. 지금 있는 곳에 잠시 더 머물러 주세요.";
+            case EVIDENCE_SUBMITTING: return "이곳에서 할 일은 끝났어요. 결과를 보내는 동안 잠시 기다려 주세요.";
             case SUBMISSION_GRACE: return "마친 탐험의 결과를 보내면 부화를 이어갈 수 있어요.";
             case RECEIVING: return "탐험 결과를 받고 있어요. 잠시만 기다려 주세요.";
             case COMPLETION_PENDING:

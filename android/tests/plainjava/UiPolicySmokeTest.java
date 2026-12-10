@@ -35,6 +35,18 @@ public class UiPolicySmokeTest {
                 "Pending is not completed");
         yes(UiSessionPolicy.shouldDisplayReward(UiSessionPolicy.Stage.COMPLETED),
                 "Only COMPLETED allows reward display");
+        yes(!UiSessionPolicy.canRevealReward(UiSessionPolicy.Stage.COMPLETION_PENDING, "s1", "s1"),
+                "202 remains on the wait screen even if a matching reward arrives");
+        yes(!UiSessionPolicy.canRevealReward(UiSessionPolicy.Stage.COMPLETED, "s1", null),
+                "A completed response without a committed reward keeps waiting");
+        yes(!UiSessionPolicy.canRevealReward(UiSessionPolicy.Stage.COMPLETED, "s1", "s2"),
+                "A different session's reward cannot open the reveal");
+        yes(UiSessionPolicy.canRevealReward(UiSessionPolicy.Stage.COMPLETED, "s1", "s1"),
+                "A matching completed response and committed reward open the reveal");
+        yes(!UiSessionPolicy.canRequestCancel(UiSessionPolicy.Stage.EVIDENCE_SUBMITTING, true),
+                "A locally stored completion is already past the cancellation boundary");
+        yes(UiSessionPolicy.eggCracks(51, 75) == 0 && UiSessionPolicy.eggCracks(40, 60) == 1,
+                "The initial crack uses the configured two-thirds threshold");
         yes(!UiSessionPolicy.canAutoResumeMining(UiSessionPolicy.Stage.ACTIVE),
                 "Activity recreation cannot auto-resume ACTIVE mining");
         yes(UiSessionPolicy.needsLookupScreen(UiSessionPolicy.Stage.ACTIVE, false),
@@ -65,6 +77,6 @@ public class UiPolicySmokeTest {
                 "Backend internal units: 100000 to 1 coin");
         yes(CoinFormat.hourlyProduction(1L) == 36.0,
                 "1 internal unit/ms equals 36 coins/hour");
-        System.out.println("PASS: 24 presentation policy / units assertions");
+        System.out.println("PASS: 30 presentation policy / units assertions");
     }
 }
