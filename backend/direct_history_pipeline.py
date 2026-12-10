@@ -62,6 +62,8 @@ def prepare_storage(db):
             gas TEXT NOT NULL,
             gas_kind TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS direct_history_assessments_sensor_time
+            ON direct_history_assessments (sensor, mode, measured_at);
         CREATE TABLE IF NOT EXISTS direct_history_failures (
             window_key TEXT PRIMARY KEY,
             failed_at TEXT NOT NULL,
