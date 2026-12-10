@@ -1,0 +1,18 @@
+# Example only. Coordinate with the deployment owner before enabling.
+[Unit]
+Description=SenseLoop Research map cache worker (one team-wide owner)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=opc
+WorkingDirectory=/ABSOLUTE/PATH/TO/senseloop/backend
+EnvironmentFile=/etc/senseloop/research-worker.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/ABSOLUTE/PATH/TO/venv/bin/python -m map_sync_worker --db /home/opc/senseloop-data/senseloop.sqlite3 --require-existing-db --interval-seconds 60
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target
