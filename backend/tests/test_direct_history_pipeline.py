@@ -164,6 +164,27 @@ class DirectHistoryPipelineTest(unittest.TestCase):
 
     @patch("history_client.sleep")
     @patch("history_client.urlopen")
+    def test_scheduled_reboot_gap_uses_coverage_end_even_if_collection_finishes_late(self, open_url, _):
+        kst = timezone(timedelta(hours=9))
+        reboot_at = datetime(2026, 12, 4, 7, tzinfo=kst)
+        last_measurement = reboot_at - timedelta(seconds=10)
+        first_end = reboot_at + timedelta(minutes=3)
+        checked_at = reboot_at + timedelta(minutes=12)
+        open_url.side_effect = [http_page([reading(last_measurement)]), http_page([])]
+
+        result = self.collect(first_end, checked_at)
+        self.assertIsNone(result.status.reason)
+        self.assertEqual(timedelta(minutes=3, seconds=10), result.status.age)
+        self.assertEqual(checked_at, result.checked_at)
+        self.assertEqual(result, self.collect(first_end, checked_at + timedelta(minutes=1)))
+        self.assertEqual(1, open_url.call_count)
+
+        longer_gap = self.collect(reboot_at + timedelta(minutes=5), checked_at, start=first_end)
+        self.assertEqual(DirectReason.DELAYED, longer_gap.status.reason)
+        self.assertEqual(timedelta(minutes=5, seconds=10), longer_gap.status.age)
+
+    @patch("history_client.sleep")
+    @patch("history_client.urlopen")
     def test_incomplete_history_does_not_bridge_the_gap_to_an_earlier_measurement(self, open_url, _):
         minute = timedelta(minutes=1)
         first_end = NOW + minute
