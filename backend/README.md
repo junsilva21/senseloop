@@ -42,3 +42,14 @@ py -m direct_sync_worker --db ".\senseloop_dev.sqlite3" --include-mobile
 ```
 
 기존 명령의 기본 동작은 Direct 수집입니다. 단일 실행 검증은 기존 워커를 종료한 상태에서 위 명령에 `--once`를 추가합니다. Mobile history는 연구실에 저장된 측정 자료이며 SenseLoop의 BLE 현장 검증 또는 미션 완료 근거와 독립입니다.
+
+## 측정 품질 판정 저장 및 관리자 연동
+
+별도 마이그레이션 명령 없이 기존 수집 워커를 같은 SQLite DB로 실행하면 센서·경로별
+품질 체크포인트와 활성/해제 이력이 저장됩니다. 배포 전 기존 DB를 백업하고 동일 키의
+단일 워커 실행 조건을 지켜 주세요. 관리자 서버는 수집 워커와 동일한 DB 경로를
+`SENSELOOP_DB` 환경변수로 사용합니다. 기존 관리자 인증 설정은 그대로 유지합니다.
+
+품질 상태는 완료된 수집창에 대해서만 갱신되며, 실패나 부분 수집만으로 해제되지 않습니다.
+상세 규칙·기존 데이터 복원·품질 테이블 보존 조건은
+[sensor_analysis/QUALITY.md](sensor_analysis/QUALITY.md)를 참고하세요.

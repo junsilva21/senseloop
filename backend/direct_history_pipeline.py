@@ -12,6 +12,9 @@ from urllib.error import HTTPError, URLError
 from direct_status import DirectReason, DirectStatus, evaluate_direct
 from history_client import HistoryClient, HistoryRetryLater
 from history_sync import sync_next_page
+from measurement_quality_store import (
+    initialize_quality_path, prepare_quality_storage, store_completed_quality_window,
+)
 from sensor_analysis.history import assess_history, canonical_sensor, history_row_fingerprint
 
 
@@ -169,7 +172,9 @@ def collect_direct_window(
 
     with closing(sqlite3.connect(db_path)) as db:
         prepare_storage(db)
+        prepare_quality_storage(db)
         with db:
+            initialize_quality_path(db, sensor_id, "direct")
             db.execute(
                 "INSERT INTO direct_history_windows (window_key, sensor, end_at) "
                 "VALUES (?, ?, ?) ON CONFLICT(window_key) DO NOTHING",
@@ -265,6 +270,7 @@ def collect_direct_window(
         measured_at = datetime.fromisoformat(latest) if latest else None
         result = completed_result(db, sensor_id, window_key, measured_at, checked_at, previous_reason)
         reason = result.status.reason
+        store_completed_quality_window(db, sensor_id, "direct", window_key, checked_at)
         db.execute(
             "UPDATE direct_history_windows SET checked_at = ?, reason = ? WHERE window_key = ?",
             (checked_at.isoformat(), reason.value if reason is not None else None, window_key),
