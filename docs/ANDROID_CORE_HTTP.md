@@ -6,7 +6,7 @@ Core가 SenseLoop 서버와 실제로 통신하는 방법이다. `CoreServerApi`
 
 | 클래스 | 위치 | 하는 일 |
 |---|---|---|
-| `HttpCoreServerApi` | `:core` `integration.http` | 서버 호출 7개를 HTTP로 보낸다. JDK `HttpURLConnection`만 쓴다 |
+| `HttpCoreServerApi` | `:core` `integration.http` | 미션 목록, 게임 상태, 현장 세션 요청에 JDK `HttpURLConnection`을 쓴다 |
 | `AccountTokenProvider` | `:core` `integration.http` | 첫 호출 때 `POST /api/v1/users`로 등록하고 토큰을 저장한다. 토큰·사용자 ID·등록 요청 ID는 서버 주소별로 따로 저장한다 |
 | `ApiJson`, `JsonReader` | `:core` `integration.http` | 요청 JSON 만들기, 응답 JSON 읽기. 외부 JSON 라이브러리를 쓰지 않는다 |
 | `CoreServerFactory` | `:app` `corebridge` | 위 클래스와 서버 주소를 묶어 `CoreServerApi`를 만든다 |
@@ -29,29 +29,15 @@ Retrofit을 쓰지 않은 이유: Core는 외부 라이브러리 없이 JVM에�
 
 ## 앱에 연결하기
 
-`MainActivity.onCreate` 끝에 한 줄을 추가한다. `MainActivity`는 UI 담당 파일이라 이 변경에는 넣지 않았다.
-
-```java
-CoreIntegration.install(this, CoreServerFactory.create(this), backendAdapter);
-```
-
-세 번째 인자 `backendAdapter`는 Core가 처리하지 않는 UI 요청을 받는 Backend 어댑터(`UiIntegrationContract` 구현)다. **이 어댑터는 아직 없다.**
-
-**`null`을 넘기면 앱에서 미션을 시작할 수 없다.** `CoreUiAdapter`는 아래 6개 요청만 직접 처리하고, 나머지는 Backend 어댑터에게만 넘긴다. 그래서 `null`이면 미션 목록과 게임 요약이 화면에 오지 않고, 시작 버튼도 켜지지 않는다.
+빌드에서 `-PsenseloopServerUrl=...`로 주소를 지정하면 `MainActivity`가 `CoreIntegration.install(this)`를 호출한다. Core와 `BackendUiAdapter`가 같은 HTTP 클라이언트와 계정 토큰을 사용한다. 주소를 생략한 빌드는 UI 미리보기로 열린다.
 
 | 처리하는 곳 | UI 요청 | 서버 API |
 |---|---|---|
 | Core(`CoreUiAdapter`) | `START_MISSION`, `REQUEST_GPS_AUTH`, `REFRESH_ORIGINAL_SESSION`, `SUBMIT_ORIGINAL_PROOF`, `CANCEL_ORIGINAL_SESSION`, `RESTORE_SESSIONS` | 시작·GPS 인증·조회·완료 제출·취소, 복원 때 `GET /me/game` |
 | Backend 어댑터 | `LOAD_GAME` | `GET /api/v1/me/game` |
 | Backend 어댑터 | `LOAD_RECOMMENDED`, `LOAD_MANUAL` | `GET /api/v1/missions?view=recommended`, `?view=manual` |
-| Backend 어댑터 | 도감·보유 개체·방출·정산·곡괭이 강화 | `docs/ANDROID_UI_INTEGRATION.md` 1절 |
 
-`null`로 연결했을 때 확인할 수 있는 범위는 다음과 같다.
-
-- 앱 실행 때 `RESTORE_SESSIONS`가 사용자 등록과 `GET /me/game` 호출까지 한다. 그래서 등록·토큰·서버 주소 설정은 확인할 수 있다.
-- 미션 목록이 없으므로 시작·GPS 인증·채굴·완료 제출은 앱 화면으로 확인할 수 없다. 이 흐름은 `:core` 테스트와 PC Backend 연동 시험으로만 확인했다.
-
-실기기 미션 시연에는 최소한 `LOAD_GAME`과 `LOAD_RECOMMENDED`(또는 `LOAD_MANUAL`)를 처리해 `MainActivity`에 응답을 넘기는 Backend 어댑터가 필요하다.
+도감, 보관함, 상점은 서버 연동 대기 상태를 표시한다. 해당 기능의 API 계약은 `docs/ANDROID_UI_INTEGRATION.md` 1절을 참고한다.
 
 ## PC Backend와 실기기 연동 시험
 
@@ -69,7 +55,13 @@ CoreIntegration.install(this, CoreServerFactory.create(this), backendAdapter);
    adb reverse tcp:8000 tcp:8000
    ```
 
-3. 앱을 빌드해 실행한다. 서버 주소 기본값은 `http://127.0.0.1:8000`이다. 다른 주소는 `-PsenseloopServerUrl=...`로 준다.
+3. `android` 디렉터리에서 로컬 서버 주소를 명시해 앱을 설치한다.
+
+   ```powershell
+   .\gradlew.bat :app:installDebug "-PsenseloopServerUrl=http://127.0.0.1:8000"
+   ```
+
+   OCI 서버로 테스트할 때는 위 주소 자리에 서버의 HTTPS 주소를 지정한다.
 4. 시연 센서는 `sensor 07`이다(MANUAL_ONLY, 패킷 OPENSRC).
 
 평문 HTTP는 `127.0.0.1`과 `localhost`에만 허용한다(`network_security_config.xml`). 다른 주소를 쓰려면 그 파일에 추가한다.

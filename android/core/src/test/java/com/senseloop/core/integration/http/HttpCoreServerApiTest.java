@@ -12,6 +12,7 @@ import com.senseloop.core.integration.api.ApiResult;
 import com.senseloop.core.integration.api.CancelRequest;
 import com.senseloop.core.integration.api.GameStateDto;
 import com.senseloop.core.integration.api.GpsAuthRequest;
+import com.senseloop.core.integration.api.MissionDto;
 import com.senseloop.core.integration.api.SessionViewDto;
 import com.senseloop.core.integration.api.StartAttemptRequest;
 import com.senseloop.core.session.queue.EventResult;
@@ -100,6 +101,46 @@ public class HttpCoreServerApiTest {
 
         assertTrue(api().getAttempt("a b/c?d#e한").isSuccess());
         assertEquals("/api/v1/attempts/a%20b%2Fc%3Fd%23e%ED%95%9C", server.last().path);
+    }
+
+    @Test public void getMissions_sendsSelectedViewAndMapsAvailability() {
+        server.enqueue(200, """
+                {"view":"manual","items":[{"sensorId":"sensor 07","locationName":"도서관 뒤편",
+                "participationMode":"MANUAL_ONLY","eligible":false,
+                "unavailableReason":"MISSION_COOLDOWN","recommendationScore":null,"cooldownRemainingMs":60000}]}
+                """);
+        server.enqueue(200, "{\"view\":\"recommended\",\"items\":[]}");
+        HttpCoreServerApi client = api();
+
+        ApiResult<List<MissionDto>> manual = client.getMissions(true);
+        assertTrue(manual.isSuccess());
+        MissionDto mission = manual.getBody().get(0);
+        assertEquals("sensor 07", mission.sensorId);
+        assertEquals("도서관 뒤편", mission.locationName);
+        assertEquals("MANUAL_ONLY", mission.participationMode);
+        assertFalse(mission.eligible);
+        assertEquals("MISSION_COOLDOWN", mission.unavailableReason);
+        assertNull(mission.recommendationScore);
+        assertEquals(60_000L, mission.cooldownRemainingMs);
+        FakeServer.Received request = server.last();
+        assertEquals("GET", request.method);
+        assertEquals("/api/v1/missions", request.path);
+        assertEquals("view=manual", request.query);
+        assertEquals("Bearer tok-1", request.authorization);
+
+        ApiResult<List<MissionDto>> recommended = client.getMissions(false);
+        assertTrue(recommended.isSuccess());
+        assertTrue(recommended.getBody().isEmpty());
+        assertEquals("view=recommended", server.last().query);
+    }
+
+    @Test public void getMissions_rejectsResponseWithoutEligibility() {
+        server.enqueue(200, """
+                {"items":[{"sensorId":"sensor 07","locationName":"도서관 뒤편",
+                "participationMode":"MANUAL_ONLY","cooldownRemainingMs":0}]}
+                """);
+
+        assertEquals(ApiResult.Kind.TRANSPORT_FAILURE, api().getMissions(true).getKind());
     }
 
     @Test public void authenticateGps_postsToGpsPath() {
