@@ -1,0 +1,184 @@
+"""Authenticated, read-only sensor dashboard for the existing FastAPI app."""
+
+import os
+import secrets
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from html import escape
+from pathlib import Path
+from string import Template
+from typing import Callable, Literal
+from urllib.parse import urlencode
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import HTMLResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+
+from direct_history_pipeline import KST
+from sensor_analysis.history import canonical_sensor
+from sensor_read_model import (
+    ANALYSIS_RULE_VERSION, has_table, read_direct_snapshots, read_field_evidence,
+    summarize_confirmed_reasons,
+)
+
+
+basic = HTTPBasic(auto_error=False, realm="SenseLoop Admin")
+template = Template(Path(__file__).with_name("admin_sensors.html").read_text(encoding="utf-8"))
+LEVEL_NAMES = {"LOW": "낮음", "MEDIUM": "중간", "HIGH": "높음", None: "미산출"}
+STATE_NAMES = {"NORMAL": "정상", "CAUTION": "주의", "INSPECTION_CANDIDATE": "점검 후보", "PENDING": "판정 보류"}
+REASON_NAMES = {
+    "DIRECT_DELAYED": "Direct 지연 · 5분 이상",
+    "DIRECT_STALE": "Direct 장시간 미갱신 · 1시간 이상",
+    "BLE_NO_OBSERVATION_SINGLE": "적격 BLE 미수신",
+    "BLE_NO_OBSERVATION_REPEATED": "독립 반복 BLE 미수신",
+    "HISTORY_NOT_CHECKED": "아직 수집 확인 이력 없음",
+    "HISTORY_CONNECTION_FAILED": "연구실 연결 실패",
+    "HISTORY_SYNC_DELAYED": "자료 확인 지연",
+    "INVALID_HISTORY_RESPONSE": "연구실 응답 형식 오류",
+}
+
+
+def require_admin(credentials: HTTPBasicCredentials | None = Depends(basic)) -> None:
+    username = os.environ.get("ADMIN_ID")
+    password = os.environ.get("ADMIN_PASSWORD")
+    if not username or not password:
+        raise HTTPException(503, "관리자 인증 설정이 필요합니다.")
+    if credentials is not None:
+        user_ok = secrets.compare_digest(credentials.username.encode(), username.encode())
+        password_ok = secrets.compare_digest(credentials.password.encode(), password.encode())
+        if user_ok and password_ok:
+            return
+    raise HTTPException(401, "관리자 인증이 필요합니다.", {"WWW-Authenticate": 'Basic realm="SenseLoop Admin"'})
+
+
+def display_time(stamp: datetime | None, empty: str = "미확인") -> str:
+    return stamp.astimezone(KST).strftime("%Y-%m-%d %H:%M:%S") if stamp else empty
+
+
+def display_reason(reason: str) -> str:
+    return escape(REASON_NAMES.get(reason, reason))
+
+
+def sensor_link(sensor: str, need: str) -> str:
+    return "/admin/?" + escape(urlencode({"sensor": sensor, "need": need}))
+
+
+def recent_missions(db: sqlite3.Connection, sensor: str) -> str:
+    if not has_table(db, "attempts"):
+        return ""
+    rows = []
+    for session_id, state, reason, completed, grade, element in db.execute(
+        """SELECT session_id, status, reason,
+                  json_extract(snapshot, '$.completion.completedAt'),
+                  json_extract(snapshot, '$.completion.reward.monster.grade'),
+                  json_extract(snapshot, '$.completion.reward.monster.element')
+           FROM attempts WHERE sensor_id=? ORDER BY started_at DESC, session_id LIMIT 10""",
+        (sensor,),
+    ):
+        stamp = display_time(datetime.fromisoformat(completed)) if state == "COMPLETED" and completed else "—"
+        monster = escape(f"{grade} · {element}") if state == "COMPLETED" and grade and element else "—"
+        rows.append(
+            f"<tr><td>{escape(session_id)}</td><td>{escape(state)}</td>"
+            f"<td>{escape(reason or '—')}</td><td>{stamp}</td><td>{monster}</td></tr>"
+        )
+    if not rows:
+        return ""
+    return (
+        '<section class="detail"><h2>최근 미션 이력</h2><div class="table-wrap"><table>'
+        '<thead><tr><th scope="col">세션</th><th scope="col">세션 상태</th><th scope="col">사유</th>'
+        '<th scope="col">최종 완료 (KST)</th><th scope="col">확정 몬스터</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></div></section>'
+    )
+
+
+def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
+    router = APIRouter()
+
+    @router.get("/admin/", response_class=HTMLResponse, include_in_schema=False)
+    def sensors(
+        sensor: str | None = None,
+        need: Literal["ALL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"] = "ALL",
+        _: None = Depends(require_admin),
+    ) -> HTMLResponse:
+        selected = canonical_sensor(sensor)
+        if sensor is not None and selected is None:
+            raise HTTPException(404, "관리 대상 센서가 아닙니다.")
+
+        now = datetime.now(timezone.utc)
+        lag = os.environ.get("SENSELOOP_DIRECT_MAX_LAG_SECONDS")
+        try:
+            max_sync_lag = timedelta(seconds=int(lag)) if lag is not None else None
+            if max_sync_lag is not None and max_sync_lag <= timedelta(0):
+                raise ValueError("Sync lag must be positive.")
+        except (ValueError, OverflowError):
+            raise HTTPException(503, "Direct 자료 확인 지연 설정을 확인해 주세요.") from None
+        file = database_path()
+        target = file.resolve().as_uri() + "?mode=ro" if file.is_file() else ":memory:"
+        with closing(sqlite3.connect(target, uri=True)) as db:
+            db.execute("BEGIN")
+            direct = read_direct_snapshots(db, as_of=now, max_sync_lag=max_sync_lag)
+            fields = read_field_evidence(db, as_of=now)
+            missions = recent_missions(db, selected) if selected else ""
+
+        listed = []
+        selected_detail = ""
+        for sensor_id, status in direct.items():
+            field = fields[sensor_id]
+            missing = ["항목별 종합 품질 평가"]
+            if not status.latest_available or status.last_direct_at is None:
+                missing.append("최신 Direct 자료")
+            state, level = summarize_confirmed_reasons(status, field, missing_inputs=tuple(missing))
+            reasons = " / ".join(
+                display_reason(reason) for reason in (status.reason, field.ble_reason) if reason
+            ) or "확인된 활성 사유 없음"
+            direct_sync = (
+                display_reason(status.unavailable_reason or "HISTORY_NOT_CHECKED")
+                if not status.latest_available
+                else "유효 측정 확인" if status.window_has_measurement else "조회 완료 · 해당 구간 유효 이력 없음"
+            )
+            last_completed = display_time(field.last_completed_at, "완료 이력 없음")
+            if selected == sensor_id:
+                gap = "이력 없음" if field.field_gap_ms is None else f"{field.field_gap_ms // 3_600_000}시간 경과"
+                selected_detail = (
+                    f'<section class="detail" aria-labelledby="detail-title">'
+                    f'<h2 id="detail-title">{sensor_id} 판정 근거</h2><dl>'
+                    f"<dt>활성 사유</dt><dd>{reasons}</dd>"
+                    f"<dt>정보 부족</dt><dd>{escape(', '.join(missing))}</dd>"
+                    f"<dt>마지막 Direct 수집 완료</dt><dd>{display_time(status.checked_at)}</dd>"
+                    f"<dt>최신 Direct 수집 실패</dt><dd>{display_time(status.failed_at, '기록 없음')}</dd>"
+                    f"<dt>최근 적격 BLE 관측 (사건 A)</dt><dd>{display_time(field.last_ble_observed_at)}</dd>"
+                    f"<dt>마지막 미션 최종 완료 (사건 B)</dt><dd>{last_completed} · {gap}</dd>"
+                    f"<dt>분석 규칙</dt><dd>{ANALYSIS_RULE_VERSION}</dd>"
+                    f"</dl></section>"
+                )
+            if need not in ("ALL", level or "UNKNOWN"):
+                continue
+            listed.append(
+                f'<tr><th scope="row"><a href="{sensor_link(sensor_id, need)}">{sensor_id}</a></th>'
+                f'<td><span class="state {state.lower()}">{STATE_NAMES[state]}</span></td>'
+                f"<td>{LEVEL_NAMES[level]}</td><td>{reasons}</td>"
+                f"<td>{display_time(status.last_direct_at)}<small>{direct_sync}</small></td>"
+                f"<td>{display_time(field.last_ble_observed_at)}</td>"
+                f"<td>{last_completed}</td></tr>"
+            )
+
+        filters = "".join(
+            f'<option value="{key}"{" selected" if key == need else ""}>{label}</option>'
+            for key, label in (("ALL", "전체"), ("HIGH", "높음"), ("MEDIUM", "중간"),
+                               ("LOW", "낮음"), ("UNKNOWN", "미산출"))
+        )
+        rows = "\n".join(listed) or '<tr><td class="empty" colspan="7">조건에 맞는 센서가 없습니다.</td></tr>'
+        return HTMLResponse(
+            template.substitute(
+                evaluated_at=display_time(now), rows=rows, filters=filters,
+                result_count=str(len(listed)), detail=selected_detail, missions=missions,
+            ),
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    return router
