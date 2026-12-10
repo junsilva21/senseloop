@@ -9,8 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
-from admin_quality_view import quality_missing_inputs, sensor_quality_reasons
-from measurement_quality_store import StoredQuality, read_quality_checkpoints
+from analysis_snapshot import configured_max_sync_lag, evaluate_sensor, read_analysis_inputs
 from sensor_analysis.ble_quality import assess_ble_quality
 from history_database import connect_history_database
 from map_read_model import sensor_map_status
@@ -21,8 +20,7 @@ from sensor_operations import (
     effective_state, operation_version, prepare_operations, read_operation, reconcile_campaigns, record_sensor_state,
 )
 from sensor_read_model import (
-    ANALYSIS_RULE_VERSION, DirectSnapshot, FieldEvidence, has_table, read_direct_snapshots,
-    read_field_evidence, summarize_confirmed_reasons,
+    ANALYSIS_RULE_VERSION, DirectSnapshot, FieldEvidence, has_table,
 )
 from session_reporting import GHOST_SCAN_REQUIRED_MS, read_uploads
 
@@ -47,28 +45,14 @@ class AnalysisView:
 
 
 def analysis_views(db, stamp, sensors):
-    lag = os.environ.get("SENSELOOP_DIRECT_MAX_LAG_SECONDS")
-    max_lag = timedelta(seconds=int(lag)) if lag is not None else None
-    direct = read_direct_snapshots(db, as_of=stamp, sensors=sensors, max_sync_lag=max_lag)
-    fields = read_field_evidence(db, as_of=stamp, sensors=sensors)
-    quality = read_quality_checkpoints(db, as_of=stamp)
+    direct, fields, quality = read_analysis_inputs(
+        db, as_of=stamp, sensors=sensors, max_sync_lag=configured_max_sync_lag(),
+    )
     views = {}
     for sensor, snapshot in direct.items():
         field = fields[sensor]
-        if field.ble_checkpoint_error:
-            quality.pop((sensor, "ble"), None)
-        elif field.ble_quality is not None:
-            quality[(sensor, "ble")] = StoredQuality(field.ble_quality.report, False)
-        qual = sensor_quality_reasons(quality, sensor)
-        missing = quality_missing_inputs(quality, sensor)
-        if not snapshot.latest_available or snapshot.last_direct_at is None:
-            missing.append(snapshot.unavailable_reason or "DIRECT_TIME_UNAVAILABLE")
-        if field.ble_checkpoint_error or field.ble_measurement is None:
-            missing.append(field.ble_checkpoint_error or "BLE_TIME_UNAVAILABLE")
-        state, need = summarize_confirmed_reasons(
-            snapshot, field, missing_inputs=tuple(missing),
-            quality_reasons=tuple(reason for _, reason in qual),
-        )
+        assessment = evaluate_sensor(sensor, snapshot, field, quality)
+        missing = [item.label for item in assessment.missing]
         reasons = []
         if snapshot.reason:
             stale = snapshot.reason == "DIRECT_STALE"
@@ -93,7 +77,7 @@ def analysis_views(db, stamp, sensors):
         if field.ble_reason == "BLE_NO_OBSERVATION_REPEATED":
             high.add(field.ble_reason)
         recheck = set(FIELD_RECHECK_CODES)
-        for scope, reason in qual:
+        for scope, reason in assessment.quality_reasons:
             if reason.need_level == "HIGH":
                 key = f"{scope.mode}/{scope.metric}/{reason.code}"
                 high.add(key)
@@ -110,7 +94,7 @@ def analysis_views(db, stamp, sensors):
                 refs=refs,
                 mode=scope.mode, metric=scope.metric,
             ))
-        views[sensor] = AnalysisView(snapshot, field, state, need, missing, reasons, high, recheck)
+        views[sensor] = AnalysisView(snapshot, field, assessment.state, assessment.need, missing, reasons, high, recheck)
     return views
 
 

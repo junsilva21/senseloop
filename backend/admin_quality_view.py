@@ -3,6 +3,7 @@
 from html import escape
 
 from admin_measurement_history import ERROR_NAMES, local_time
+from analysis_snapshot import mode_label, quality_missing_inputs, sensor_quality_reasons
 from sensor_analysis.quality import RULE_VERSION
 from sensor_analysis.ble_quality import BLE_INPUT_RULE_VERSION
 
@@ -18,45 +19,8 @@ REASONS = {
 NEEDS = {"MEDIUM": "중간", "HIGH": "높음"}
 
 
-def mode_label(mode):
-    return "현장 BLE" if mode == "ble" else mode.title()
-
-
 def reason_label(scope, code):
     return f"{mode_label(scope.mode)} · {METRICS.get(scope.metric, scope.metric)} · {REASONS.get(code, code)}"
-
-
-def sensor_quality_reasons(checkpoints, sensor):
-    return tuple(
-        (scope, reason)
-        for mode in ("direct", "mobile", "ble")
-        if (stored := checkpoints.get((sensor, mode))) is not None
-        for scope, snapshot in stored.report.snapshots.items()
-        for reason in snapshot.reasons
-    )
-
-
-def quality_missing_inputs(checkpoints, sensor):
-    # Known-problem operation settings are still a separate unfinished input.
-    missing = ["알려진 문제 운영 설정 미연동"]
-    for mode in ("direct", "mobile", "ble"):
-        stored = checkpoints.get((sensor, mode))
-        if stored is None:
-            missing.append(f"{mode_label(mode)} 품질 근거 부족")
-            continue
-        if stored.bootstrap_incomplete:
-            missing.append(f"{mode_label(mode)} 기존 품질 이력 일부 확보 불가")
-        if not stored.report.snapshots:
-            missing.append(f"{mode_label(mode)} 품질 근거 부족")
-            continue
-        snapshots = stored.report.snapshots
-        if not any(scope.metric == "TEMP" and snap.latest
-                   for scope, snap in snapshots.items()):
-            missing.append(f"{mode_label(mode)} 온도 근거 부족")
-        if not any(scope.metric in ("CO2", "ECO2") and snap.latest
-                   for scope, snap in snapshots.items()):
-            missing.append(f"{mode_label(mode)} 가스 종류 또는 측정 근거 미확인")
-    return missing
 
 
 def _evidence_html(evidence, references=None):

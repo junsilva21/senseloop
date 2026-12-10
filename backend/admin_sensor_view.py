@@ -5,7 +5,7 @@ import secrets
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 from string import Template
@@ -18,16 +18,14 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 from admin_auth import AdminError, authenticated_session
 from admin_measurement_history import render_measurement_history
-from admin_quality_view import (
-    quality_missing_inputs, reason_label, render_quality_detail, sensor_quality_reasons,
-)
-from measurement_quality_store import StoredQuality, read_quality_checkpoints, read_recent_quality_transitions
+from admin_quality_view import reason_label, render_quality_detail
+from analysis_snapshot import CHECKPOINT_ERRORS, configured_max_sync_lag, evaluate_sensor, read_analysis_inputs
+from measurement_quality_store import read_recent_quality_transitions
 from direct_history_pipeline import KST
 from sensor_measurement_history import read_direct_measurement_history, read_measurement_history
 from sensor_analysis.history import canonical_sensor
 from sensor_read_model import (
-    ANALYSIS_RULE_VERSION, DirectSnapshot, has_table, read_direct_snapshots, read_field_evidence,
-    summarize_confirmed_reasons,
+    ANALYSIS_RULE_VERSION, DirectSnapshot, has_table,
 )
 
 
@@ -35,15 +33,6 @@ basic = HTTPBasic(auto_error=False, realm="SenseLoop Admin")
 template = Template(Path(__file__).with_name("admin_sensors.html").read_text(encoding="utf-8"))
 LEVEL_NAMES = {"LOW": "낮음", "MEDIUM": "중간", "HIGH": "높음", None: "미산출"}
 STATE_NAMES = {"NORMAL": "정상", "CAUTION": "주의", "INSPECTION_CANDIDATE": "점검 후보", "PENDING": "판정 보류"}
-CHECKPOINT_ERRORS = {
-    "VERSION_MISMATCH": "규칙 버전 불일치 · 마이그레이션 필요",
-    "MISSING_META": "체크포인트 버전 정보 누락 · 복구 필요",
-    "INCOMPLETE": "체크포인트 저장 불완전 · 복구 필요",
-    "INVALID_DATA": "체크포인트 데이터 해석 오류 · 복구 필요",
-    "STORAGE_ERROR": "체크포인트 저장 구조 오류 · 복구 필요",
-    "AS_OF_UNSUPPORTED": "체크포인트보다 이전 시각 조회 불가",
-    "INCOMPATIBLE": "체크포인트 호환성 확인 필요",
-}
 REASON_NAMES = {
     "DIRECT_DELAYED": "Direct 지연 · 5분 이상",
     "DIRECT_STALE": "Direct 장시간 미갱신 · 1시간 이상",
@@ -240,11 +229,8 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
 
         query = dict(need=need, state=state, reason=reason, direct_sync=direct_sync, gap=gap, sort=sort)
         filters = {key: value for key, value in query.items() if key != "sort"}
-        lag = os.environ.get("SENSELOOP_DIRECT_MAX_LAG_SECONDS")
         try:
-            max_sync_lag = timedelta(seconds=int(lag)) if lag is not None else None
-            if max_sync_lag is not None and max_sync_lag <= timedelta(0):
-                raise ValueError("Sync lag must be positive.")
+            max_sync_lag = configured_max_sync_lag()
         except (ValueError, OverflowError):
             raise HTTPException(503, "Direct 자료 확인 지연 설정을 확인해 주세요.") from None
         file = database_path()
@@ -255,16 +241,8 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
             # so a concurrent checkpoint publish cannot be newer than it.
             db.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             now = datetime.now(timezone.utc)
-            direct = read_direct_snapshots(db, as_of=now, max_sync_lag=max_sync_lag)
-            fields = read_field_evidence(db, as_of=now)
-            quality = read_quality_checkpoints(db, as_of=now)
+            direct, fields, quality = read_analysis_inputs(db, as_of=now, max_sync_lag=max_sync_lag)
             quality_events = read_recent_quality_transitions(db, selected, as_of=now) if selected else ()
-            # Read the worker's stored BLE summary; initial bootstrap can use raw replay.
-            for sensor_id, field in fields.items():
-                if field.ble_checkpoint_error is not None:
-                    quality.pop((sensor_id, "ble"), None)
-                elif field.ble_quality is not None:
-                    quality[(sensor_id, "ble")] = StoredQuality(field.ble_quality.report, False)
             selected_ble = fields[selected].ble_quality if selected else None
             if selected and fields[selected].ble_checkpoint_error:
                 quality_events = tuple(entry for entry in quality_events if entry[0].scope.mode != "ble")
@@ -298,18 +276,10 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
         selected_detail = ""
         for sensor_id, status in direct.items():
             field = fields[sensor_id]
-            quality_reasons = sensor_quality_reasons(quality, sensor_id)
-            missing = quality_missing_inputs(quality, sensor_id)
-            if not status.latest_available or status.last_direct_at is None:
-                missing.append("최신 Direct 자료")
-            if field.ble_checkpoint_error is not None:
-                missing.append("현장 BLE 판정 보류 · " + checkpoint_error_label)
-            elif field.ble_measurement is None:
-                missing.append("현장 BLE 측정 시각 근거 부족")
-            state, level = summarize_confirmed_reasons(
-                status, field, missing_inputs=tuple(missing),
-                quality_reasons=tuple(reason for _, reason in quality_reasons),
-            )
+            assessment = evaluate_sensor(sensor_id, status, field, quality)
+            quality_reasons = assessment.quality_reasons
+            missing = [item.label for item in assessment.missing]
+            state, level = assessment.state, assessment.need
             labels = [display_reason(reason) for reason in (status.reason, field.ble_reason, field.ble_data_reason) if reason]
             labels += [escape(reason_label(scope, reason.code)) for scope, reason in quality_reasons]
             reasons = " / ".join(labels) or (

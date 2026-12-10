@@ -88,6 +88,14 @@ Python 실행 파일, 기존 DB 백업, 동일 Research 키의 다른 워커 종
 현재 운영 Gate/알려진 문제 설정은 아직 연동되지 않아 별도 필터를 제공하지
 않습니다.
 
+## Backend 내부 분석 결과 조회
+
+`analysis_snapshot.read_analysis_snapshot(db)`로 관리자와 같은 센서 상태,
+필요도, 활성 사유와 최종 완료 기준 현장 공백을 읽을 수 있습니다.
+게임 미션과 관리자 조회는 공통 평가를 사용합니다. 참여 가능 여부는 팀에서 확인한
+센서 등록 정보와 Backend의 운영 상태·안전 제한을 적용합니다.
+내부 데이터 계약은 [sensor_analysis/ANALYSIS_CONTRACT.md](sensor_analysis/ANALYSIS_CONTRACT.md)를 참고하세요.
+
 ## 관리자 로그인과 운영 API
 
 HTTPS로 `/admin/login`에 접속합니다. API 서비스에 `ADMIN_ID`와
