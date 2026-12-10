@@ -137,6 +137,29 @@ class AdminFieldMissionsTest(unittest.TestCase):
         self.assertIn("event-24",html)
         self.assertNotIn("event-00",html)
 
+    def test_recent_twenty_boundary_preserves_microsecond_order(self):
+        self.mission("active", "ACTIVE")
+        for n in range(19):
+            self.observation("active", f"newer-{n:02d}", second=21+n)
+        # julianday would treat these as equal and select a-old by event id.
+        self.observation("active", "a-old", observedAt=stamp(20.000100))
+        self.observation("active", "z-new", observedAt=stamp(20.000200))
+        html = self.details()
+        self.assertIn("최근 20건 / 전체 21건", html)
+        self.assertIn("z-new", html)
+        self.assertIn("13:00:20.000200", html)
+        self.assertNotIn("a-old", html)
+
+    def test_same_instant_different_offsets_tie_by_event_id_invalid_last(self):
+        self.mission("active", "ACTIVE")
+        self.observation("active", "z-equal", observedAt="2026-12-10T13:00:20.000200+09:00")
+        self.observation("active", "a-equal", observedAt="2026-12-10T04:00:20.000200+00:00")
+        self.observation("active", "older", observedAt=stamp(20.000100))
+        self.observation("active", "invalid", observedAt="2026-12-10T13:00:21")
+        html = self.details()
+        positions = [html.index(f"<td>{event}</td>") for event in ("a-equal", "z-equal", "older", "invalid")]
+        self.assertEqual(sorted(positions), positions)
+
     def test_privacy_escaping_and_selected_sensor(self):
         self.mission("<script>session</script>","ACTIVE")
         self.observation("<script>session</script>","<img src=x onerror=alert(1)>")

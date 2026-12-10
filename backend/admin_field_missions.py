@@ -6,7 +6,7 @@ tokens, packet bodies or the hidden start-time grade.
 import json
 import math
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from html import escape
 
@@ -16,6 +16,7 @@ from sensor_read_model import has_table
 RECENT_MISSIONS = 10
 RECENT_OBSERVATIONS = 20
 MISSING = "미기록"
+UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 QUALIFICATIONS = {
     "ACTIVE_QUALIFIED": "ACTIVE 적격",
     "SESSION_ONLY": "세션 전용 (분석 회복 근거 제외)",
@@ -43,15 +44,31 @@ def text(value, empty=MISSING):
     return escape(value[:160]) if isinstance(value, str) and value else escape(empty)
 
 
-def local_stamp(value):
+def aware_time(value):
     if isinstance(value, str):
         try:
             parsed = datetime.fromisoformat(value)
             if parsed.utcoffset() is not None:
-                return parsed.astimezone(KST).strftime("%Y-%m-%d %H:%M:%S.%f")
+                return parsed.astimezone(timezone.utc)
         except (ValueError, OverflowError):
             pass
+    return None
+
+
+def local_stamp(value):
+    parsed = aware_time(value)
+    if parsed is not None:
+        try:
+            return parsed.astimezone(KST).strftime("%Y-%m-%d %H:%M:%S.%f")
+        except OverflowError:
+            pass
     return MISSING
+
+
+def observed_microseconds(value):
+    """Exact UTC integer sort key, not SQLite julianday or floating timestamp."""
+    parsed = aware_time(value)
+    return (parsed - UTC_EPOCH) // timedelta(microseconds=1) if parsed is not None else None
 
 
 def numeric(value, unit=""):
@@ -103,9 +120,12 @@ def observation_detail(db, session_id):
     if not total:
         return "".join(html)
     rows = []
+    # Register only on this connection; does not write schema or persisted data.
+    # Invalid/unconfirmed times yield SQL NULL, which sorts last in DESC order.
+    db.create_function("senseloop_admin_observed_us", 1, observed_microseconds, deterministic=True)
     for event_id, payload, qualification, reason in db.execute(
         """SELECT event_id,payload,qualification,reason FROM observations WHERE session_id=?
-           ORDER BY julianday(CASE WHEN json_valid(payload) THEN json_extract(payload,'$.observedAt') END)
+           ORDER BY senseloop_admin_observed_us(CASE WHEN json_valid(payload) THEN json_extract(payload,'$.observedAt') END)
                     DESC, event_id ASC LIMIT ?""", (session_id, RECENT_OBSERVATIONS),
     ):
         event = object_json(payload)
