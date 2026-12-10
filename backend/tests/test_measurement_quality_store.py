@@ -253,3 +253,69 @@ class QualityStoreTest(unittest.TestCase):
         self.assertIn("Direct 품질 근거 부족", html)
         self.assertIn("Mobile 품질 근거 부족", html)
         self.assertIn("품질 판정 이력 미확인", html)
+
+    def test_legacy_replay_restores_cleared_state_and_history_once_for_both_paths(self):
+        # Simulate a legacy DB: only completed source windows, raw pages and
+        # original preprocessing results survive (no quality tables yet).
+        for mode in ("direct", "mobile"):
+            self.seed(mode=mode)
+            self.collect(0, 3, Source(([reading(n, mode=mode) for n in (1, 2)], None)),
+                         mode=mode)
+            self.collect(3, 5, Source(([reading(4, mode=mode)], None)), mode=mode)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            for table in ("measurement_quality_checkpoints", "measurement_quality_seen",
+                          "measurement_quality_transitions"):
+                db.execute(f"DROP TABLE {table}")
+
+        # Opening existing completed windows triggers the one-time bootstrap.
+        for mode in ("direct", "mobile"):
+            source = Source()
+            self.assertTrue(self.collect(3, 5, source, mode=mode, now=6).complete)
+            self.assertEqual([], source.cursors)
+            self.assertEqual({}, self.reasons(mode=mode))
+            checkpoint = self.snapshots()[(SENSOR, mode)]
+            self.assertFalse(checkpoint.bootstrap_incomplete)
+            self.assertEqual(time(5), checkpoint.report.evaluated_at)
+            persistent = [event for event in self.events()
+                          if event.scope.mode == mode and event.scope.metric == "TEMP"
+                          and event.code == PERSISTENT]
+            self.assertEqual(["CLEARED", "ACTIVATED"], [event.action for event in persistent])
+            self.assertEqual([time(5), time(0)], [event.at for event in persistent])
+            self.assertEqual([time(n) for n in (1, 2, 4)],
+                             [item.measured_at for item in persistent[0].evidence])
+
+        def saved_tables():
+            with closing(sqlite3.connect(self.path)) as db:
+                return {
+                    "checkpoints": db.execute(
+                        "SELECT * FROM measurement_quality_checkpoints ORDER BY sensor,mode").fetchall(),
+                    "seen": db.execute(
+                        "SELECT * FROM measurement_quality_seen ORDER BY fingerprint").fetchall(),
+                    "transitions": db.execute(
+                        "SELECT * FROM measurement_quality_transitions ORDER BY id").fetchall(),
+                }
+
+        saved = saved_tables()
+        self.assertEqual(2, len(saved["checkpoints"]))
+        self.assertEqual(12, len(saved["seen"]))
+        # Each path has one activation/clear pair for both transient and
+        # persistent temperature errors; the eight audit rows remain distinct.
+        self.assertEqual(8, len(saved["transitions"]))
+        for mode in ("direct", "mobile"):
+            source = Source()
+            self.collect(3, 5, source, mode=mode, now=7)
+            self.assertEqual([], source.cursors)
+        self.assertEqual(saved, saved_tables())
+
+        endpoint = create_admin_router(lambda: self.path).routes[0].endpoint
+        with patch("admin_sensor_view.datetime", wraps=datetime) as clock:
+            clock.now.return_value = time(8)
+            html = endpoint(sensor=SENSOR, need="ALL", _=None).body.decode()
+        self.assertIn("확인된 활성 품질 사유 없음 · 정보 부족과 구분", html)
+        for path in ("Direct", "Mobile"):
+            label = f"<td>{path} · 온도 · 지속 측정 오류</td>"
+            self.assertIn(label + "<td>활성</td>", html)
+            self.assertIn(label + "<td>해제</td>", html)
+        self.assertIn('class="state pending">판정 보류', html)
+        self.assertNotIn('class="state inspection_candidate"', html)
+        self.assertEqual(saved, saved_tables())
