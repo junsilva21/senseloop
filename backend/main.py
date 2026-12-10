@@ -390,7 +390,7 @@ FIELD_GAP_POLICIES = {
     "field-gap-v1": (timedelta(hours=48), (0, 25_000_000, 50_000_000, 80_000_000)),
 }
 MONSTER_CAPACITY = economy.MONSTER_CAPACITY
-COMPLETION_COOLDOWN_MS = 6 * 60 * 60 * 1000
+COMPLETION_COOLDOWN_MS = 30 * 60 * 1000
 GHOST_SCAN_REQUIRED_MS = reporting.GHOST_SCAN_REQUIRED_MS
 OBSERVATION_RECONCILIATION_MS = 3_600_000
 
@@ -516,7 +516,8 @@ def apply_availability(db, item, user_id, stamp, occupied):
     remaining = 0
     if deadline:
         delta = datetime.fromisoformat(deadline) - datetime.fromisoformat(stamp)
-        remaining = max(0, math.ceil(delta.total_seconds() * 1_000))
+        milliseconds, remainder = divmod(delta, timedelta(milliseconds=1))
+        remaining = max(0, milliseconds + bool(remainder))
 
     reason = None
     if remaining:

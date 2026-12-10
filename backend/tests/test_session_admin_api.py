@@ -310,7 +310,7 @@ class SessionAndAdminApiTest(TestCase):
         completed = response.json()
         self.assertEqual(pending.json()["storedAt"], completed["storedAt"])
         self.assertEqual(pending.json()["verifiedAt"], completed["verifiedAt"])
-        self.assertEqual(timedelta(hours=6), datetime.fromisoformat(completed["reward"]["cooldownUntil"])
+        self.assertEqual(timedelta(minutes=30), datetime.fromisoformat(completed["reward"]["cooldownUntil"])
                          - datetime.fromisoformat(completed["completedAt"]))
         self.assertEqual("FIRE", completed["reward"]["monster"]["element"])
         self.assertIn("COLLECTION_SUCCESS", [grant["type"] for grant in completed["reward"]["grants"]])
@@ -323,6 +323,7 @@ class SessionAndAdminApiTest(TestCase):
         self.assertEqual("basis-first", detail["temperatureBasisVersion"])
         self.assertEqual(["upload-1"], detail["observedEventRefs"][0]["clientUploadIds"])
         self.assertEqual(completed["reward"], detail["reward"])
+        self.assertEqual(completed["reward"]["cooldownUntil"], detail["cooldownUntil"])
 
 
     def test_map_registry_and_admin_keep_cached_data_but_require_access_approval(self):
