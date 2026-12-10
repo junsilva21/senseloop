@@ -1,9 +1,10 @@
-"""Render persisted quality reasons and their audit trail; no research calls or writes."""
+"""Render stored Research quality and read-only field BLE replay."""
 
 from html import escape
 
 from admin_measurement_history import ERROR_NAMES, local_time
 from sensor_analysis.quality import RULE_VERSION
+from sensor_analysis.ble_quality import BLE_INPUT_RULE_VERSION
 
 METRICS = {
     "TEMP": "온도", "CO2": "CO₂", "ECO2": "eCO₂",
@@ -17,14 +18,18 @@ REASONS = {
 NEEDS = {"MEDIUM": "중간", "HIGH": "높음"}
 
 
+def mode_label(mode):
+    return "현장 BLE" if mode == "ble" else mode.title()
+
+
 def reason_label(scope, code):
-    return f"{scope.mode.title()} · {METRICS.get(scope.metric, scope.metric)} · {REASONS.get(code, code)}"
+    return f"{mode_label(scope.mode)} · {METRICS.get(scope.metric, scope.metric)} · {REASONS.get(code, code)}"
 
 
 def sensor_quality_reasons(checkpoints, sensor):
     return tuple(
         (scope, reason)
-        for mode in ("direct", "mobile")
+        for mode in ("direct", "mobile", "ble")
         if (stored := checkpoints.get((sensor, mode))) is not None
         for scope, snapshot in stored.report.snapshots.items()
         for reason in snapshot.reasons
@@ -32,44 +37,49 @@ def sensor_quality_reasons(checkpoints, sensor):
 
 
 def quality_missing_inputs(checkpoints, sensor):
-    # The four remaining analysis/operation areas must not become NORMAL
-    # simply because no Research quality reason is currently active.
-    missing = ["현장 BLE 측정값 품질 평가 미연동(온도·가스)"]
-    for mode in ("direct", "mobile"):
+    # Known-problem operation settings are still a separate unfinished input.
+    missing = ["알려진 문제 운영 설정 미연동"]
+    for mode in ("direct", "mobile", "ble"):
         stored = checkpoints.get((sensor, mode))
         if stored is None:
-            missing.append(f"{mode.title()} 품질 근거 부족")
+            missing.append(f"{mode_label(mode)} 품질 근거 부족")
             continue
         if stored.bootstrap_incomplete:
-            missing.append(f"{mode.title()} 기존 품질 이력 일부 확보 불가")
+            missing.append(f"{mode_label(mode)} 기존 품질 이력 일부 확보 불가")
         if not stored.report.snapshots:
-            missing.append(f"{mode.title()} 품질 근거 부족")
+            missing.append(f"{mode_label(mode)} 품질 근거 부족")
             continue
         snapshots = stored.report.snapshots
         if not any(scope.metric == "TEMP" and snap.latest
                    for scope, snap in snapshots.items()):
-            missing.append(f"{mode.title()} 온도 근거 부족")
+            missing.append(f"{mode_label(mode)} 온도 근거 부족")
         if not any(scope.metric in ("CO2", "ECO2") and snap.latest
                    for scope, snap in snapshots.items()):
-            missing.append(f"{mode.title()} 가스 종류 또는 측정 근거 미확인")
+            missing.append(f"{mode_label(mode)} 가스 종류 또는 측정 근거 미확인")
     return missing
 
 
-def _evidence_html(evidence):
+def _evidence_html(evidence, references=None):
+    references = references or {}
     pieces = []
     for item in evidence[-3:]:
         errors = ", ".join(ERROR_NAMES.get(code, code) for code in item.errors)
-        description = errors or ("동일 시각 값 충돌" if item.ambiguous else "유효")
+        description = ("동일 시각 값 충돌" + (f" · {errors}" if errors else "")
+                       if item.ambiguous else errors or "유효")
         if item.value is not None:
             description = f"{item.value} · {description}"
         refs = ", ".join(item.fingerprints)
         short_refs = ", ".join(fp[:10] for fp in item.fingerprints[:3])
+        sources = ["/".join(references[fp]) for fp in item.fingerprints if fp in references]
+        if sources:
+            refs = ", ".join(sources) + " · " + refs
+            short_refs = ", ".join(sources[:3])
         pieces.append(
             f'<small>{escape(local_time(item.measured_at))} · {escape(description)} '
             f'<code title="{escape(refs, quote=True)}">{escape(short_refs)}</code></small>'
         )
     if len(evidence) > 3:
-        pieces.append(f"<small>외 {len(evidence)-3}건 (전체 근거는 DB 보존)</small>")
+        pieces.append(f"<small>외 {len(evidence)-3}건 (전체 근거는 원본 조회)</small>")
     return "".join(pieces) or "—"
 
 
@@ -78,17 +88,19 @@ def _table(headings, rows):
     return f'<div class="table-wrap"><table><thead><tr>{columns}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
 
 
-def render_quality_detail(sensor, checkpoints, events):
+def render_quality_detail(sensor, checkpoints, events, *, ble_references=None):
     parts = [
         '<section class="detail measurement-history" aria-labelledby="quality-title">',
         '<h2 id="quality-title">측정 품질 판정 및 이력</h2>',
-        '<p class="muted">완료된 Research history 수집 구간에 한해 갱신합니다. '
-        '미완료·무수신·시간 경과만으로 기존 오류를 해제하지 않습니다.</p>',
+        '<p class="muted">Research는 완료된 history 구간, 현장 BLE는 서버 저장된 ACTIVE 적격 관측을 사용합니다. '
+        '미완료·무수신·시간 경과만으로 기존 오류를 해제하지 않습니다. '
+        '현장 BLE 이력은 보존된 관측 원본의 실제 관측 시각순 재생 결과입니다.</p>',
         '<dl>',
     ]
-    for mode in ("direct", "mobile"):
+    for mode in ("direct", "mobile", "ble"):
         stored = checkpoints.get((sensor, mode))
-        label = f"{mode.title()} 마지막 완료창 판정 (KST)"
+        label = ("현장 BLE 마지막 신규 품질 근거 관측 (KST)" if mode == "ble"
+                 else f"{mode.title()} 마지막 완료창 판정 (KST)")
         if stored is None:
             detail = "품질 판정 이력 미확인"
         else:
@@ -98,7 +110,23 @@ def render_quality_detail(sensor, checkpoints, events):
             if stored.bootstrap_incomplete:
                 detail += " · 기존 이력 일부 확보 불가"
         parts.append(f"<dt>{escape(label)}</dt><dd>{escape(detail)}</dd>")
-    parts.extend([f"<dt>품질 규칙</dt><dd>{escape(RULE_VERSION)}</dd>", "</dl>"])
+    parts.extend([f"<dt>품질 규칙</dt><dd>{escape(RULE_VERSION)}</dd>",
+                  f"<dt>현장 BLE 전처리 규칙</dt><dd>{escape(BLE_INPUT_RULE_VERSION)}</dd>", "</dl>"])
+
+    ble = checkpoints.get((sensor, "ble"))
+    latest_rows = []
+    if ble is not None:
+        for scope, snapshot in ble.report.snapshots.items():
+            if scope.metric == "TIMESTAMP" or not snapshot.latest:
+                continue
+            latest_rows.append(
+                f'<tr><td>{escape(METRICS.get(scope.metric, scope.metric))}</td>'
+                f'<td>{len(snapshot.latest)}</td>'
+                f'<td>{_evidence_html(snapshot.latest, ble_references)}</td></tr>'
+            )
+    parts.append("<h3>현장 BLE 최근 독립 측정 (항목별 최대 3건)</h3>")
+    parts.append(_table(("항목", "독립 건수", "측정 (KST) · 값 / 유효성 · 사건 ID"), latest_rows)
+                 if latest_rows else '<p class="muted">유효 시각이 확인된 현장 측정 근거 없음</p>')
 
     active = []
     for scope, reason in sensor_quality_reasons(checkpoints, sensor):
@@ -107,7 +135,7 @@ def render_quality_detail(sensor, checkpoints, events):
             f'<td>{escape(NEEDS.get(reason.need_level, reason.need_level))}</td>'
             f'<td>{escape(local_time(reason.activated_at))}</td>'
             f'<td>{escape(local_time(reason.confirmed_at))}</td>'
-            f'<td>{_evidence_html(reason.evidence)}</td></tr>'
+            f'<td>{_evidence_html(reason.evidence, ble_references)}</td></tr>'
         )
     parts.append("<h3>활성 측정 품질 사유</h3>")
     parts.append(_table(("사유", "필요도", "최초 활성 (KST)", "최근 확인 (KST)", "근거 측정 (KST) · ID"), active)
@@ -118,7 +146,7 @@ def render_quality_detail(sensor, checkpoints, events):
         history.append(
             f'<tr><td>{escape(reason_label(event.scope, event.code))}</td>'
             f'<td>{escape(action)}</td><td>{escape(local_time(event.at))}</td>'
-            f'<td>{_evidence_html(event.evidence)}</td><td>{escape(version)}</td></tr>'
+            f'<td>{_evidence_html(event.evidence, ble_references)}</td><td>{escape(version)}</td></tr>'
         )
     parts.append("<h3>최근 품질 상태 변경 이력 (최대 20건)</h3>")
     parts.append(_table(("사유", "변경", "판정 시각 (KST)", "근거 측정 (KST) · ID", "규칙"), history)

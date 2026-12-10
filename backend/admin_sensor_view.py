@@ -19,7 +19,7 @@ from admin_measurement_history import render_measurement_history
 from admin_quality_view import (
     quality_missing_inputs, reason_label, render_quality_detail, sensor_quality_reasons,
 )
-from measurement_quality_store import read_quality_checkpoints, read_recent_quality_transitions
+from measurement_quality_store import StoredQuality, read_quality_checkpoints, read_recent_quality_transitions
 from direct_history_pipeline import KST
 from sensor_measurement_history import read_direct_measurement_history, read_measurement_history
 from sensor_analysis.history import canonical_sensor
@@ -128,6 +128,17 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
             fields = read_field_evidence(db, as_of=now)
             quality = read_quality_checkpoints(db, as_of=now)
             quality_events = read_recent_quality_transitions(db, selected, as_of=now) if selected else ()
+            # BLE is reconstructed from immutable, qualified observation rows.
+            for sensor_id, field in fields.items():
+                if field.ble_quality is not None:
+                    quality[(sensor_id, "ble")] = StoredQuality(field.ble_quality.report, False)
+            selected_ble = fields[selected].ble_quality if selected else None
+            if selected_ble is not None:
+                report = selected_ble.report
+                ble_events = tuple((event, report.rule_version) for event in reversed(report.transitions))
+                quality_events = tuple(sorted(
+                    (*quality_events, *ble_events), key=lambda entry: entry[0].at, reverse=True
+                )[:20])
             missions = recent_missions(db, selected) if selected else ""
             history = read_direct_measurement_history(db, selected, as_of=now) if selected else None
             mobile_history = (
@@ -184,7 +195,10 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                     f"<dt>마지막 미션 최종 완료 (사건 B)</dt><dd>{last_completed} · {gap}</dd>"
                     f"<dt>분석 규칙</dt><dd>{ANALYSIS_RULE_VERSION}</dd>"
                     f"</dl></section>"
-                    + render_quality_detail(sensor_id, quality, quality_events)
+                    + render_quality_detail(
+                        sensor_id, quality, quality_events,
+                        ble_references=field.ble_quality.references if field.ble_quality else None,
+                    )
                 )
             if need not in ("ALL", level or "UNKNOWN"):
                 continue
