@@ -167,7 +167,6 @@ def record_table(history: MeasurementHistory) -> str:
         time_status = ", ".join(error_label(error) for error in item.input_errors) or "유효"
         rows.append(
             f"<tr><td>{local_time(item.measured_at)}<small>{time_status}</small></td>"
-            f"<td>{local_time(item.evaluated_at)}</td>"
             f"<td>{field_text(item.temperature)} °C<small>{error_label(item.temperature.error) if item.temperature.error else '정상 범위'}</small></td>"
             f"<td>{field_text(item.gas)} ppm<small>{escape(GAS_NAMES.get(item.gas_kind, '가스 종류 미확정'))}"
             f" · {error_label(item.gas.error) if item.gas.error else '정상 범위'}</small></td></tr>"
@@ -176,7 +175,7 @@ def record_table(history: MeasurementHistory) -> str:
         f'<p class="history-warnings">{warnings or "저장된 입력·항목 오류 없음"}</p>'
         '<p class="muted">최근 20개 고유 원본 기록 · 시각 오류가 있는 행은 항목이 정상 범위여도 그래프에서 제외됩니다.</p>'
         '<div class="table-wrap"><table class="measurement-table">'
-        '<thead><tr><th scope="col">측정 시각 (KST)</th><th scope="col">전처리 판정 시각</th>'
+        '<thead><tr><th scope="col">측정 시각 (KST)</th>'
         '<th scope="col">온도</th><th scope="col">가스</th></tr></thead>'
         f'<tbody>{"".join(rows)}</tbody></table></div>'
     )

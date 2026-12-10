@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR, localcontext
 from hashlib import sha256
 import json
 import re
@@ -13,7 +13,7 @@ from typing import Iterable, Mapping
 SENSORS = tuple(f"sensor {number:02d}" for number in range(1, 35))
 OPENSRC = dict(zip(("opensrc1", "opensrc2", "opensrc3", "opensrc4", "opensrc5"),
                    ("sensor 07", "sensor 15", "sensor 31", "sensor 32", "sensor 33")))
-RULE_VERSION = "history-input-2026-11-24"
+RULE_VERSION = "history-input-2026-12-10"
 UTC = timezone.utc
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -74,14 +74,19 @@ def measurement_time(raw: object, evaluated_at: datetime) -> tuple[datetime | No
     seconds = number(raw)
     if seconds is None:
         return None, "INVALID_TIMESTAMP"
-    # datetime의 마이크로초보다 세밀한 입력은 반올림해 경계 판정을 바꾸지 않는다.
+    # Research API의 Unix 초는 마이크로초보다 정밀할 수 있다. 원본은 그대로
+    # 저장하고 datetime 표현만 마이크로초 단위로 내림한다 (초 경계 초과 방지).
     if not -62135596800 <= seconds < 253402300800:
         return None, "INVALID_TIMESTAMP"
-    micros = seconds * 1_000_000
-    if micros != micros.to_integral_value():
-        return None, "INVALID_TIMESTAMP"
-    at = EPOCH + timedelta(microseconds=int(micros))
-    return at, "FUTURE_TIMESTAMP" if at - evaluated_at > timedelta(seconds=30) else None
+    # 미래 30초 경계는 정규화 *전* 원본 Decimal로 비교한다.
+    delta = evaluated_at.astimezone(UTC) - EPOCH
+    with localcontext() as ctx:
+        ctx.prec = 40
+        future_limit = (Decimal(delta.days * 86400 + delta.seconds + 30)
+                        + Decimal(delta.microseconds).scaleb(-6))
+        normalized = seconds.quantize(Decimal("0.000001"), rounding=ROUND_FLOOR)
+        at = EPOCH + timedelta(microseconds=int(normalized * 1_000_000))
+    return at, "FUTURE_TIMESTAMP" if seconds > future_limit else None
 
 
 @dataclass(frozen=True)
