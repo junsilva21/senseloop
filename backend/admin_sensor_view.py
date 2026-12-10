@@ -38,6 +38,7 @@ REASON_NAMES = {
     "DIRECT_STALE": "Direct 장시간 미갱신 · 1시간 이상",
     "BLE_NO_OBSERVATION_SINGLE": "적격 BLE 미수신",
     "BLE_NO_OBSERVATION_REPEATED": "독립 반복 BLE 미수신",
+    "BLE_DATA_STALE": "BLE 측정 노후 · 관측 당시 1시간 이상",
     "HISTORY_NOT_CHECKED": "아직 수집 확인 이력 없음",
     "HISTORY_CONNECTION_FAILED": "연구실 연결 실패",
     "HISTORY_SYNC_DELAYED": "자료 확인 지연",
@@ -141,11 +142,13 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
             missing = quality_missing_inputs(quality, sensor_id)
             if not status.latest_available or status.last_direct_at is None:
                 missing.append("최신 Direct 자료")
+            if field.ble_measurement is None:
+                missing.append("현장 BLE 측정 시각 근거 부족")
             state, level = summarize_confirmed_reasons(
                 status, field, missing_inputs=tuple(missing),
                 quality_reasons=tuple(reason for _, reason in quality_reasons),
             )
-            labels = [display_reason(reason) for reason in (status.reason, field.ble_reason) if reason]
+            labels = [display_reason(reason) for reason in (status.reason, field.ble_reason, field.ble_data_reason) if reason]
             labels += [escape(reason_label(scope, reason.code)) for scope, reason in quality_reasons]
             reasons = " / ".join(labels) or "확인된 활성 사유 없음"
             direct_sync = (
@@ -156,6 +159,19 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
             last_completed = display_time(field.last_completed_at, "완료 이력 없음")
             if selected == sensor_id:
                 gap = "이력 없음" if field.field_gap_ms is None else f"{field.field_gap_ms // 3_600_000}시간 경과"
+                ble = field.ble_measurement
+                if ble is None:
+                    ble_detail = "<dt>최근 BLE 측정 시각(시각 검증)</dt><dd>미확인</dd>"
+                else:
+                    age = f"{ble.age.total_seconds():.6f}".rstrip("0").rstrip(".")
+                    ble_detail = (
+                        f"<dt>최근 BLE 측정 시각(시각 검증) (KST)</dt><dd>{display_time(ble.measured_at)}</dd>"
+                        f"<dt>해당 측정 관측 시각 (KST)</dt><dd>{display_time(ble.observed_at)}</dd>"
+                        f"<dt>관측 당시 측정 경과</dt><dd>{age}초 · "
+                        f"{'노후 · 새 측정 확보 필요' if ble.reason else '노후 기준 미충족'}</dd>"
+                        f"<dt>현장 측정 근거</dt><dd>{escape(ble.session_id)} / {escape(ble.event_id)}"
+                        f" · {escape(ble.packet_type)}</dd>"
+                    )
                 selected_detail = (
                     f'<section class="detail" aria-labelledby="detail-title">'
                     f'<h2 id="detail-title">{sensor_id} 판정 근거</h2><dl>'
@@ -164,6 +180,7 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                     f"<dt>마지막 Direct 수집 완료</dt><dd>{display_time(status.checked_at)}</dd>"
                     f"<dt>최신 Direct 수집 실패</dt><dd>{display_time(status.failed_at, '기록 없음')}</dd>"
                     f"<dt>최근 적격 BLE 관측 (사건 A)</dt><dd>{display_time(field.last_ble_observed_at)}</dd>"
+                    f"{ble_detail}"
                     f"<dt>마지막 미션 최종 완료 (사건 B)</dt><dd>{last_completed} · {gap}</dd>"
                     f"<dt>분석 규칙</dt><dd>{ANALYSIS_RULE_VERSION}</dd>"
                     f"</dl></section>"

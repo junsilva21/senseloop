@@ -1,5 +1,6 @@
 """Read persisted sensor analysis and field evidence without external API calls."""
 
+import json
 import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
@@ -8,6 +9,9 @@ from datetime import datetime, timedelta
 from direct_history_pipeline import saved_result, utc
 from direct_status import DirectReason
 from sensor_analysis.history import SENSORS, canonical_sensor
+from sensor_analysis.ble_timestamp import (
+    BleMeasurementTime, aware_timestamp, latest_evidence, measurement_time_evidence,
+)
 from sensor_analysis.quality import QualityReason
 
 ANALYSIS_RULE_VERSION = "v2026-11-22"
@@ -127,6 +131,11 @@ class FieldEvidence:
     field_gap_ms: int | None
     no_completion_history: bool
     ble_reason: str | None
+    ble_measurement: BleMeasurementTime | None = None
+
+    @property
+    def ble_data_reason(self) -> str | None:
+        return self.ble_measurement.reason if self.ble_measurement else None
 
 
 def negative_reason(records, after: datetime | None) -> str | None:
@@ -158,6 +167,7 @@ def read_field_evidence(
     as_of = utc(as_of)
     completed: dict[str, datetime] = {}
     observed: dict[str, datetime] = {}
+    ble_measurements: dict[str, BleMeasurementTime] = {}
     negatives = defaultdict(list)
     placeholders = ", ".join("?" for _ in ids)
     if has_table(db, "attempts"):
@@ -190,8 +200,9 @@ def read_field_evidence(
                 negatives[sensor].append((user, performed_at, confirmed_at))
 
         if has_table(db, "observations"):
-            for sensor, stamp in db.execute(
-                f"""SELECT a.sensor_id, json_extract(o.payload, '$.observedAt')
+            for sensor, session, payload, binding in db.execute(
+                f"""SELECT a.sensor_id, a.session_id, o.payload,
+                           json_extract(a.snapshot, '$.sensorBinding')
                     FROM observations o JOIN attempts a ON a.session_id=o.session_id
                     WHERE a.sensor_id IN ({placeholders})
                       AND o.qualification='ACTIVE_QUALIFIED' AND o.reason IS NULL
@@ -200,10 +211,20 @@ def read_field_evidence(
                       AND json_extract(o.payload, '$.targetObserved')=1""",
                 ids,
             ):
-                observed_at = utc(datetime.fromisoformat(stamp))
+                event = json.loads(payload)
+                observed_at = aware_timestamp(event.get("observedAt"))
+                if observed_at is None or observed_at > as_of:
+                    continue
                 latest = observed.get(sensor)
-                if observed_at <= as_of and (latest is None or observed_at > latest):
+                if latest is None or observed_at > latest:
                     observed[sensor] = observed_at
+                # A parsed/valid measurement is separate from target presence:
+                # invalid timestamp or packet never cancels actual observation.
+                evidence = measurement_time_evidence(
+                    event, json.loads(binding) if binding is not None else None, session,
+                )
+                if evidence is not None:
+                    ble_measurements[sensor] = latest_evidence(ble_measurements.get(sensor), evidence)
 
     return {
         sensor: FieldEvidence(
@@ -212,6 +233,7 @@ def read_field_evidence(
             if sensor in completed else None,
             sensor not in completed,
             negative_reason(negatives[sensor], observed.get(sensor)),
+            ble_measurements.get(sensor),
         )
         for sensor in ids
     }
@@ -228,6 +250,7 @@ def summarize_confirmed_reasons(
     if direct.reason == DirectReason.STALE:
         return "CAUTION", "HIGH"
     if (direct.reason == DirectReason.DELAYED or field.ble_reason == "BLE_NO_OBSERVATION_SINGLE"
+            or field.ble_data_reason == "BLE_DATA_STALE"
             or any(reason.state == "CAUTION" for reason in quality_reasons)):
         return "CAUTION", "MEDIUM"
     if missing_inputs:
