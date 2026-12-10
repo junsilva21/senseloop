@@ -133,8 +133,11 @@ def latest_contiguous_measurement(db, sensor, window_key, checked_at):
 def completed_result(db, sensor, window_key, measured_at, checked_at, previous_reason):
     if measured_at is None:
         measured_at = latest_contiguous_measurement(db, sensor, window_key, checked_at)
+    _, _, _, end = json.loads(window_key)
+    # Only the interval ending at end is verified. Request and storage latency
+    # after that boundary does not provide evidence of a sensor gap.
     status = evaluate_direct(
-        evaluated_at=checked_at, last_direct_at=measured_at,
+        evaluated_at=datetime.fromisoformat(end), last_direct_at=measured_at,
         latest_available=True, previous_reason=previous_reason,
     )
     return DirectHistoryResult(sensor, True, status, checked_at, measured_at)
