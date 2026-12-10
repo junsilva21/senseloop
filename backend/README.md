@@ -53,3 +53,15 @@ py -m direct_sync_worker --db ".\senseloop_dev.sqlite3" --include-mobile
 품질 상태는 완료된 수집창에 대해서만 갱신되며, 실패나 부분 수집만으로 해제되지 않습니다.
 상세 규칙·기존 데이터 복원·품질 테이블 보존 조건은
 [sensor_analysis/QUALITY.md](sensor_analysis/QUALITY.md)를 참고하세요.
+
+## OCI 배포: 연구실 수집 워커 연결
+
+운영 서버의 API/관리자와 수집 워커는 **같은 SQLite 파일**을 사용해야 합니다.
+팀에서 지정한 운영 경로는 `/home/opc/senseloop-data/senseloop.sqlite3`입니다.
+기존 API 서버 또는 Android 설정을 변경하지 않고 별도 수집 서비스를 실행합니다.
+
+배포 담당자와 최신 main 배포 여부, 실행 계정/권한, 실제 backend 절대 경로와
+Python 실행 파일, 기존 DB 백업, 동일 Research 키의 다른 워커 종료 여부를 확인하세요.
+관리자 웹에 목록이 보이는 것만으로 SQLite 파일 및 수집 연결이 확인된 것은 아닙니다.
+
+상세 절차와 systemd 예시는 [OCI 수집 워커 배포 가이드](deploy/README.md)를 참고하세요.

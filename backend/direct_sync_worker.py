@@ -13,6 +13,10 @@ from typing import Callable
 from direct_history_batch import collect_direct_batch
 from direct_history_pipeline import KST, utc
 from history_client import HistoryClient
+from history_database import (
+    ExistingHistoryDatabase, HistoryDatabase, HistoryDatabaseUnavailable,
+    connect_history_database,
+)
 from mobile_history_pipeline import collect_mobile_batch
 
 UTC = timezone.utc
@@ -20,7 +24,7 @@ EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def run_mode_cycle(
-    db_path: Path,
+    db_path: HistoryDatabase,
     client: HistoryClient,
     interval: timedelta,
     *,
@@ -34,7 +38,7 @@ def run_mode_cycle(
     now = utc(clock())
     boundary = EPOCH + ((now - EPOCH) // interval) * interval
     table = {"direct": "direct_sync_jobs", "mobile": "mobile_sync_jobs"}[mode]
-    with closing(sqlite3.connect(db_path)) as db:
+    with closing(connect_history_database(db_path)) as db:
         db.execute(f"""
             CREATE TABLE IF NOT EXISTS {table} (
                 end_at TEXT PRIMARY KEY,
@@ -89,6 +93,9 @@ def run_mode_cycle(
             summaries.append({
                 "start": start_at, "end": end_at, "complete": batch.complete,
                 "failedSensors": [result.sensor for result in batch.results if not result.complete],
+                "failureReasons": {
+                    result.sensor: result.error for result in batch.results if not result.complete
+                },
                 "deferredSensors": batch.deferred_sensors,
                 "retryAt": batch.retry_at.isoformat() if batch.retry_at else None,
             })
@@ -98,7 +105,7 @@ def run_mode_cycle(
 
 
 def run_cycle(
-    db_path: Path,
+    db_path: HistoryDatabase,
     client: HistoryClient,
     interval: timedelta,
     *,
@@ -110,7 +117,7 @@ def run_cycle(
 
 
 def run_sync_cycle(
-    db_path: Path,
+    db_path: HistoryDatabase,
     client: HistoryClient,
     interval: timedelta,
     *,
@@ -126,9 +133,26 @@ def run_sync_cycle(
     return reports + [{"mode": "mobile", **row} for row in mobile_reports]
 
 
+def require_existing_database(path: Path) -> ExistingHistoryDatabase:
+    """Validate the existing DB and retain its no-create policy for the worker."""
+    target = ExistingHistoryDatabase(path.absolute())
+    try:
+        with closing(connect_history_database(target)) as db:
+            db.execute("PRAGMA schema_version").fetchone()
+    except sqlite3.Error as exc:
+        raise HistoryDatabaseUnavailable(
+            "Cannot open the existing SQLite database; check path and permissions."
+        ) from exc
+    return target
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, required=True)
+    parser.add_argument(
+        "--require-existing-db", action="store_true",
+        help="Deployment guard: refuse to create a new database at an incorrect path.",
+    )
     parser.add_argument("--interval-seconds", type=int, default=300)
     parser.add_argument("--once", action="store_true")
     parser.add_argument(
@@ -143,12 +167,22 @@ def main() -> int:
     if not base_url or not api_key:
         parser.error("Set RESEARCH_BASE_URL and RESEARCH_API_KEY before collecting history.")
 
+    db_path: HistoryDatabase = args.db
+    if args.require_existing_db:
+        try:
+            db_path = require_existing_database(args.db)
+        except HistoryDatabaseUnavailable as exc:
+            parser.error(str(exc))
+
     client = HistoryClient(base_url, api_key)
     interval = timedelta(seconds=args.interval_seconds)
     cycle = run_sync_cycle if args.include_mobile else run_cycle
     while True:
         started = monotonic()
-        summaries = cycle(args.db, client, interval)
+        try:
+            summaries = cycle(db_path, client, interval)
+        except HistoryDatabaseUnavailable as exc:
+            parser.error(str(exc))
         for report in summaries:
             print(json.dumps(report, ensure_ascii=False), flush=True)
         if args.once:

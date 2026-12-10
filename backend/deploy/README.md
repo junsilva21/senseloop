@@ -1,0 +1,106 @@
+# OCI 연구실 수집 워커 배포
+
+이 문서는 배포 권한이 있는 담당자가 서버에서 실행하는 운영 가이드다.
+Windows 개발 PC에서 아래 Linux 명령을 실행하는 것이 아니다.
+
+## 1. 배포 전 확인
+
+- 최신 main의 backend 코드와 Python 3.11 이상 환경을 서버에 배포한다.
+  기존 API 서비스 코드/배포 방식은 Backend 담당자와 합의한다.
+- 기존 API 서비스의 `SENSELOOP_DB`가
+  `/home/opc/senseloop-data/senseloop.sqlite3`를 가리키는지 확인한다.
+  환경변수 전체를 PR/로그/채팅에 복사하지 않는다.
+- DB와 부모 디렉터리에 API 및 워커 실행 계정의 필요한 접근 권한이 있는지 확인한다.
+  서로 다른 실행 계정이라면 배포 담당자가 공유 권한을 검토한다.
+- DB는 배포 담당자가 SQLite 온라인 백업 방식으로 백업한다.
+  DB 파일이 없다면 경로와 API DB 초기화 상태를 확인한다. 임의로 빈 DB를 만들지 않는다.
+- 실제 연구실 API 주소, 승인된 API 키 및 OCI에서 연구실 API로 접근 가능한지 확인한다.
+  Research API는 SenseLoop 공개 서버 주소/관리자 계정과 별개다.
+- 동일 API 키를 사용하는 워커는 모든 서버와 개발 PC를 통틀어 하나만 실행한다.
+  기존 워커가 완전히 종료된 뒤에만 새 워커 또는 일회성 수집을 실행한다.
+
+## 2. 비밀값 설정
+
+서버에서 배포 담당자가 `/etc/senseloop/research-worker.env`를 생성한다.
+service 관리자만 읽을 수 있도록 root 소유 및 0600 권한으로 유지한다.
+
+```bash
+sudo install -d -m 0750 /etc/senseloop
+sudoedit /etc/senseloop/research-worker.env
+sudo chown root:root /etc/senseloop/research-worker.env
+sudo chmod 600 /etc/senseloop/research-worker.env
+```
+
+파일 내용의 형식(실제 값은 승인된 별도 경로로 전달):
+
+```ini
+RESEARCH_BASE_URL=<연구실 API의 실제 기본 URL>
+RESEARCH_API_KEY=<승인된 연구실 API 키>
+```
+
+`RESEARCH_BASE_URL`에는 `/sensor/api/history`를 붙이지 않는다.
+키를 명령 인자, Git, README, PR 또는 일반 로그에 기록하지 않는다.
+API 주소와 전송 방식은 연구실의 승인된 운영 설정을 확인한다.
+
+## 3. 독립 systemd 서비스 등록
+
+`senseloop-research-worker.service.example`을 참고해 두 절대 경로와
+실행 계정(`opc` 예시)을 실제 배포 구성에 맞춘다.
+DB 경로는 기존 API 서비스와 반드시 일치시킨다.
+
+배포 담당자가 예시 파일을 `/etc/systemd/system/senseloop-research-worker.service`
+위치에 복사하고 수정한 후 아래를 실행한다.
+
+```bash
+sudo systemd-analyze verify /etc/systemd/system/senseloop-research-worker.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now senseloop-research-worker
+sudo systemctl status senseloop-research-worker --no-pager
+sudo journalctl -u senseloop-research-worker -n 50 --no-pager
+```
+
+기본은 Direct만 수집한다. 일회성 수집은 기존 서비스가 완전히 종료된 상태에서
+같은 DB, 같은 Research 환경변수, 같은 Python으로 `--once`를 붙여 실행한다.
+초기에 최근 24시간과 전날 KST의 추가 필요 구간을 수집한다.
+5분은 증분 작업 목표이며 34대 수집이 5분 안에 완료된다고 보장하지 않는다.
+
+`--require-existing-db`는 경로 오류로 새 DB를 만드는 실수를 방지한다.
+시작 시 기존 파일의 열기/SQLite 여부를 검사하고, 이후 정기 주기, Direct/Mobile
+수집, 페이지·커서 저장, 실패 기록 및 분석 결과 저장에서 DB를 열 때에도 SQLite
+URI의 `mode=rw`를 적용한다. 실행 중 DB 파일이 사라져 다시 열 수 없으면
+새 파일을 생성하지 않고 워커가 종료되며 오류는 journalctl에서 확인할 수 있다.
+systemd는 현재 설정상 60초 뒤 재시작을 시도하므로, 경로/권한을 바로잡기 전에는
+서비스를 중지하고 원인을 확인한다. API의 DB 설정과 같은 파일임을 자동 보장하거나
+모든 권한/중복 워커 여부를 확인하는 기능은 아니다. DB 이동·교체 중에는
+API와 워커를 안전하게 정지하는 등 배포 담당자와 작업을 조율한다.
+
+## 4. 운영 검증
+
+- API 담당자가 공개 `/health`에서 정상 응답을 확인한다.
+- 워커 로그의 `complete`, `failedSensors`, `failureReasons`,
+  `deferredSensors`, `retryAt`을 확인한다. HTTP 429/503이면 저장된
+  재시도 시각과 커서를 유지한다. 중복 실행으로 재시도를 강제하지 않는다.
+- 관리자 웹에 로그인하여 최근 Direct 측정 시각(KST)이 실제로 채워지고
+  센서 상세의 최근 성공 시각과 그래프가 표시되는지 확인한다.
+  조회 완료와 유효 측정 없음은 별개이며 34대 모두에 유효값을 보장하지 않는다.
+- 이후 Backend와 합의한 시점에 같은 워커의 ExecStart에 `--include-mobile`을
+  추가하고 daemon-reload 및 restart한다. 별도의 Mobile 워커는 만들지 않는다.
+- 등록 서비스의 자동 시작 여부는 `systemctl is-enabled senseloop-research-worker`로
+  확인한다. 실제 재부팅 시험은 서비스 담당자와 시간을 합의한 후 진행한다.
+
+## 5. 장애 확인
+
+| 로그/화면 | 확인할 사항 |
+|---|---|
+| Existing SQLite database required | API DB 경로와 실제 파일 존재 여부 |
+| Cannot open the existing SQLite database | SQLite 파일 및 접근 권한 |
+| HTTP 401/403 | 연구실 API 주소/키/접근 허용 여부 |
+| HTTP 429/503 | 재시도 시각과 중복 워커 유무 |
+| HISTORY_CONNECTION_FAILED | OCI에서 연구실 서버까지 네트워크 연결 |
+| INVALID_HISTORY_RESPONSE | 실제 연구실 응답과 API 명세 |
+| 수집 완료인데 관리자에 값이 없음 | 서버·워커 DB 경로 일치, 유효 측정 유무, 최신 코드 |
+
+문제가 있으면 수집 서비스만 중지한다:
+`sudo systemctl stop senseloop-research-worker`.
+자동 재시작까지 중지하려면 배포 담당자가 `sudo systemctl disable --now senseloop-research-worker`를 사용한다.
+DB 삭제나 초기화, API 서비스 중단으로 해결하지 않는다.

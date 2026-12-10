@@ -1,19 +1,20 @@
 import json
 import sqlite3
 from contextlib import closing
-from pathlib import Path
 from typing import Callable
+
+from history_database import HistoryDatabase, connect_history_database
 
 
 def sync_next_page(
-    db_path: str | Path,
+    db_path: HistoryDatabase,
     window_key: str,
     fetch_page: Callable[[str | None], dict],
     *,
     store_assessments: Callable[[sqlite3.Connection, int, list[dict]], None] | None = None,
 ) -> str | None:
     """한 페이지를 저장하고 다음 커서를 반환한다. None이면 수집 완료다."""
-    with closing(sqlite3.connect(db_path)) as db:
+    with closing(connect_history_database(db_path)) as db:
         db.execute("""
             CREATE TABLE IF NOT EXISTS history_sync_pages (
                 window_key TEXT NOT NULL,

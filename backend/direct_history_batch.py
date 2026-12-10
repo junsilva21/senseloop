@@ -3,7 +3,6 @@
 import argparse
 import json
 import os
-import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -11,6 +10,7 @@ from pathlib import Path
 from typing import Callable, Generic, Iterable, Protocol, TypeVar
 
 from direct_history_pipeline import DirectHistoryResult, collect_direct_window, utc
+from history_database import HistoryDatabase, connect_history_database
 from history_client import HistoryClient
 from sensor_analysis.history import SENSORS, canonical_sensor
 
@@ -55,7 +55,7 @@ class DirectBatchResult(HistoryBatchResult[DirectHistoryResult]):
 
 
 def collect_history_batch(
-    db_path: str | Path,
+    db_path: HistoryDatabase,
     client: HistoryClient,
     *,
     collect_window: Callable[..., WindowResult],
@@ -73,7 +73,7 @@ def collect_history_batch(
     if end > now:
         raise ValueError("History window cannot end in the future.")
 
-    with closing(sqlite3.connect(db_path)) as db:
+    with closing(connect_history_database(db_path)) as db:
         db.execute("""
             CREATE TABLE IF NOT EXISTS direct_history_batch_cooldown (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -107,7 +107,7 @@ def collect_history_batch(
 
 
 def collect_direct_batch(
-    db_path: str | Path,
+    db_path: HistoryDatabase,
     client: HistoryClient,
     *,
     start: datetime,
