@@ -294,7 +294,15 @@ public final class CoreSessionController {
 
     // ---------------------------------------------------------------- 주기 처리
 
-    /** 0.5초 정도마다 부른다. */
+    /**
+     * 다음 tick()까지 기다릴 시간(ms). 보통은 normalDelayMs이고, 300초 한도 직전에는 더 짧다
+     * (FieldSessionEngine.recommendedTickDelayMs). tick을 예약하는 쪽(CoreUiAdapter)이 매번 이 값으로 예약한다.
+     */
+    public long nextTickDelayMs(long normalDelayMs) {
+        return engine == null ? normalDelayMs : engine.recommendedTickDelayMs(normalDelayMs);
+    }
+
+    /** 0.5초 정도마다 부른다. 한도 직전에는 nextTickDelayMs()가 권하는 간격으로 부른다. */
     public void tick() {
         long now = nowMs();
         if (engine != null) {

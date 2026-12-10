@@ -1,0 +1,266 @@
+"""Collect one sensor's Direct history window and evaluate its freshness."""
+
+import json
+import sqlite3
+from contextlib import closing
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+from pathlib import Path
+from typing import Callable
+from urllib.error import HTTPError, URLError
+
+from direct_status import DirectReason, DirectStatus, evaluate_direct
+from history_client import HistoryClient, HistoryRetryLater
+from history_sync import sync_next_page
+from sensor_analysis.history import assess_history, canonical_sensor
+
+
+KST = timezone(timedelta(hours=9))
+
+
+@dataclass(frozen=True)
+class DirectHistoryResult:
+    sensor: str
+    complete: bool
+    status: DirectStatus
+    checked_at: datetime | None
+    last_direct_at: datetime | None
+    error: str | None = None
+    retry_after_seconds: float | None = None
+
+
+def utc(value: datetime) -> datetime:
+    if value.utcoffset() is None:
+        raise ValueError("A timezone is required.")
+    return value.astimezone(timezone.utc)
+
+
+def prepare_storage(db):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS direct_history_windows (
+            window_key TEXT PRIMARY KEY,
+            sensor TEXT NOT NULL,
+            end_at TEXT NOT NULL,
+            last_direct_at TEXT,
+            checked_at TEXT,
+            reason TEXT
+        );
+        CREATE TABLE IF NOT EXISTS direct_history_assessments (
+            fingerprint TEXT PRIMARY KEY,
+            window_key TEXT NOT NULL,
+            page_number INTEGER NOT NULL,
+            row_index INTEGER NOT NULL,
+            sensor TEXT,
+            mode TEXT,
+            measured_at TEXT,
+            evaluated_at TEXT NOT NULL,
+            rule_version TEXT NOT NULL,
+            input_errors TEXT NOT NULL,
+            temperature TEXT NOT NULL,
+            gas TEXT NOT NULL,
+            gas_kind TEXT NOT NULL
+        );
+    """)
+
+
+def first_assessment(db, row, window_key, page_number, row_index, evaluated_at):
+    """Retain the decision made when identical raw data was first ingested."""
+    payload = json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    fingerprint = sha256(payload.encode("utf-8")).hexdigest()
+    saved = db.execute(
+        "SELECT sensor, mode, measured_at, input_errors "
+        "FROM direct_history_assessments WHERE fingerprint = ?",
+        (fingerprint,),
+    ).fetchone()
+    if saved is not None:
+        return saved
+
+    checked = assess_history(row, evaluated_at)
+    measured_at = checked.measured_at.isoformat() if checked.measured_at is not None else None
+    errors = json.dumps(checked.input_errors, ensure_ascii=False)
+    db.execute(
+        """
+        INSERT INTO direct_history_assessments (
+            fingerprint, window_key, page_number, row_index, sensor, mode,
+            measured_at, evaluated_at, rule_version, input_errors, temperature, gas, gas_kind
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            fingerprint, window_key, page_number, row_index, checked.sensor, checked.mode,
+            measured_at, checked.evaluated_at.isoformat(), checked.rule_version, errors,
+            json.dumps(asdict(checked.temperature), default=str, ensure_ascii=False),
+            json.dumps(asdict(checked.gas), default=str, ensure_ascii=False),
+            checked.gas_kind,
+        ),
+    )
+    return checked.sensor, checked.mode, measured_at, errors
+
+
+def saved_result(sensor, row):
+    measured, checked, reason = row
+    measured_at = datetime.fromisoformat(measured) if measured else None
+    checked_at = datetime.fromisoformat(checked)
+    age = max(timedelta(0), checked_at - measured_at) if measured_at is not None else None
+    status = DirectStatus(DirectReason(reason) if reason else None, True, age)
+    return DirectHistoryResult(sensor, True, status, checked_at, measured_at)
+
+
+def collect_direct_window(
+    db_path: str | Path,
+    client: HistoryClient,
+    *,
+    sensor: str,
+    start: datetime,
+    end: datetime,
+    clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+) -> DirectHistoryResult:
+    """Resume a fixed [start, end) window; evaluate only after the final page."""
+    sensor_id = canonical_sensor(sensor)
+    if sensor_id is None:
+        raise ValueError("Unmanaged sensor.")
+    start, end = utc(start), utc(end)
+    if not timedelta(0) < end - start <= timedelta(days=7):
+        raise ValueError("History window must be greater than zero and at most seven days.")
+    if end > utc(clock()):
+        raise ValueError("History window cannot end in the future.")
+    # Older raw-only collection keys remain usable by history_sync.
+    window_key = json.dumps(["direct-analysis-v1", sensor_id, start.isoformat(), end.isoformat()])
+    end_at = end.isoformat()
+
+    with closing(sqlite3.connect(db_path)) as db:
+        prepare_storage(db)
+        with db:
+            db.execute(
+                "INSERT INTO direct_history_windows (window_key, sensor, end_at) "
+                "VALUES (?, ?, ?) ON CONFLICT(window_key) DO NOTHING",
+                (window_key, sensor_id, end_at),
+            )
+        finished = db.execute(
+            "SELECT last_direct_at, checked_at, reason FROM direct_history_windows "
+            "WHERE window_key = ? AND checked_at IS NOT NULL",
+            (window_key,),
+        ).fetchone()
+        if finished is not None:
+            return saved_result(sensor_id, finished)
+        previous = db.execute(
+            "SELECT last_direct_at, checked_at, reason FROM direct_history_windows "
+            "WHERE sensor = ? AND end_at <= ? AND checked_at IS NOT NULL "
+            "ORDER BY end_at DESC, checked_at DESC LIMIT 1",
+            (sensor_id, end_at),
+        ).fetchone()
+
+    previous_result = saved_result(sensor_id, previous) if previous is not None else None
+    previous_reason = previous_result.status.reason if previous_result is not None else None
+
+    def fetch_page(cursor):
+        return client.fetch_page(
+            sensor=sensor_id, mode="direct", cursor=cursor,
+            start=start.astimezone(KST).isoformat(), end=end.astimezone(KST).isoformat(),
+        )
+
+    def store_assessments(db, page_number, rows):
+        evaluated_at = utc(clock())
+        (latest,) = db.execute(
+            "SELECT last_direct_at FROM direct_history_windows WHERE window_key = ?",
+            (window_key,),
+        ).fetchone()
+        last_at = datetime.fromisoformat(latest) if latest else None
+        for row_index, row in enumerate(rows):
+            row_sensor, mode, stamp, errors = first_assessment(
+                db, row, window_key, page_number, row_index, evaluated_at,
+            )
+            if row_sensor != sensor_id or mode != "direct" or not stamp or json.loads(errors):
+                continue
+            measured_at = datetime.fromisoformat(stamp)
+            if start <= measured_at < end and (last_at is None or measured_at > last_at):
+                last_at = measured_at
+        db.execute(
+            "UPDATE direct_history_windows SET last_direct_at = ? WHERE window_key = ?",
+            (last_at.isoformat() if last_at is not None else None, window_key),
+        )
+
+    def unavailable(message: str, retry_after_seconds: float | None = None):
+        status = evaluate_direct(
+            evaluated_at=utc(clock()), last_direct_at=None,
+            latest_available=False, previous_reason=previous_reason,
+        )
+        return DirectHistoryResult(
+            sensor_id, False, status,
+            previous_result.checked_at if previous_result is not None else None,
+            previous_result.last_direct_at if previous_result is not None else None,
+            message, retry_after_seconds,
+        )
+
+    try:
+        while sync_next_page(
+            db_path, window_key, fetch_page, store_assessments=store_assessments,
+        ) is not None:
+            pass
+    except HistoryRetryLater as exc:
+        return unavailable(f"HTTP {exc.status}", exc.delay)
+    except HTTPError as exc:
+        return unavailable(f"HTTP {exc.code}")
+    except (URLError, OSError):
+        return unavailable("HISTORY_CONNECTION_FAILED")
+    except (ValueError, TypeError):
+        return unavailable("INVALID_HISTORY_RESPONSE")
+
+    checked_at = utc(clock())
+    with closing(sqlite3.connect(db_path)) as db, db:
+        (latest,) = db.execute(
+            "SELECT last_direct_at FROM direct_history_windows WHERE window_key = ?",
+            (window_key,),
+        ).fetchone()
+        measured_at = datetime.fromisoformat(latest) if latest else None
+        status = evaluate_direct(
+            evaluated_at=checked_at, last_direct_at=measured_at,
+            latest_available=True, previous_reason=previous_reason,
+        )
+        db.execute(
+            "UPDATE direct_history_windows SET checked_at = ?, reason = ? WHERE window_key = ?",
+            (checked_at.isoformat(), status.reason.value if status.reason is not None else None, window_key),
+        )
+    return DirectHistoryResult(sensor_id, True, status, checked_at, measured_at)
+
+
+def main() -> int:
+    import argparse
+    import os
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sensor", required=True, help='Sensor ID such as "sensor 01"')
+    parser.add_argument("--start", required=True, type=datetime.fromisoformat)
+    parser.add_argument("--end", required=True, type=datetime.fromisoformat)
+    parser.add_argument("--db", required=True, type=Path)
+    args = parser.parse_args()
+    base_url = os.getenv("RESEARCH_BASE_URL")
+    api_key = os.getenv("RESEARCH_API_KEY")
+    if not base_url or not api_key:
+        parser.error("Set RESEARCH_BASE_URL and RESEARCH_API_KEY before collecting history.")
+
+    try:
+        result = collect_direct_window(
+            args.db, HistoryClient(base_url, api_key),
+            sensor=args.sensor, start=args.start, end=args.end,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    print(json.dumps({
+        "sensorId": result.sensor,
+        "complete": result.complete,
+        "latestAvailable": result.status.latest_available,
+        "reason": result.status.reason,
+        "recheckNeed": result.status.recheck_need,
+        "lastDirectMeasuredAt": result.last_direct_at.isoformat() if result.last_direct_at else None,
+        "checkedAt": result.checked_at.isoformat() if result.checked_at else None,
+        "ageSeconds": result.status.age.total_seconds() if result.status.age is not None else None,
+        "error": result.error,
+        "retryAfterSeconds": result.retry_after_seconds,
+    }, ensure_ascii=False))
+    return int(not result.complete)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,8 @@
+{
+  "rows": [
+    {"sensor":"sensor 07","mode":"direct","timestamp":1795489200,"temp":19.5,"co2":560},
+    {"sensor":"opensrc3","mode":"mobile","timestamp":1795489200,"temp":0,"co2":620},
+    {"sensor":"sensor 01","mode":"direct","timestamp":1795489231,"temp":20,"co2":65000}
+  ],
+  "next_cursor": null
+}
