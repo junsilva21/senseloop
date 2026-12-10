@@ -13,11 +13,12 @@ from admin_quality_view import quality_missing_inputs, sensor_quality_reasons
 from measurement_quality_store import StoredQuality, read_quality_checkpoints
 from sensor_analysis.ble_quality import assess_ble_quality
 from history_database import connect_history_database
+from map_read_model import sensor_map_status
 from sensor_analysis.history import SENSORS, history_row_fingerprint
 from sensor_analysis.ble_timestamp import aware_timestamp
 from sensor_measurement_history import compare_latest_measurements, read_measurement_history
 from sensor_operations import (
-    effective_state, prepare_operations, read_operation, reconcile_campaigns, record_sensor_state,
+    effective_state, operation_version, prepare_operations, read_operation, reconcile_campaigns, record_sensor_state,
 )
 from sensor_read_model import (
     ANALYSIS_RULE_VERSION, DirectSnapshot, FieldEvidence, has_table, read_direct_snapshots,
@@ -99,10 +100,14 @@ def analysis_views(db, stamp, sensors):
                 if scope.mode == "ble":
                     recheck.add(key)
             latest = reason.evidence[-1] if reason.evidence else None
+            refs = [ref for item in reason.evidence for ref in item.fingerprints]
+            if scope.mode == "ble" and field.ble_quality is not None:
+                references = field.ble_quality.references
+                refs = ["/".join(references[ref]) if ref in references else ref for ref in refs]
             reasons.append(reason_detail(
                 reason.code, reason.activated_at, reason.confirmed_at, quality[(sensor, scope.mode)].report.rule_version,
                 float(latest.value) if latest and latest.value is not None else None,
-                refs=[ref for item in reason.evidence for ref in item.fingerprints],
+                refs=refs,
                 mode=scope.mode, metric=scope.metric,
             ))
         views[sensor] = AnalysisView(snapshot, field, state, need, missing, reasons, high, recheck)
@@ -147,11 +152,13 @@ def gap_class(gap):
     return "GE_3T"
 
 
-def sensor_summary(db, sensor, stamp, view, location):
+def sensor_summary(db, sensor, stamp, view, location, map_snapshot=None):
     snapshot, field = view.direct, view.field
-    operation, safety, reason, version, changed = read_operation(db, sensor)
-    operation = effective_state(db, sensor, operation, view.high_reasons, view.field_recheck_codes)
+    state, safety, reason, version, changed = read_operation(db, sensor)
+    operation = effective_state(db, sensor, state, view.high_reasons, view.field_recheck_codes)
+    version = operation_version(db, sensor, state, operation, version, view.high_reasons)
     _, mobile = mobile_latest(db, sensor, stamp)
+    map_sync = sensor_map_status(map_snapshot, sensor) if map_snapshot is not None else None
     return {
         "sensorId": sensor, "locationName": location.locationName if location else None,
         "latitude": location.latitude if location else None, "longitude": location.longitude if location else None,
@@ -165,7 +172,9 @@ def sensor_summary(db, sensor, stamp, view, location):
             {"active": bool(safety), "reason": reason if safety else None, "version": version} if changed else None
         ),
         "latestAvailable": snapshot.latest_available, "latestUnavailableReason": snapshot.unavailable_reason,
-        "lastMapSyncAt": None, "lastHistorySyncAt": iso(snapshot.checked_at),
+        "lastMapSyncAt": map_sync["lastSeenAt"] if map_sync else None,
+        "mapSync": {key: value for key, value in map_sync.items() if key != "byMode"} if map_sync else None,
+        "lastHistorySyncAt": iso(snapshot.checked_at),
         "lastDirectMeasuredAt": iso(snapshot.last_direct_at), "lastMobileMeasuredAt": mobile,
         "lastBleObservedAt": iso(field.last_ble_observed_at),
         "evaluatedAt": iso(stamp), "analysisRuleVersion": ANALYSIS_RULE_VERSION, "operationVersion": version,
@@ -191,7 +200,7 @@ def checkpoint_sensor_states(db_path, stamp):
                 "INSPECTION_PENDING", "UNAVAILABLE"
             ) else set()
             reconcile_campaigns(db, sensor, eligible, ANALYSIS_RULE_VERSION, stored_at)
-            record_sensor_state(db, sensor_summary(db, sensor, stamp, view, None))
+            record_sensor_state(db, sensor_summary(db, sensor, stamp, view, None), reasons=view.reasons)
 
 
 def measurement_series(history, field):

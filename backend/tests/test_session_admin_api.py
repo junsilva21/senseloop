@@ -2,20 +2,22 @@
 
 import json
 import re
+import sqlite3
 from base64 import b64encode
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
 from admin_auth import hash_password
 from game_temperature import prepare_temperature_basis
-from main import app, open_database, prepare_attempts
+from main import app, database_path, open_database, prepare_attempts
+from research_map import MapFetchError, sync_map
 from sensor_operations import effective_state, reconcile_campaigns, record_recheck_completion
 from sensor_read_model import read_field_evidence
 
@@ -284,9 +286,32 @@ class SessionAndAdminApiTest(TestCase):
         wrong_manifest = {**payload, "observationManifest": {**payload["observationManifest"], "targetEventCount": 2}}
         self.assertEqual(422, self.client.post(uri + "/submissions", headers=self.player,
                                                json=wrong_manifest).status_code)
-        response = self.client.post(uri + "/submissions", headers=self.player, json=payload)
+        db_full = sqlite3.OperationalError("fixture: reward write interrupted")
+        db_full.sqlite_errorcode = sqlite3.SQLITE_FULL
+        with patch("main.field_gap_amount_units", side_effect=db_full):
+            pending = self.client.post(uri + "/submissions", headers=self.player, json=payload)
+            self.assertEqual(202, pending.status_code, pending.text)
+            self.assertEqual("REWARD_PENDING", pending.json()["status"])
+            self.assertIsNone(pending.json()["reward"])
+            with closing(open_database()) as db:
+                self.assertEqual(0, db.execute("SELECT COUNT(*) FROM mission_collection_grants").fetchone()[0])
+                self.assertEqual(0, db.execute("SELECT COUNT(*) FROM mission_monsters").fetchone()[0])
+            view = self.client.get("/api/v1/me/game", headers=self.player).json()
+            self.assertEqual(1, view["reservedCount"])
+            self.login()
+            csrf = self.client.get("/admin/sensors").headers["X-CSRF-Token"]
+            denied = self.client.post("/admin/attempts/" + session["sessionId"] + "/safety-cancel",
+                                      headers={"X-CSRF-Token": csrf},
+                                      json={"requestId": str(uuid4()), "reason": "close while pending"})
+            self.assertEqual("COMPLETION_ALREADY_STORED", denied.json()["error"]["code"])
+
+        response = self.client.get(uri, headers=self.player)
         self.assertEqual(200, response.status_code, response.text)
         completed = response.json()
+        self.assertEqual(pending.json()["storedAt"], completed["storedAt"])
+        self.assertEqual(pending.json()["verifiedAt"], completed["verifiedAt"])
+        self.assertEqual(timedelta(hours=6), datetime.fromisoformat(completed["reward"]["cooldownUntil"])
+                         - datetime.fromisoformat(completed["completedAt"]))
         self.assertEqual("FIRE", completed["reward"]["monster"]["element"])
         self.assertIn("COLLECTION_SUCCESS", [grant["type"] for grant in completed["reward"]["grants"]])
         self.assertEqual("SUCCEEDED", completed["researchUploads"][0]["status"])
@@ -294,8 +319,92 @@ class SessionAndAdminApiTest(TestCase):
         self.assertEqual(completed["reward"], replayed.json()["reward"])
         with closing(open_database()) as db:
             self.assertEqual(1, db.execute("SELECT COUNT(*) FROM research_upload_conflicts").fetchone()[0])
-        self.login()
         detail = self.client.get("/admin/attempts/" + session["sessionId"], params={"includeEvidence": True}).json()
         self.assertEqual("basis-first", detail["temperatureBasisVersion"])
         self.assertEqual(["upload-1"], detail["observedEventRefs"][0]["clientUploadIds"])
         self.assertEqual(completed["reward"], detail["reward"])
+
+
+    def test_map_registry_and_admin_keep_cached_data_but_require_access_approval(self):
+        registry = database_path().with_name("registry.json")
+        registry.write_text(json.dumps([
+            {"sensorId": "sensor 01", "locationName": "Approved", "latitude": None, "longitude": None,
+             "useMapCoordinates": True},
+            {"sensorId": "sensor 03", "locationName": "Conflicting", "latitude": None, "longitude": None,
+             "useMapCoordinates": True},
+            {"sensorId": "sensor 07", "locationName": "Restricted", "latitude": 36.62, "longitude": 127.45,
+             "accessAllowed": False},
+        ]))
+        with patch.dict("os.environ", {"SENSELOOP_SENSOR_REGISTRY": str(registry)}):
+            def reading(sensor, mode="direct", lat=36.62):
+                return {"sensor": sensor, "mode": mode, "latitude": lat, "longitude": 127.45,
+                        "temperature": 23, "co2": 500, "time": "2026-12-10 18:00:00", "fresh": True}
+
+            client = Mock()
+            client.fetch.return_value = [reading("sensor 01"), reading("sensor 02"), reading("sensor 03"),
+                                         reading("sensor 03", "mobile", 36.63)]
+            sync_map(database_path(), client, clock=lambda: self.clock)
+            items = {row["sensorId"]: row for row in self.client.get(
+                "/api/v1/missions?view=all", headers=self.player).json()["items"]}
+            self.assertTrue(items["sensor 01"]["eligible"])
+            for sensor in ("sensor 02", "sensor 03", "sensor 07"):
+                self.assertFalse(items[sensor]["eligible"])
+            started = self.start(sensor="sensor 01")
+            self.assertEqual(36.62, started["sensorBinding"]["latitude"])
+
+            self.login()
+            detail_path = "/admin/sensors/sensor%2001"
+            detail = self.client.get(detail_path).json()
+            self.assertTrue(detail["mapSync"]["latestAvailable"])
+            self.assertEqual("2026-12-10T09:00:00.000000+00:00", detail["lastMapSyncAt"])
+            self.assertEqual(23, detail["researchMapByMode"]["direct"]["raw"]["temperature"])
+            self.clock += timedelta(minutes=1)
+            client.fetch.side_effect = MapFetchError("HTTP_503", "120")
+            sync_map(database_path(), client, clock=lambda: self.clock)
+            failed = self.client.get(detail_path).json()
+            self.assertEqual(detail["lastMapSyncAt"], failed["lastMapSyncAt"])
+            self.assertEqual("HTTP_503", failed["mapSync"]["error"])
+            self.assertFalse(failed["mapSync"]["latestAvailable"])
+            self.assertEqual("PENDING", failed["sensorState"])
+
+            self.clock += timedelta(minutes=2)
+            client.fetch.side_effect = None
+            client.fetch.return_value = [reading("sensor 01", lat=36.64)]
+            sync_map(database_path(), client, clock=lambda: self.clock)
+            assert_uri = "/api/v1/attempts/" + started["sessionId"]
+            self.assertEqual(started["sensorBinding"], self.client.get(assert_uri, headers=self.player).json()["sensorBinding"])
+            omitted = self.client.get("/admin/sensors/sensor%2002").json()
+            self.assertFalse(omitted["mapSync"]["presentInLatestSuccess"])
+            self.assertEqual("MAP_SENSOR_NOT_IN_LATEST_RESPONSE", omitted["mapSync"]["error"])
+            self.assertEqual(3, client.fetch.call_count)
+
+    def test_browser_uses_shared_state_mutation_and_shows_audit(self):
+        headers = {"Accept": "text/html"}
+        anonymous = self.client.get(SENSOR_URL, headers=headers)
+        self.assertEqual((303, "/admin/login"), (anonymous.status_code, anonymous.headers["location"]))
+        self.login()
+        first = self.start()
+        page = self.client.get(SENSOR_URL, headers=headers)
+        self.assertIn("상태 변경 이력", page.text)
+        self.assertIn("연구실 map 값", page.text)
+        match = re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', page.text)
+        operation = {**dict(match), "operationState": "INSPECTION_PENDING", "reason": "adjust from browser"}
+        write = self.client.post(SENSOR_URL + "/operations/form", data=operation, headers=headers)
+        self.assertEqual(303, write.status_code, write.text)
+        stale = {**operation, "requestId": str(uuid4())}
+        self.assertEqual(409, self.client.post(SENSOR_URL + "/operations/form", data=stale,
+                                              headers=headers).status_code)
+        history = self.client.get(SENSOR_URL + "/state-history", headers=headers)
+        self.assertIn("adjust from browser", history.text)
+        verifications = self.client.get(SENSOR_URL + "/verifications", headers=headers)
+        self.assertIn(first["sessionId"], verifications.text)
+        sid = "/admin/attempts/" + first["sessionId"]
+        detail = self.client.get(sid, headers=headers)
+        hidden = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', detail.text))
+        bad = self.client.post(sid + "/safety-cancel/form", data={**hidden, "csrfToken": "bad", "reason": "close"})
+        self.assertEqual(403, bad.status_code)
+        good = self.client.post(sid + "/safety-cancel/form", data={**hidden, "reason": "close"})
+        self.assertEqual(303, good.status_code)
+        updated = self.client.get(sid, headers=headers)
+        self.assertIn("SAFETY_CANCELLED", updated.text)
+        self.assertNotIn("안전 취소 확정", updated.text)

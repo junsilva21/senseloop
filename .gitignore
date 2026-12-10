@@ -24,3 +24,6 @@ Thumbs.db
 # Secrets / keys
 *.pem
 *.key
+
+# Research map worker runtime lock
+*.map-worker.lock

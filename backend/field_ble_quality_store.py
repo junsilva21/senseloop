@@ -66,6 +66,14 @@ class RefreshResult:
     rebuilt_sensors: int
     refreshed_at: datetime | None
     concurrent_refresh: bool = False
+    published: bool = False
+    bootstrap: bool = False
+    replayed_inputs: int = 0
+    max_replayed_inputs_per_sensor: int = 0
+    replayed_by_sensor: tuple[tuple[str, int], ...] = ()
+    published_at: datetime | None = None
+    oldest_imported_observed_at: datetime | None = None
+    newest_imported_observed_at: datetime | None = None
 
 
 def _exists(db, table):
@@ -341,7 +349,19 @@ def refresh_field_ble_checkpoints(db_path: HistoryDatabase, *, as_of=None) -> Re
                 ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,
                 version=excluded.version,refreshed_at=excluded.refreshed_at""",
                 (revision, STORE_VERSION, _stamp(as_of)))
-    return RefreshResult(len(new_rows), len(derived), as_of)
+        # Capture actual commit completion, not the earlier evaluation cutoff.
+        published_at = datetime.now(timezone.utc)
+    # No additional DB scan: all counts/timestamps come from already-read inputs.
+    replayed_by_sensor = tuple((sensor, len(archives[sensor])) for sensor in sorted(dirty))
+    replay_counts = [count for _, count in replayed_by_sensor]
+    oldest = min((row[3] for row in new_rows), default=None)
+    newest = max((row[3] for row in new_rows), default=None)
+    return RefreshResult(
+        len(new_rows), len(derived), as_of, published=True, bootstrap=previous is None,
+        replayed_inputs=sum(replay_counts), max_replayed_inputs_per_sensor=max(replay_counts, default=0),
+        replayed_by_sensor=replayed_by_sensor, published_at=published_at, oldest_imported_observed_at=_stamp_or_none(oldest),
+        newest_imported_observed_at=_stamp_or_none(newest),
+    )
 
 
 def read_field_ble_checkpoint(db, *, as_of, sensors=SENSORS):

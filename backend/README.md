@@ -26,6 +26,12 @@ Invoke-RestMethod http://127.0.0.1:8000/health | ConvertTo-Json -Compress
 
 예상 응답은 `{"status":"ok"}`입니다.
 
+## 연구실 map 동기화
+
+map은 별도 단일 운영 워커가 60초 이상 간격으로 수집하며 같은 SQLite 캐시를 재사용합니다.
+기존 history 워커와 게임 판정은 변경하지 않습니다.
+설치·조회·제한·모의 테스트는 [연구실 map 동기화 가이드](deploy/RESEARCH_MAP.md)를 참고하세요.
+
 ## Direct history 정기 수집 워커 실행 조건
 
 - **동일 `RESEARCH_API_KEY`당 수집 워커 프로세스는 반드시 하나만 실행합니다.** 여러 서버나 컨테이너에서 같은 키를 공유할 때도 전체 배포 기준으로 한 개만 실행합니다.
@@ -101,7 +107,9 @@ python -c 'from getpass import getpass; from secrets import token_bytes; from ad
 관리자 JSON 조회는 `GET /admin/sensors`에 `Accept: application/json`을 보냅니다.
 운영 상태 변경과 안전 취소에는 이 응답의 `X-CSRF-Token`을 요청 헤더로 함께 보냅니다.
 운영 상태 변경에는 조회한 `operationVersion`을 `expectedVersion`으로 보내야 합니다.
-PR #31의 성능 측정 도구를 사용할 때는 세션 로그인 적용 전후의 인증 방식 차이를 확인합니다.
+센서 상세에서 현장 검증 이력·운영 변경·안전 취소·상태 변경 이력으로 이동할 수 있습니다.
+세션 로그인 환경의 성능 측정은 운영 HTTPS 주소와 `--auth session`을 사용합니다.
+[운영 성능 검증 가이드](deploy/OPERATIONAL_PERFORMANCE.md)를 참고하세요.
 
 ## 실측 센서 위치와 게임 연동
 
@@ -110,6 +118,12 @@ API 서비스의 `SENSELOOP_SENSOR_REGISTRY`에 팀에서 확인한 센서 위�
 센서 ID는 `sensor 01`부터 `sensor 34`까지 사용합니다.
 등록하지 않았거나 좌표를 확보하지 못한 센서는 목록에 참여 불가로 표시합니다.
 위치 파일을 지정하기 전에는 개발용 미션 목록이 나옵니다.
+
+현장 접근을 확인한 센서의 두 좌표를 `null`로 두고 `useMapCoordinates: true`를 지정하면
+같은 SQLite에 저장된 map 좌표를 사용할 수 있습니다. 팀 확인 좌표를 넣은 센서에는 그 좌표를 우선 적용합니다.
+두 경로의 좌표가 충돌하거나 좌표를 확인할 수 없으면 새 미션을 열지 않습니다.
+`accessAllowed: false`는 좌표가 있어도 시작을 차단합니다. 이미 시작한 세션은 시작 응답의 좌표로 검증합니다.
+map 캐시의 조회 상태는 history의 최신 확인 및 센서 이상 판정과 구분해 관리자 화면에 표시합니다.
 
 기존 단일 Research 워커가 같은 SQLite에 센서 판정·운영 이력을 기록하고
 KST 전날 Direct 온도 자료를 검사합니다. 완결성과 표본 조건을 만족한 기준은

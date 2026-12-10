@@ -24,8 +24,11 @@ from admin_sensor_view import create_admin_router
 from admin_auth import AdminError
 from admin_api import create_admin_api
 from admin_read_model import HOUR_MS, analysis_views
+from map_read_model import cached_coordinates
+from research_map import read_map_snapshot
 from sensor_operations import (
-    effective_state, prepare_operations, read_operation, reconcile_campaigns, record_recheck_completion,
+    effective_state, operation_version, prepare_operations, read_operation, reconcile_campaigns,
+    record_recheck_completion,
 )
 from sensor_analysis.ble_quality import assess_ble_quality
 from sensor_analysis.history import SENSORS, canonical_sensor
@@ -294,9 +297,11 @@ class SensorRegistration(BaseModel):
     locationName: str = Field(min_length=1)
     latitude: float | None = Field(ge=-90, le=90, allow_inf_nan=False)
     longitude: float | None = Field(ge=-180, le=180, allow_inf_nan=False)
+    useMapCoordinates: bool = Field(default=False, strict=True)
+    accessAllowed: bool = Field(default=True, strict=True)
 
 
-def mission_items():
+def mission_items(db, map_snapshot=None):
     configured = os.environ.get("SENSELOOP_SENSOR_REGISTRY")
     if not configured:
         return demo_missions()
@@ -307,13 +312,18 @@ def mission_items():
             raise ValueError
     except (OSError, ValidationError, ValueError):
         raise AdminError(503, "SERVER_NOT_CONFIGURED", "센서 위치 설정을 확인하세요.") from None
+    if map_snapshot is None and any(item.useMapCoordinates for item in entries):
+        map_snapshot = read_map_snapshot(db)
     items = []
     for sensor in SENSORS:
         entry = sensors.get(sensor)
-        eligible = entry is not None and entry.latitude is not None and entry.longitude is not None
+        lat, lon = (entry.latitude, entry.longitude) if entry else (None, None)
+        if entry and entry.useMapCoordinates and lat is None and lon is None:
+            lat, lon = cached_coordinates(map_snapshot, sensor)
+        eligible = bool(entry and entry.accessAllowed and lat is not None and lon is not None)
         items.append(MissionItem(
             sensorId=sensor, locationName=entry.locationName if entry else sensor,
-            latitude=entry.latitude if entry else None, longitude=entry.longitude if entry else None,
+            latitude=lat, longitude=lon,
             recommendationScore=None, eligible=eligible,
             unavailableReason=None if eligible else "MISSION_UNAVAILABLE",
             participationMode="RECOMMENDED" if eligible else "UNAVAILABLE",
@@ -334,7 +344,7 @@ def missions(
         current = now()
         advance_attempts(db, current)
         occupied = occupied_attempt(db, account["user_id"]) is not None
-        seeds = mission_items()
+        seeds = mission_items(db)
         views = analysis_views(db, datetime.fromisoformat(current), [item.sensorId for item in seeds])
         items = [apply_availability(db, apply_operation(db, item, views[item.sensorId]),
                                     account["user_id"], current, occupied) for item in seeds]
@@ -425,9 +435,9 @@ def prepare_attempts(db):
         submission_deadline TEXT, snapshot TEXT NOT NULL, gps_request TEXT,
         UNIQUE(user_id, request_id)
     )""")
-    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_open_or_pending_attempt_per_user
-        ON attempts(user_id)
-        WHERE status IN ('GPS_PENDING','ACTIVE','SUBMISSION_GRACE','COMPLETION_PENDING')""")
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_reserved_attempt_per_user
+        ON attempts(user_id) WHERE status IN
+        ('GPS_PENDING','ACTIVE','SUBMISSION_GRACE','COMPLETION_PENDING','REWARD_PENDING')""")
     db.execute("""CREATE INDEX IF NOT EXISTS completed_attempts_by_sensor
         ON attempts(sensor_id) WHERE status='COMPLETED'""")
     reporting.prepare_reporting(db)
@@ -565,7 +575,7 @@ def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
             return session_view(db, prior, stamp)
         if body.coreRuleVersion != os.environ.get("SENSELOOP_CORE_RULE_VERSION", CORE_VERSION):
             return error(409, "CONFIG_VERSION_MISMATCH", "Core 규칙 버전을 확인하세요.")
-        sensor = next((s for s in mission_items() if s.sensorId == body.sensorId), None)
+        sensor = next((s for s in mission_items(db) if s.sensorId == body.sensorId), None)
         if not sensor or not sensor.eligible:
             return error(409, "MISSION_UNAVAILABLE", "미션을 시작할 수 없습니다.")
         view = analysis_views(db, datetime.fromisoformat(stamp), [sensor.sensorId])[sensor.sensorId]
@@ -596,6 +606,8 @@ def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
             (850 - 2 * score) / 10, (140 + score) / 10, (10 + score) / 10,
         )
         state, _, _, version, _ = read_operation(db, sensor.sensorId)
+        effective = effective_state(db, sensor.sensorId, state, view.high_reasons, view.field_recheck_codes)
+        version = operation_version(db, sensor.sensorId, state, effective, version, view.high_reasons)
         gap_score, need_score = (None, None) if fixed_normal else recommendation_scores(view)
         basis = temperature_basis.current_basis(db, stamp)
         opensrc_id = {"sensor 07": "opensrc1", "sensor 15": "opensrc2", "sensor 31": "opensrc3",
@@ -607,7 +619,7 @@ def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
             "startAudit": {
                 "recommendationScore": sensor.recommendationScore, "gapScore": gap_score,
                 "needLevel": view.need, "needBonusScore": need_score,
-                "operationState": effective_state(db, sensor.sensorId, state, view.high_reasons, view.field_recheck_codes),
+                "operationState": effective,
                 "analysisRuleVersion": ANALYSIS_RULE_VERSION, "operationVersion": version,
                 "settingsVersion": "cfg-1", "ruleVersion": "rule-1", "coreRuleVersion": body.coreRuleVersion,
                 "gapPolicyVersion": FIELD_GAP_POLICY_VERSION, "pickaxeLevel": equipped_level,
@@ -655,7 +667,8 @@ def get_attempt(sessionId: str, credentials=Depends(bearer)):
         row = find_attempt(db, account["user_id"], sessionId)
         if row is None:
             return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
-        return session_view(db, row, stamp)
+        response = session_view(db, row, stamp)
+    return recover_reward(account["user_id"], response)
 
 
 def distance_m(body, binding):
@@ -811,6 +824,7 @@ def submit_observations(sessionId: str, body: ObservationBatch, credentials=Depe
         return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
 
     results = []
+    pending_reward = None
     with closing(open_database()) as db, db:
         prepare_attempts(db)
         advance_attempts(db, now())
@@ -844,7 +858,9 @@ def submit_observations(sessionId: str, body: ObservationBatch, credentials=Depe
                 "reasonCode": reason, "qualification": qualification,
             })
         if row["status"] == "COMPLETION_PENDING":
-            reconcile_pending_completion(db, row)
+            pending_reward = reconcile_pending_completion(db, row)
+    if pending_reward is not None:
+        recover_reward(account["user_id"], pending_reward)
     return {"results": results}
 
 
@@ -1063,7 +1079,7 @@ def completion_measurements(db, row, body, snapshot):
         if event["offsetMs"] > body.conditionMetOffsetMs:
             continue
         assessed = assess_ble_quality(event, snapshot["sensorBinding"], row["session_id"])
-        if assessed is not None and assessed.measured_at is not None:
+        if assessed is not None:
             yield event["offsetMs"], event["eventId"], assessed
 
 
@@ -1074,10 +1090,25 @@ def submit_completion(sessionId: str, body: CompletionSubmission, credentials=De
     if account is None:
         return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
 
+    try:
+        response = accept_completion(sessionId, account["user_id"], body, received)
+    except sqlite3.OperationalError as exc:
+        if not retryable_storage_failure(exc):
+            raise
+        return error(503, "SUBMISSION_UNCONFIRMED", "완료 접수를 확인할 수 없습니다.")
+    if isinstance(response, JSONResponse):
+        return response
+    response = recover_reward(account["user_id"], response)
+    if response["status"] in ("COMPLETION_PENDING", "REWARD_PENDING"):
+        return JSONResponse(status_code=202, content=response)
+    return response
+
+
+def accept_completion(sessionId, user_id, body, received):
     with closing(open_database()) as db, db:
         prepare_attempts(db)
         advance_attempts(db, received)
-        row = find_attempt(db, account["user_id"], sessionId)
+        row = find_attempt(db, user_id, sessionId)
         if row is None:
             return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
 
@@ -1099,8 +1130,6 @@ def submit_completion(sessionId: str, body: CompletionSubmission, credentials=De
                 != ("bonusHits" in body.model_fields_set)
             ):
                 return error(409, "IDEMPOTENCY_CONFLICT", "최초 완료 제출과 내용이 다릅니다.")
-            if row["status"] == "COMPLETION_PENDING":
-                return JSONResponse(status_code=202, content=session_view(db, row, now()))
             return session_view(db, row, now())
         if row["status"] not in ("ACTIVE", "SUBMISSION_GRACE"):
             return error(409, "SESSION_CLOSED", "완료 근거를 제출할 수 없는 세션입니다.")
@@ -1117,19 +1146,56 @@ def submit_completion(sessionId: str, body: CompletionSubmission, credentials=De
             return error(422, reason, "완료 근거를 확인하세요.")
         stored = now()
         reporting.merge_frozen_uploads(db, sessionId, body.researchUploads, stored)
-        if reason == "OBSERVATION_EVIDENCE_INCOMPLETE":
-            snapshot["completion"] = {
-                "submission": payload, "receivedAt": received, "storedAt": stored,
-                "bonusHitsProvided": "bonusHits" in body.model_fields_set,
-                "reconciliationDeadlineAt": add_ms(stored, OBSERVATION_RECONCILIATION_MS),
-            }
+        snapshot["completion"] = {
+            "submission": payload, "receivedAt": received, "storedAt": stored,
+            "bonusHitsProvided": "bonusHits" in body.model_fields_set,
+        }
+        if reason:
+            snapshot["completion"]["reconciliationDeadlineAt"] = add_ms(stored, OBSERVATION_RECONCILIATION_MS)
             db.execute(
                 "UPDATE attempts SET status='COMPLETION_PENDING', reason=?, snapshot=? WHERE session_id=?",
                 ("OBSERVATION_RECONCILIATION_PENDING", json.dumps(snapshot), sessionId),
             )
-            pending = find_attempt(db, account["user_id"], sessionId)
-            return JSONResponse(status_code=202, content=session_view(db, pending, now()))
-        return finalize_completion(db, row, body, snapshot, payload, received, stored)
+            return session_view(db, find_attempt(db, user_id, sessionId), stored)
+        return queue_verified_reward(db, row, snapshot, stored)
+
+
+def queue_verified_reward(db, row, snapshot, verified_at):
+    snapshot["completion"]["verifiedAt"] = verified_at
+    db.execute("UPDATE attempts SET status='REWARD_PENDING', reason=NULL, snapshot=? WHERE session_id=?",
+               (json.dumps(snapshot), row["session_id"]))
+    return session_view(db, find_attempt(db, row["user_id"], row["session_id"]), verified_at)
+
+
+def frozen_submission(completion):
+    submitted = completion["submission"].copy()
+    if not completion.get("bonusHitsProvided", "bonusHits" in submitted):
+        submitted.pop("bonusHits", None)
+    return CompletionSubmission.model_validate(submitted)
+
+
+def retryable_storage_failure(exc):
+    return (getattr(exc, "sqlite_errorcode", 0) & 0xff) in (
+        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_READONLY,
+    )
+
+
+def recover_reward(user_id, response):
+    if response["status"] != "REWARD_PENDING":
+        return response
+    try:
+        with closing(open_database()) as db, db:
+            prepare_attempts(db)
+            row = find_attempt(db, user_id, response["sessionId"])
+            if row["status"] != "REWARD_PENDING":
+                return session_view(db, row, now())
+            snapshot = json.loads(row["snapshot"])
+            body = frozen_submission(snapshot["completion"])
+            return finalize_completion(db, row, body, snapshot)
+    except sqlite3.OperationalError as exc:
+        if not retryable_storage_failure(exc):
+            raise
+        return response
 
 
 def reconcile_pending_completion(db, row):
@@ -1140,10 +1206,7 @@ def reconcile_pending_completion(db, row):
         advance_attempts(db, stamp)
         return
 
-    submitted = pending["submission"].copy()
-    if not pending["bonusHitsProvided"]:
-        submitted.pop("bonusHits", None)
-    body = CompletionSubmission.model_validate(submitted)
+    body = frozen_submission(pending)
     reason = completion_error(db, row, body, pending["receivedAt"], snapshot["settings"])
     if reason == "OBSERVATION_EVIDENCE_INCOMPLETE":
         return
@@ -1154,8 +1217,7 @@ def reconcile_pending_completion(db, row):
         )
         return
 
-    finalize_completion(db, row, body, snapshot, pending["submission"],
-                        pending["receivedAt"], pending["storedAt"])
+    return queue_verified_reward(db, row, snapshot, stamp)
 
 
 def field_gap_amount_units(db, sensor_id, completed, policy_version):
@@ -1173,7 +1235,7 @@ def field_gap_amount_units(db, sensor_id, completed, policy_version):
     return amounts[tier]
 
 
-def finalize_completion(db, row, body, snapshot, payload, received, stored):
+def finalize_completion(db, row, body, snapshot):
     user_id = row["user_id"]
     sessionId = row["session_id"]
     completed = now()
@@ -1182,7 +1244,8 @@ def finalize_completion(db, row, body, snapshot, payload, received, stored):
     measurements = list(completion_measurements(db, row, body, snapshot)) if (
         body.outcomeClaim == "OBSERVED_COMPLETE"
     ) else []
-    if any(item.temperature.error is None and item.gas.error is None for _, _, item in measurements):
+    if any(item.measured_at is not None and item.temperature.error is None and item.gas.error is None
+           for _, _, item in measurements):
         db.execute(
             "INSERT INTO mission_collection_grants (session_id, user_id, amount_units) VALUES (?, ?, ?)",
             (sessionId, user_id, COLLECTION_SUCCESS_UNITS),
@@ -1202,7 +1265,8 @@ def finalize_completion(db, row, body, snapshot, payload, received, stored):
     grade = snapshot["grade"]
     eligible_temperatures = (
         (offset, event_id, item.temperature.value)
-        for offset, event_id, item in measurements if item.temperature.error is None
+        for offset, event_id, item in measurements
+        if item.measured_at is not None and item.temperature.error is None
     )
     last_temperature = max(eligible_temperatures, default=(0, "", None))[2]
     element = "GHOST" if body.outcomeClaim == "NEGATIVE_COMPLETE" else temperature_basis.element_for(
@@ -1223,7 +1287,7 @@ def finalize_completion(db, row, body, snapshot, payload, received, stored):
         (sessionId, instance_id, user_id, row["sensor_id"], species_id,
          grade, element, completed, cooldown_until),
     )
-    snapshot["completion"] = {
+    snapshot["completion"].update({
         "reward": {
             "monster": {
                 "instanceId": instance_id, "speciesId": species_id,
@@ -1232,25 +1296,22 @@ def finalize_completion(db, row, body, snapshot, payload, received, stored):
             "grants": grants,
             "cooldownUntil": cooldown_until,
         },
-        "submission": payload, "receivedAt": received, "storedAt": stored,
-        "bonusHitsProvided": "bonusHits" in body.model_fields_set,
-        "verifiedAt": completed, "completedAt": completed,
-    }
+        "completedAt": completed,
+    })
     db.execute(
         "UPDATE attempts SET status='COMPLETED', reason=NULL, snapshot=? WHERE session_id=?",
         (json.dumps(snapshot), sessionId),
     )
-    qualified_rechecks = {"BLE_NO_OBSERVATION_REPEATED"}
+    reevaluable_metrics = set()
     for _, _, measurement in measurements:
-        for metric in ("TEMP", "CO2", "ECO2"):
-            if measurement.usable_value(metric) is not None:
-                qualified_rechecks.update(
-                    reason for reason in snapshot.get("recheckCampaigns", {}) if reason.startswith(f"ble/{metric}/")
-                )
+        reevaluable_metrics.add("TIMESTAMP")
         if measurement.measured_at is not None:
-            qualified_rechecks.update(
-                reason for reason in snapshot.get("recheckCampaigns", {}) if reason.startswith("ble/TIME/")
-            )
+            reevaluable_metrics.update(("TEMP", measurement.gas_kind))
+    qualified_rechecks = {"BLE_NO_OBSERVATION_REPEATED"}
+    qualified_rechecks.update(
+        reason for reason in snapshot.get("recheckCampaigns", {})
+        if reason.startswith("ble/") and reason.split("/", 2)[1] in reevaluable_metrics
+    )
     record_recheck_completion(db, snapshot.get("recheckCampaigns", {}), qualified_rechecks, sessionId)
     return session_view(db, find_attempt(db, user_id, sessionId), now())
 

@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Callable
+from uuid import uuid4
 
 from admin_read_model import checkpoint_sensor_states
 from direct_history_batch import collect_direct_batch
@@ -24,6 +25,7 @@ from history_database import (
     connect_history_database,
 )
 from mobile_history_pipeline import collect_mobile_batch
+from worker_performance import CyclePerformance
 
 UTC = timezone.utc
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -37,6 +39,7 @@ def run_mode_cycle(
     mode: str,
     collect_batch: Callable,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    telemetry: CyclePerformance | None = None,
 ) -> list[dict]:
     """Queue new coverage and retry one older unfinished window without blocking new work."""
     if interval <= timedelta(0) or interval > timedelta(days=1):
@@ -86,10 +89,12 @@ def run_mode_cycle(
         summaries = []
         targets = (latest, oldest) if newest is None else (oldest, latest)
         for start_at, end_at in dict.fromkeys(job for job in targets if job is not None):
-            batch = collect_batch(
-                db_path, client, start=datetime.fromisoformat(start_at),
-                end=datetime.fromisoformat(end_at), clock=clock,
-            )
+            def collect():
+                return collect_batch(
+                    db_path, client, start=datetime.fromisoformat(start_at),
+                    end=datetime.fromisoformat(end_at), clock=clock,
+                )
+            batch = telemetry.collect_batch(mode, start_at, end_at, collect) if telemetry else collect()
             with db:
                 db.execute(
                     f"""UPDATE {table} SET last_attempt_at=?, completed=?
@@ -116,10 +121,14 @@ def run_cycle(
     interval: timedelta,
     *,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    telemetry: CyclePerformance | None = None,
 ) -> list[dict]:
-    return run_mode_cycle(
-        db_path, client, interval, mode="direct", collect_batch=collect_direct_batch, clock=clock,
-    )
+    def collect():
+        return run_mode_cycle(
+            db_path, client, interval, mode="direct", collect_batch=collect_direct_batch,
+            clock=clock, telemetry=telemetry,
+        )
+    return telemetry.collect_mode("direct", collect) if telemetry else collect()
 
 
 def run_sync_cycle(
@@ -128,14 +137,21 @@ def run_sync_cycle(
     interval: timedelta,
     *,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    telemetry: CyclePerformance | None = None,
 ) -> list[dict]:
     """Use the same client and database for both modes in a single process."""
-    reports = [{"mode": "direct", **row} for row in run_cycle(db_path, client, interval, clock=clock)]
+    reports = [{"mode": "direct", **row} for row in run_cycle(
+        db_path, client, interval, clock=clock, telemetry=telemetry)]
     if any(row["retryAt"] is not None for row in reports):
+        if telemetry:
+            telemetry.data["mobile"]["status"] = "deferred_by_direct"
         return reports
-    mobile_reports = run_mode_cycle(
-        db_path, client, interval, mode="mobile", collect_batch=collect_mobile_batch, clock=clock,
-    )
+    def collect_mobile():
+        return run_mode_cycle(
+            db_path, client, interval, mode="mobile", collect_batch=collect_mobile_batch,
+            clock=clock, telemetry=telemetry,
+        )
+    mobile_reports = telemetry.collect_mode("mobile", collect_mobile) if telemetry else collect_mobile()
     return reports + [{"mode": "mobile", **row} for row in mobile_reports]
 
 
@@ -183,11 +199,28 @@ def main() -> int:
     client = HistoryClient(base_url, api_key)
     interval = timedelta(seconds=args.interval_seconds)
     cycle = run_sync_cycle if args.include_mobile else run_cycle
+    run_id = uuid4().hex
+    sequence = 0
+    run_start_tick = None
+    previous_tick = None
     while True:
         started = monotonic()
+        if run_start_tick is None:
+            run_start_tick = started
+        sequence += 1
+        metrics = CyclePerformance(
+            run_id, sequence, args.interval_seconds, args.include_mobile,
+            started_tick=started, run_start_tick=run_start_tick, previous_tick=previous_tick,
+        )
+        previous_tick = started
+        cycle_status = "error"
         try:
+            ble_token = metrics.start_span()
+            ble = None
+            ble_error = "error"
             try:
                 ble = refresh_field_ble_checkpoints(db_path)
+                ble_error = None
                 if ble.refreshed_at is not None:
                     print(f"Field BLE checkpoint: imported={ble.imported_observations} "
                           f"rebuilt={ble.rebuilt_sensors} as_of={ble.refreshed_at.isoformat()}"
@@ -196,20 +229,25 @@ def main() -> int:
             except BleCheckpointIncompatible as exc:
                 # BLE incompatibility is not a Research collection failure.
                 # Preserve the previous ledger and retry only the next scheduled cycle.
+                ble_error = exc.code
                 print(f"Field BLE checkpoint unavailable [{exc.code}]: {exc} "
                       "· Research collection continues", file=sys.stderr, flush=True)
             except sqlite3.Error as exc:
                 # Defer only checkpoint-local errors. Shared DB failures must
                 # still surface; the Research collection itself is not caught here.
                 if (getattr(exc, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    ble_error = "database_busy"
                     print("Field BLE checkpoint deferred: database busy", file=sys.stderr, flush=True)
                 elif is_checkpoint_storage_error(exc):
+                    ble_error = "STORAGE_ERROR"
                     print("Field BLE checkpoint unavailable [STORAGE_ERROR]: "
                           "checkpoint schema/write failure · Research collection continues",
                           file=sys.stderr, flush=True)
                 else:
                     raise
-            summaries = cycle(db_path, client, interval)
+            finally:
+                metrics.finish_ble(ble_token, result=ble, error=ble_error)
+            summaries = cycle(db_path, client, interval, telemetry=metrics)
             stamp = datetime.now(UTC)
             try:
                 publish_temperature_basis(db_path, stamp)
@@ -218,10 +256,14 @@ def main() -> int:
                 if (getattr(exc, "sqlite_errorcode", 0) & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                     raise
                 print("Game and operations refresh deferred: database busy", file=sys.stderr, flush=True)
+            for report in summaries:
+                print(json.dumps(report, ensure_ascii=False), flush=True)
+            cycle_status = ("no_jobs" if not summaries else
+                            "complete" if all(row["complete"] for row in summaries) else "incomplete")
         except HistoryDatabaseUnavailable as exc:
             parser.error(str(exc))
-        for report in summaries:
-            print(json.dumps(report, ensure_ascii=False), flush=True)
+        finally:
+            metrics.finish(cycle_status)
         if args.once:
             return int(any(not row["complete"] for row in summaries))
         sleep(max(0.0, args.interval_seconds - (monotonic() - started)))

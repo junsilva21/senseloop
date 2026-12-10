@@ -1,5 +1,6 @@
 """Administrator-defined sensor gates and atomic safety cancellations."""
 
+import hashlib
 import json
 from uuid import uuid4
 
@@ -88,29 +89,43 @@ def effective_state(db, sensor, state, high_reasons, field_recheck_codes):
     return current
 
 
+def operation_version(db, sensor, state, effective, version, high_reasons):
+    if state == effective == "GENERAL" or state in ("UNAVAILABLE", "INSPECTION_PENDING"):
+        return version
+    payload = json.dumps([effective, sorted(high_reasons), active_campaigns(db, sensor)], sort_keys=True)
+    return version + "/" + hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
 def record_recheck_completion(db, campaigns, qualified_reasons, session_id):
     for reason in sorted(campaigns.keys() & qualified_reasons):
         db.execute("INSERT OR IGNORE INTO sensor_recheck_completions VALUES (?,?)",
                    (campaigns[reason], session_id))
 
 
-def recorded_state(summary):
-    active = sorted({reason["code"] for reason in summary["activeReasons"]})
+def recorded_state(summary, reasons=None):
+    reasons = summary["activeReasons"] if reasons is None else reasons
+    active = sorted({(reason["code"], reason.get("mode") or "", reason.get("metric") or "")
+                     for reason in reasons})
+    evidence = sorted({ref for reason in reasons for ref in reason.get("evidenceRefs", ())})
     return {
         **{key: summary[key] for key in ("sensorState", "needLevel", "needUnavailableReason", "operationState",
                                         "gapClass", "evaluatedAt", "analysisRuleVersion", "operationVersion")},
-        "activeReasons": [{"code": reason} for reason in active],
+        "activeReasons": [{"code": code, "mode": mode, "metric": metric} for code, mode, metric in active],
+        "evidenceRefs": evidence,
     }
 
 
-def record_sensor_state(db, summary, *, before=None, actor=None, reason=None):
+def record_sensor_state(db, summary, *, before=None, actor=None, reason=None, reasons=None):
     sensor, stamp = summary["sensorId"], summary["evaluatedAt"]
     checkpoint = db.execute("""SELECT evaluated_at,payload FROM sensor_state_checkpoints
         WHERE sensor_id=?""", (sensor,)).fetchone()
     if checkpoint is not None and checkpoint[0] > stamp:
         return
-    after = recorded_state(summary)
-    previous = recorded_state(before) if before is not None else (json.loads(checkpoint[1]) if checkpoint else None)
+    after = recorded_state(summary, reasons)
+    previous = recorded_state(before, reasons) if before is not None else (json.loads(checkpoint[1]) if checkpoint else None)
+    if previous is not None:
+        # Older checkpoints used code-only identities for unscoped reasons.
+        previous["activeReasons"] = [{"mode": "", "metric": "", **entry} for entry in previous["activeReasons"]]
     compared_keys = ("sensorState", "needLevel", "needUnavailableReason", "operationState", "activeReasons", "gapClass")
     changed = previous and any(previous[key] != after[key] for key in compared_keys)
     if previous and (changed or actor):
@@ -120,6 +135,18 @@ def record_sensor_state(db, summary, *, before=None, actor=None, reason=None):
     db.execute("""INSERT INTO sensor_state_checkpoints VALUES (?,?,?)
         ON CONFLICT(sensor_id) DO UPDATE SET evaluated_at=excluded.evaluated_at,payload=excluded.payload""",
         (sensor, stamp, json.dumps(after)))
+
+
+def stored_observation_refs(db, refs):
+    if not has_table(db, "observations"):
+        return []
+    retained = []
+    for ref in refs:
+        session, separator, event = ref.partition("/")
+        if separator and db.execute("SELECT 1 FROM observations WHERE session_id=? AND event_id=?",
+                                    (session, event)).fetchone():
+            retained.append(ref)
+    return retained
 
 
 def safety_cancel(db, row, reason, stamp, actor, operation_version=None):

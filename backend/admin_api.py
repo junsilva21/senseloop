@@ -11,18 +11,24 @@ from urllib.parse import quote
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
-from admin_auth import AdminError, PRIVATE_HEADERS, register_auth_routes
+import admin_pages as pages
+from admin_auth import AdminError, PRIVATE_HEADERS, form_fields, register_auth_routes, same_token, wants_html
 from admin_sensor_view import REASON_OPTIONS
+from admin_measurement_history import render_measurement_history
+from sensor_measurement_history import read_measurement_history
 from admin_read_model import (
     analysis_views, iso, measurement_response, mobile_latest, sensor_summary,
     verification_detail, verification_summary,
 )
+from map_read_model import sensor_map_status
+from research_map import read_map_snapshot
 from sensor_analysis.history import SENSORS, canonical_sensor
 from sensor_operations import (
     admin_write, error_body, read_operation, reconcile_campaigns, record_sensor_state, safety_cancel,
+    stored_observation_refs,
 )
 from sensor_read_model import ANALYSIS_RULE_VERSION
 from sensor_read_model import has_table
@@ -128,10 +134,14 @@ def create_admin_api(database_path, open_database, prepare_attempts, advance_att
     ):
         if reason is not None and (reason == "ALL" or reason not in REASON_OPTIONS):
             raise AdminError(422, "VALIDATION_ERROR", "활성 사유 필터를 확인하세요.")
-        locations = {item.sensorId: item for item in mission_items()}
         with reader() as (db, stamp):
+            map_snapshot = read_map_snapshot(db)
+            locations = {item.sensorId: item for item in mission_items(db, map_snapshot)}
             views = analysis_views(db, stamp, SENSORS)
-            items = [sensor_summary(db, sensor, stamp, view, locations.get(sensor)) for sensor, view in views.items()]
+            items = [
+                sensor_summary(db, sensor, stamp, view, locations.get(sensor), map_snapshot)
+                for sensor, view in views.items()
+            ]
         filters = {"state": state, "reason": reason, "operationState": operationState, "need": need,
                    "gapClass": gapClass}
         items = [item for item in items if
@@ -150,23 +160,24 @@ def create_admin_api(database_path, open_database, prepare_attempts, advance_att
                                          item["sensorId"]))
         else:
             items.sort(key=lambda item: factor * int(item["sensorId"].split()[-1]))
-        accept = request.headers.get("Accept", "")
-        if "text/html" in accept and "application/json" not in accept:
+        if wants_html(request):
             return list_html(items, admin[0])
         return JSONResponse({"items": items, "evaluatedAt": iso(stamp), "filter": filters,
                              "sort": sort, "order": order},
                             headers={**PRIVATE_HEADERS, "Vary": "Accept", "X-CSRF-Token": admin[0]})
 
     @router.get("/admin/sensors/{sensorId}")
-    def sensor_detail(sensorId: str, _=Depends(require_admin)):
+    def sensor_detail(request: Request, sensorId: str, admin=Depends(require_admin)):
         sensor = known_sensor(sensorId)
-        location = next((item for item in mission_items() if item.sensorId == sensor), None)
         with reader() as (db, stamp):
+            map_snapshot = read_map_snapshot(db)
+            location = next((item for item in mission_items(db, map_snapshot) if item.sensorId == sensor), None)
             view = analysis_views(db, stamp, [sensor])[sensor]
-            summary = sensor_summary(db, sensor, stamp, view, location)
+            summary = sensor_summary(db, sensor, stamp, view, location, map_snapshot)
+            summary["researchMapByMode"] = sensor_map_status(map_snapshot, sensor)["byMode"]
             base = "/admin/sensors/" + quote(sensor, safe="")
             mobile_checked, _ = mobile_latest(db, sensor, stamp)
-            return JSONResponse({
+            detail = {
                 **summary, "activeReasons": view.reasons, "needsInspection": view.state == "INSPECTION_CANDIDATE"
                 or summary["operationState"] == "INSPECTION_PENDING",
                 "dataQualityWarnings": [*view.missing, *[item["code"] for item in view.reasons if item["metric"]]],
@@ -177,7 +188,12 @@ def create_admin_api(database_path, open_database, prepare_attempts, advance_att
                 "recentVerificationRefs": [base + "/verifications"],
                 "recentStateChangeRefs": [base + "/state-history"],
                 "measurementsUrl": base + "/measurements",
-            }, headers=PRIVATE_HEADERS)
+            }
+            if wants_html(request):
+                direct = read_measurement_history(db, sensor, mode="direct", as_of=stamp)
+                mobile_history = read_measurement_history(db, sensor, mode="mobile", as_of=stamp)
+                return pages.sensor_detail(detail, admin[0], uuid4(), render_measurement_history(direct, mobile_history))
+            return JSONResponse(detail, headers={**PRIVATE_HEADERS, "Vary": "Accept"})
 
     @router.get("/admin/sensors/{sensorId}/measurements")
     def measurements(
@@ -193,7 +209,7 @@ def create_admin_api(database_path, open_database, prepare_attempts, advance_att
 
     @router.get("/admin/sensors/{sensorId}/verifications")
     def verifications(
-        sensorId: str, start: AwareDatetime | None = Query(None, alias="from"),
+        request: Request, sensorId: str, start: AwareDatetime | None = Query(None, alias="from"),
         end: AwareDatetime | None = Query(None, alias="to"), limit: int = Query(30, ge=1, le=100),
         cursor: str | None = None, admin=Depends(require_admin),
     ):
@@ -212,23 +228,30 @@ def create_admin_api(database_path, open_database, prepare_attempts, advance_att
                      limit + 1)).fetchall()
             actor_key = os.environ.get("SENSELOOP_TOKEN_KEY") or admin[1]
             entries = [verification_summary(db, row, actor_key) for row in rows]
-        return JSONResponse(page_result(entries, limit, lambda item: (item["startedAt"], item["sessionId"])),
-                            headers=PRIVATE_HEADERS)
+        page = page_result(entries, limit, lambda item: (item["startedAt"], item["sessionId"]))
+        if wants_html(request):
+            return pages.verification_list(sensor, page, {"from": iso(start), "to": iso(end), "limit": limit})
+        return JSONResponse(page, headers={**PRIVATE_HEADERS, "Vary": "Accept"})
 
     @router.get("/admin/attempts/{sessionId}")
-    def attempt_detail(sessionId: str, includeEvidence: bool = False, admin=Depends(require_admin)):
+    def attempt_detail(request: Request, sessionId: str, includeEvidence: bool = False,
+                       admin=Depends(require_admin)):
         with reader() as (db, _):
             row = db.execute("SELECT * FROM attempts WHERE session_id=?", (sessionId,)).fetchone() if (
                 has_table(db, "attempts")
             ) else None
             if row is None:
                 raise AdminError(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
-            return JSONResponse(verification_detail(db, row, os.environ.get("SENSELOOP_TOKEN_KEY") or admin[1],
-                                                    includeEvidence), headers=PRIVATE_HEADERS)
+            for_browser = wants_html(request)
+            detail = verification_detail(db, row, os.environ.get("SENSELOOP_TOKEN_KEY") or admin[1],
+                                         includeEvidence or for_browser)
+        if for_browser:
+            return pages.attempt_detail(detail, admin[0], uuid4())
+        return JSONResponse(detail, headers={**PRIVATE_HEADERS, "Vary": "Accept"})
 
     @router.get("/admin/sensors/{sensorId}/state-history")
     def state_history(
-        sensorId: str, start: AwareDatetime | None = Query(None, alias="from"),
+        request: Request, sensorId: str, start: AwareDatetime | None = Query(None, alias="from"),
         end: AwareDatetime | None = Query(None, alias="to"), limit: int = Query(30, ge=1, le=100),
         cursor: str | None = None, _=Depends(require_admin),
     ):
@@ -246,9 +269,12 @@ def create_admin_api(database_path, open_database, prepare_attempts, advance_att
             entries = []
             for row in rows:
                 before, after_view = (json.loads(row[column]) for column in ("before_json", "after_json"))
+                evidence = sorted(set(before.get("evidenceRefs", ())) | set(after_view.get("evidenceRefs", ())))
+                retained = stored_observation_refs(db, evidence)
                 entries.append({
                     "eventId": row["event_id"], "changedAt": row["changed_at"], "changeReason": row["reason"],
-                    "actorPseudonym": row["actor"] or None, "rawAvailable": False, "evidenceRefs": [],
+                    "actorPseudonym": row["actor"] or None, "rawAvailable": bool(retained),
+                    "evidenceRefs": evidence, "retainedObservationRefs": retained,
                     "evaluatedAt": after_view["evaluatedAt"], "ruleVersion": after_view["analysisRuleVersion"],
                     "operationVersion": after_view["operationVersion"],
                     "gapSourceBefore": before["gapClass"], "gapSourceAfter": after_view["gapClass"],
@@ -260,26 +286,28 @@ def create_admin_api(database_path, open_database, prepare_attempts, advance_att
                            ("ActiveReasonCodes", [reason["code"] for reason in item["activeReasons"]]),
                        )},
                 })
-        return JSONResponse(page_result(entries, limit, lambda item: (item["changedAt"], item["eventId"])),
-                            headers=PRIVATE_HEADERS)
+        page = page_result(entries, limit, lambda item: (item["changedAt"], item["eventId"]))
+        if wants_html(request):
+            return pages.history_list(sensor, page, {"from": iso(start), "to": iso(end), "limit": limit})
+        return JSONResponse(page, headers={**PRIVATE_HEADERS, "Vary": "Accept"})
 
-    @router.post("/admin/sensors/{sensorId}/operations")
-    def operations(sensorId: str, body: SensorOperation, _=Depends(require_csrf)):
+    def write_sensor_operation(sensorId, body):
         sensor = known_sensor(sensorId)
         if body.safetyRestrictionActive and body.operationState != "UNAVAILABLE":
             raise AdminError(422, "VALIDATION_ERROR", "안전 제한은 참여 불가 상태에서만 설정할 수 있습니다.")
-        location = next((item for item in mission_items() if item.sensorId == sensor), None)
         with closing(open_database()) as db, db:
             prepare_attempts(db)
+            map_snapshot = read_map_snapshot(db)
+            location = next((item for item in mission_items(db, map_snapshot) if item.sensorId == sensor), None)
             stamp = clock()
             advance_attempts(db, stamp)
 
             def apply():
-                if read_operation(db, sensor)[3] != body.expectedVersion:
-                    return 409, error_body("OPERATION_VERSION_CONFLICT", "운영 상태를 새로 조회하세요.")
                 as_of = datetime.fromisoformat(stamp)
                 view = analysis_views(db, as_of, [sensor])[sensor]
-                before = sensor_summary(db, sensor, as_of, view, location)
+                before = sensor_summary(db, sensor, as_of, view, location, map_snapshot)
+                if before["operationVersion"] != body.expectedVersion:
+                    return 409, error_body("OPERATION_VERSION_CONFLICT", "운영 상태를 새로 조회하세요.")
                 requested = body.operationState
                 if requested not in ("INSPECTION_PENDING", "UNAVAILABLE"):
                     requested = "GENERAL"
@@ -295,16 +323,20 @@ def create_admin_api(database_path, open_database, prepare_attempts, advance_att
                         safety_cancel(db, row, body.reason, stamp, "admin", version)
                 eligible = view.high_reasons & view.field_recheck_codes if requested == "GENERAL" else set()
                 reconcile_campaigns(db, sensor, eligible, ANALYSIS_RULE_VERSION, stamp, reset=True)
-                after = sensor_summary(db, sensor, as_of, view, location)
-                record_sensor_state(db, after, before=before, actor="admin", reason=body.reason)
+                after = sensor_summary(db, sensor, as_of, view, location, map_snapshot)
+                record_sensor_state(db, after, before=before, actor="admin", reason=body.reason, reasons=view.reasons)
                 return 200, {**after, "changedAt": stamp}
 
             code, result = admin_write(db, "sensor-operation", body.requestId,
                                        {"sensorId": sensor, **body.model_dump(mode="json")}, apply)
+        return code, result
+
+    @router.post("/admin/sensors/{sensorId}/operations")
+    def operations(sensorId: str, body: SensorOperation, _=Depends(require_csrf)):
+        code, result = write_sensor_operation(sensorId, body)
         return JSONResponse(result, status_code=code, headers=PRIVATE_HEADERS)
 
-    @router.post("/admin/attempts/{sessionId}/safety-cancel")
-    def cancel_for_safety(sessionId: str, body: SafetyCancel, _=Depends(require_csrf)):
+    def write_safety_cancellation(sessionId, body):
         with closing(open_database()) as db, db:
             prepare_attempts(db)
             stamp = clock()
@@ -322,6 +354,42 @@ def create_admin_api(database_path, open_database, prepare_attempts, advance_att
 
             code, result = admin_write(db, "safety-cancel", body.requestId,
                                        {"sessionId": sessionId, **body.model_dump(mode="json")}, apply)
+        return code, result
+
+    @router.post("/admin/attempts/{sessionId}/safety-cancel")
+    def cancel_for_safety(sessionId: str, body: SafetyCancel, _=Depends(require_csrf)):
+        code, result = write_safety_cancellation(sessionId, body)
         return JSONResponse(result, status_code=code, headers=PRIVATE_HEADERS)
+
+    def browser_write(fields, admin, model, apply, target):
+        csrf = fields.pop("csrfToken", None)
+        if not same_token(csrf, admin[0]):
+            return pages.frame("요청 확인 실패", pages.pages_link(target, "다시 조회"), status=403)
+        try:
+            if model is SensorOperation:
+                safety = fields.get("safetyRestrictionActive")
+                if safety not in (None, "true"):
+                    return pages.frame("안전 제한 값 확인", pages.pages_link(target, "다시 조회"), status=422)
+                fields["safetyRestrictionActive"] = safety == "true"
+            code, result = apply(model.model_validate(fields))
+        except ValidationError:
+            return pages.frame("필수 입력 확인", pages.pages_link(target, "다시 조회"), status=422)
+        except AdminError as exc:
+            code, result = exc.response.status_code, json.loads(exc.response.body)
+        if code == 200:
+            return RedirectResponse(target, status_code=303, headers=PRIVATE_HEADERS)
+        return pages.frame(result["error"]["message"], pages.pages_link(target, "다시 조회"), status=code)
+
+    @router.post("/admin/sensors/{sensorId}/operations/form", include_in_schema=False)
+    def operations_form(sensorId: str, fields=Depends(form_fields), admin=Depends(require_admin)):
+        target = "/admin/sensors/" + quote(sensorId, safe="")
+        return browser_write(fields, admin, SensorOperation, lambda body: write_sensor_operation(sensorId, body),
+                             target)
+
+    @router.post("/admin/attempts/{sessionId}/safety-cancel/form", include_in_schema=False)
+    def safety_form(sessionId: str, fields=Depends(form_fields), admin=Depends(require_admin)):
+        target = "/admin/attempts/" + quote(sessionId, safe="")
+        return browser_write(fields, admin, SafetyCancel, lambda body: write_safety_cancellation(sessionId, body),
+                             target)
 
     return router

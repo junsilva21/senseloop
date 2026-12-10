@@ -92,18 +92,18 @@ def login_configuration():
 
 async def form_fields(request: Request):
     if request.headers.get("content-type", "").split(";", 1)[0].lower() != "application/x-www-form-urlencoded":
-        raise AdminError(422, "VALIDATION_ERROR", "로그인 양식 형식을 확인하세요.")
+        raise AdminError(422, "VALIDATION_ERROR", "요청 양식 형식을 확인하세요.")
     data = bytearray()
     try:
         async for part in request.stream():
             data.extend(part)
             if len(data) > 8192:
                 raise ValueError
-        fields = parse_qs(data.decode(), keep_blank_values=True, max_num_fields=3, errors="strict")
+        fields = parse_qs(data.decode(), keep_blank_values=True, max_num_fields=8, errors="strict")
         if any(len(values) != 1 for values in fields.values()):
             raise ValueError
     except (ValueError, UnicodeError):
-        raise AdminError(422, "VALIDATION_ERROR", "로그인 양식 형식을 확인하세요.") from None
+        raise AdminError(422, "VALIDATION_ERROR", "요청 양식 형식을 확인하세요.") from None
     return {name: values[0] for name, values in fields.items()}
 
 
@@ -134,12 +134,22 @@ def authenticated_session(database_path, request):
     return admin
 
 
+def wants_html(request):
+    accept = request.headers.get("Accept", "")
+    return "text/html" in accept and "application/json" not in accept
+
+
 def register_auth_routes(router, database_path):
     def connect():
         return sqlite3.connect(database_path())
 
     def require_session(request: Request):
-        return authenticated_session(database_path, request)
+        try:
+            return authenticated_session(database_path, request)
+        except AdminError as exc:
+            if exc.response.status_code == 401 and wants_html(request):
+                exc.response = RedirectResponse("/admin/login", status_code=303, headers=PRIVATE_HEADERS)
+            raise
 
     def require_csrf(request: Request, admin=Depends(require_session)):
         if not same_token(request.headers.get("X-CSRF-Token"), admin[0]):
