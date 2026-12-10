@@ -21,7 +21,6 @@ from admin_quality_view import (
 )
 from measurement_quality_store import StoredQuality, read_quality_checkpoints, read_recent_quality_transitions
 from direct_history_pipeline import KST
-from field_ble_quality_store import BleCheckpointIncompatible
 from sensor_measurement_history import read_direct_measurement_history, read_measurement_history
 from sensor_analysis.history import canonical_sensor
 from sensor_read_model import (
@@ -34,6 +33,15 @@ basic = HTTPBasic(auto_error=False, realm="SenseLoop Admin")
 template = Template(Path(__file__).with_name("admin_sensors.html").read_text(encoding="utf-8"))
 LEVEL_NAMES = {"LOW": "낮음", "MEDIUM": "중간", "HIGH": "높음", None: "미산출"}
 STATE_NAMES = {"NORMAL": "정상", "CAUTION": "주의", "INSPECTION_CANDIDATE": "점검 후보", "PENDING": "판정 보류"}
+CHECKPOINT_ERRORS = {
+    "VERSION_MISMATCH": "규칙 버전 불일치 · 마이그레이션 필요",
+    "MISSING_META": "체크포인트 버전 정보 누락 · 복구 필요",
+    "INCOMPLETE": "체크포인트 저장 불완전 · 복구 필요",
+    "INVALID_DATA": "체크포인트 데이터 해석 오류 · 복구 필요",
+    "STORAGE_ERROR": "체크포인트 저장 구조 오류 · 복구 필요",
+    "AS_OF_UNSUPPORTED": "체크포인트보다 이전 시각 조회 불가",
+    "INCOMPATIBLE": "체크포인트 호환성 확인 필요",
+}
 REASON_NAMES = {
     "DIRECT_DELAYED": "Direct 지연 · 5분 이상",
     "DIRECT_STALE": "Direct 장시간 미갱신 · 1시간 이상",
@@ -129,17 +137,18 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
             db.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             now = datetime.now(timezone.utc)
             direct = read_direct_snapshots(db, as_of=now, max_sync_lag=max_sync_lag)
-            try:
-                fields = read_field_evidence(db, as_of=now)
-            except BleCheckpointIncompatible:
-                raise HTTPException(503, "현장 BLE 체크포인트 규칙 또는 저장 상태 확인 필요") from None
+            fields = read_field_evidence(db, as_of=now)
             quality = read_quality_checkpoints(db, as_of=now)
             quality_events = read_recent_quality_transitions(db, selected, as_of=now) if selected else ()
             # Read the worker's stored BLE summary; initial bootstrap can use raw replay.
             for sensor_id, field in fields.items():
-                if field.ble_quality is not None:
+                if field.ble_checkpoint_error is not None:
+                    quality.pop((sensor_id, "ble"), None)
+                elif field.ble_quality is not None:
                     quality[(sensor_id, "ble")] = StoredQuality(field.ble_quality.report, False)
             selected_ble = fields[selected].ble_quality if selected else None
+            if selected and fields[selected].ble_checkpoint_error:
+                quality_events = tuple(entry for entry in quality_events if entry[0].scope.mode != "ble")
             if selected_ble is not None:
                 report = selected_ble.report
                 ble_events = tuple((event, report.rule_version) for event in reversed(report.transitions))
@@ -152,11 +161,20 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                 read_measurement_history(db, selected, mode="mobile", as_of=now) if selected else None
             )
 
-        checkpoint_at = next(iter(fields.values())).ble_checkpoint_at
-        checkpoint_note = (
-            f"현장 BLE 체크포인트 {display_time(checkpoint_at)} KST · 이후 관측은 다음 갱신 때 반영"
-            if checkpoint_at is not None else "현장 BLE 체크포인트 생성 전 · 보존 원본 재생"
-        )
+        field_summary = next(iter(fields.values()))
+        checkpoint_at = field_summary.ble_checkpoint_at
+        checkpoint_error = field_summary.ble_checkpoint_error
+        checkpoint_error_label = CHECKPOINT_ERRORS.get(checkpoint_error, "체크포인트 확인 필요")
+        if checkpoint_error is not None:
+            checkpoint_note = (
+                f"현장 BLE 판정 보류 · {checkpoint_error_label} · 기존 기록 보존 · "
+                "Direct/Mobile 및 미션 완료 자료는 별도 표시"
+            )
+        else:
+            checkpoint_note = (
+                f"현장 BLE 체크포인트 {display_time(checkpoint_at)} KST · 이후 관측은 다음 갱신 때 반영"
+                if checkpoint_at is not None else "현장 BLE 체크포인트 생성 전 · 보존 원본 재생"
+            )
         listed = []
         selected_detail = ""
         for sensor_id, status in direct.items():
@@ -165,7 +183,9 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
             missing = quality_missing_inputs(quality, sensor_id)
             if not status.latest_available or status.last_direct_at is None:
                 missing.append("최신 Direct 자료")
-            if field.ble_measurement is None:
+            if field.ble_checkpoint_error is not None:
+                missing.append("현장 BLE 판정 보류 · " + checkpoint_error_label)
+            elif field.ble_measurement is None:
                 missing.append("현장 BLE 측정 시각 근거 부족")
             state, level = summarize_confirmed_reasons(
                 status, field, missing_inputs=tuple(missing),
@@ -173,7 +193,13 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
             )
             labels = [display_reason(reason) for reason in (status.reason, field.ble_reason, field.ble_data_reason) if reason]
             labels += [escape(reason_label(scope, reason.code)) for scope, reason in quality_reasons]
-            reasons = " / ".join(labels) or "확인된 활성 사유 없음"
+            reasons = " / ".join(labels) or (
+                "현재 확인된 Research 활성 사유 없음" if field.ble_checkpoint_error else "확인된 활성 사유 없음"
+            )
+            if field.ble_checkpoint_error:
+                reasons += " / 현장 BLE 판정 보류"
+            ble_observed = ("판정 보류" if field.ble_checkpoint_error
+                            else display_time(field.last_ble_observed_at))
             direct_sync = (
                 display_reason(status.unavailable_reason or "HISTORY_NOT_CHECKED")
                 if not status.latest_available
@@ -183,7 +209,9 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
             if selected == sensor_id:
                 gap = "이력 없음" if field.field_gap_ms is None else f"{field.field_gap_ms // 3_600_000}시간 경과"
                 ble = field.ble_measurement
-                if ble is None:
+                if field.ble_checkpoint_error:
+                    ble_detail = "<dt>최근 BLE 측정 시각(시각 검증)</dt><dd>판정 보류 · 기존 근거 보존</dd>"
+                elif ble is None:
                     ble_detail = "<dt>최근 BLE 측정 시각(시각 검증)</dt><dd>미확인</dd>"
                 else:
                     age = f"{ble.age.total_seconds():.6f}".rstrip("0").rstrip(".")
@@ -203,7 +231,7 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                     f"<dt>마지막 Direct 수집 완료</dt><dd>{display_time(status.checked_at)}</dd>"
                     f"<dt>최신 Direct 수집 실패</dt><dd>{display_time(status.failed_at, '기록 없음')}</dd>"
                     f"<dt>현장 BLE 분석 방식</dt><dd>{escape(checkpoint_note)}</dd>"
-                    f"<dt>최근 적격 BLE 관측 (사건 A)</dt><dd>{display_time(field.last_ble_observed_at)}</dd>"
+                    f"<dt>최근 적격 BLE 관측 (사건 A)</dt><dd>{ble_observed}</dd>"
                     f"{ble_detail}"
                     f"<dt>마지막 미션 최종 완료 (사건 B)</dt><dd>{last_completed} · {gap}</dd>"
                     f"<dt>분석 규칙</dt><dd>{ANALYSIS_RULE_VERSION}</dd>"
@@ -211,6 +239,7 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                     + render_quality_detail(
                         sensor_id, quality, quality_events,
                         ble_references=field.ble_quality.references if field.ble_quality else None,
+                        ble_checkpoint_error=checkpoint_error_label if field.ble_checkpoint_error else None,
                     )
                 )
             if need not in ("ALL", level or "UNKNOWN"):
@@ -220,7 +249,7 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                 f'<td><span class="state {state.lower()}">{STATE_NAMES[state]}</span></td>'
                 f"<td>{LEVEL_NAMES[level]}</td><td>{reasons}</td>"
                 f"<td>{display_time(status.last_direct_at)}<small>{direct_sync}</small></td>"
-                f"<td>{display_time(field.last_ble_observed_at)}</td>"
+                f"<td>{ble_observed}</td>"
                 f"<td>{last_completed}</td></tr>"
             )
 

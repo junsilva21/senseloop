@@ -262,9 +262,14 @@ class FieldBleCheckpointTest(unittest.TestCase):
         self.seed_error()
         self.refresh(10)
         self.modify("DELETE FROM field_ble_checkpoints WHERE sensor=?", (SENSOR,))
-        with self.assertRaises(HTTPException) as err:
-            self.html(11, SENSOR)
-        self.assertEqual(503, err.exception.status_code)
+        with patch("sensor_read_model.observation_rows", side_effect=AssertionError("unsafe raw fallback")):
+            page = self.html(11, SENSOR)
+        self.assertIn("체크포인트 저장 불완전", page)
+        self.assertIn("class=\"state pending\"", page)
+        self.assertNotIn("현장 BLE 체크포인트 생성 전", page)
+        self.assertEqual("INCOMPLETE", self.field(11).ble_checkpoint_error)
+        with self.assertRaises(BleCheckpointIncompatible):
+            self.refresh(11)
 
     def test_worker_refreshes_automatically_without_changing_report_format(self):
         from direct_sync_worker import main
@@ -305,9 +310,11 @@ class FieldBleCheckpointTest(unittest.TestCase):
         self.modify("UPDATE field_ble_meta SET version='future-unsupported'")
         with self.assertRaises(BleCheckpointIncompatible):
             self.refresh(11)
-        with self.assertRaises(HTTPException) as err:
-            self.html(11)
-        self.assertEqual(503, err.exception.status_code)
+        with patch("sensor_read_model.observation_rows", side_effect=AssertionError("unsafe raw fallback")):
+            page = self.html(11)
+        self.assertIn("규칙 버전 불일치", page)
+        self.assertIn("현장 BLE 판정 보류", page)
+        self.assertEqual("VERSION_MISMATCH", self.field(11).ble_checkpoint_error)
         self.assertEqual(3, self.rows("SELECT count(*) FROM field_ble_inputs")[0][0])
 
     def test_historical_query_cannot_leak_newer_snapshot(self):

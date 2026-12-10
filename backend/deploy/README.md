@@ -129,6 +129,10 @@ DB 삭제나 초기화, API 서비스 중단으로 해결하지 않는다.
 일치시키고, 최초 갱신 전에는 관리자 원본 재생 안내가 나오며 이후에는 반영 시각이
 표시되는지 확인한다. stderr/journal에서 `Field BLE checkpoint: imported=...` 및
 `Field BLE checkpoint deferred: database busy` 로그를 확인한다.
+`Field BLE checkpoint unavailable [VERSION_MISMATCH]` 등 체크포인트 자체 오류 시
+기존 BLE 데이터는 보존되고 Direct/Mobile 수집은 계속된다. 관리자에는 BLE 판정 보류가
+표시되며, 기존 Direct 수집 상태는 확인할 수 있다. 운영 DB의 규칙 버전 문자열 변경이나
+체크포인트 삭제로 우회하지 않는다. 마이그레이션은 배포 담당자와 별도 협의한다.
 
 실제 OCI에서 수집과 조회가 동시에 발생할 때 목록/상세 응답시간, HTTP 실패,
 DB 잠금, 갱신 지연을 확인한다. 로컬 측정과 재현 방법 및 Raw 보존 주의사항은

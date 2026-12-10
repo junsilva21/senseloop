@@ -6,6 +6,7 @@ only sensors with new committed inputs (event-time replay handles late/conflicti
 evidence). No network I/O or mission/game writes in this module.
 """
 import json
+import sqlite3
 from collections import defaultdict
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
@@ -28,7 +29,22 @@ DISPLAY_HISTORY_LIMIT = 20
 
 
 class BleCheckpointIncompatible(RuntimeError):
-    """The old derived ledger must not be overwritten with a new rule implicitly."""
+    """Checkpoint cannot safely be interpreted; never overwrite it implicitly."""
+
+    def __init__(self, message, *, code="INCOMPATIBLE"):
+        super().__init__(message)
+        self.code = code
+
+
+def is_checkpoint_storage_error(exc: sqlite3.Error) -> bool:
+    """Local SQL/schema/constraint errors only, within a checkpoint operation.
+
+    Do not mask a missing DB, corruption, I/O failure, full disk or other
+    shared-database failures. BUSY/LOCKED have their own retry policy.
+    """
+    return (getattr(exc, "sqlite_errorcode", 0) & 0xff) in (
+        sqlite3.SQLITE_ERROR, sqlite3.SQLITE_SCHEMA, sqlite3.SQLITE_CONSTRAINT,
+    )
 
 
 @dataclass(frozen=True)
@@ -105,14 +121,36 @@ def _prepare(db):
 
 
 def _meta(db):
-    if not _exists(db, "field_ble_meta"):
-        return None
-    row = db.execute("SELECT revision,version,refreshed_at FROM field_ble_meta WHERE id=1").fetchone()
+    row = (db.execute("SELECT revision,version,refreshed_at FROM field_ble_meta WHERE id=1").fetchone()
+           if _exists(db, "field_ble_meta") else None)
     if row is None:
+        # An absent version is a new bootstrap only when no old ledger exists.
+        for table in ("field_ble_inputs", "field_ble_checkpoints", "field_ble_transitions"):
+            if _exists(db, table) and db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                raise BleCheckpointIncompatible(
+                    "Field BLE checkpoint metadata is missing; repair required.", code="MISSING_META")
         return None
     if row[1] != STORE_VERSION:
-        raise BleCheckpointIncompatible("Field BLE checkpoint rule version differs; migration required.")
-    return row[0], datetime.fromisoformat(row[2])
+        raise BleCheckpointIncompatible(
+            "Field BLE checkpoint rule version differs; migration required.", code="VERSION_MISMATCH")
+    try:
+        at = datetime.fromisoformat(row[2])
+        if at.utcoffset() is None or not isinstance(row[0], int) or row[0] < 1:
+            raise ValueError("Invalid checkpoint metadata")
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise BleCheckpointIncompatible(
+            "Field BLE checkpoint metadata is invalid; repair required.", code="INVALID_DATA") from exc
+    return row[0], at
+
+
+def _require_complete(db, sensors):
+    marks = ",".join("?" for _ in sensors)
+    if not _exists(db, "field_ble_checkpoints") or {
+        row[0] for row in db.execute(
+            f"SELECT sensor FROM field_ble_checkpoints WHERE sensor IN ({marks})", sensors)
+    } != set(sensors):
+        raise BleCheckpointIncompatible(
+            "Field BLE checkpoint is incomplete; repair required.", code="INCOMPLETE")
 
 
 def _measurement(payload):
@@ -245,11 +283,19 @@ def refresh_field_ble_checkpoints(db_path: HistoryDatabase, *, as_of=None) -> Re
             return RefreshResult(0, 0, None)
         with db:
             db.execute("BEGIN IMMEDIATE")
+            existing = _meta(db)
+            if existing is not None:
+                _require_complete(db, SENSORS)
+                if not all(_exists(db, table) for table in ("field_ble_inputs", "field_ble_transitions")):
+                    raise BleCheckpointIncompatible(
+                        "Field BLE checkpoint ledger is incomplete; repair required.", code="INCOMPLETE")
             _prepare(db)
         # Coherent source/ledger snapshot; release read lock before CPU replay.
         db.execute("BEGIN")
         try:
             previous = _meta(db)
+            if previous is not None:
+                _require_complete(db, SENSORS)
             if previous and as_of < previous[1]:
                 return RefreshResult(0, 0, previous[1])
             raw_new = list(observation_rows(db, SENSORS, only_new=True))
@@ -266,17 +312,21 @@ def refresh_field_ble_checkpoints(db_path: HistoryDatabase, *, as_of=None) -> Re
         finally:
             db.rollback()
 
-        new_rows = []
-        for raw in raw_new:
-            item = _input(*raw, as_of)
-            if item is not None:
-                new_rows.append(item)
-                archives[item[2]].append(item)
-        if previous is not None:
-            dirty = {item[2] for item in new_rows}
-        # Serialize the summaries and transitions before taking a write lock.
-        derived = [_encode_sensor(sensor, _rebuild(archives[sensor], as_of))
-                   for sensor in sorted(dirty)]
+        try:
+            new_rows = []
+            for raw in raw_new:
+                item = _input(*raw, as_of)
+                if item is not None:
+                    new_rows.append(item)
+                    archives[item[2]].append(item)
+            if previous is not None:
+                dirty = {item[2] for item in new_rows}
+            # Serialize the summaries and transitions before taking a write lock.
+            derived = [_encode_sensor(sensor, _rebuild(archives[sensor], as_of))
+                       for sensor in sorted(dirty)]
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError) as exc:
+            raise BleCheckpointIncompatible(
+                "Field BLE stored input cannot be decoded; repair required.", code="INVALID_DATA") from exc
 
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -295,22 +345,32 @@ def refresh_field_ble_checkpoints(db_path: HistoryDatabase, *, as_of=None) -> Re
 
 
 def read_field_ble_checkpoint(db, *, as_of, sensors=SENSORS):
-    """Bounded read: no raw observation scans or evaluation after bootstrap."""
-    meta = _meta(db)
-    if meta is None:
-        return None
-    if meta[1] > as_of:
-        # Do not fall back to raw-only history when older raw rows may have
-        # expired. The current admin view is not a historical receipt query.
-        raise BleCheckpointIncompatible("Requested time precedes the stored field BLE checkpoint.")
-    marks = ",".join("?" for _ in sensors)
-    result = {
-        sensor: StoredFieldBle(_stamp_or_none(observed), _measurement(measurement), _load_quality(quality))
-        for sensor, observed, measurement, quality in db.execute(f"""SELECT sensor,observed_at,
-            measurement_json,quality_json FROM field_ble_checkpoints WHERE sensor IN ({marks})""",
-            sensors)
-    }
-    if set(result) != set(sensors):
-        # A partial/corrupted materialization cannot silently appear normal.
-        raise BleCheckpointIncompatible("Field BLE checkpoint is incomplete; repair required.")
-    return FieldBleCheckpoint(meta[1], result)
+    """Bounded, strict read. The caller decides how to present unavailable BLE."""
+    try:
+        meta = _meta(db)
+        if meta is None:
+            return None
+        if meta[1] > as_of:
+            # Do not fall back to raw-only history when older raw rows may have expired.
+            raise BleCheckpointIncompatible(
+                "Requested time precedes the stored field BLE checkpoint.", code="AS_OF_UNSUPPORTED")
+        _require_complete(db, sensors)
+        if not all(_exists(db, table) for table in ("field_ble_inputs", "field_ble_transitions")):
+            raise BleCheckpointIncompatible(
+                "Field BLE checkpoint ledger is incomplete; repair required.", code="INCOMPLETE")
+        marks = ",".join("?" for _ in sensors)
+        result = {
+            sensor: StoredFieldBle(_stamp_or_none(observed), _measurement(measurement), _load_quality(quality))
+            for sensor, observed, measurement, quality in db.execute(f"""SELECT sensor,observed_at,
+                measurement_json,quality_json FROM field_ble_checkpoints WHERE sensor IN ({marks})""",
+                sensors)
+        }
+        return FieldBleCheckpoint(meta[1], result)
+    except sqlite3.Error as exc:
+        if not is_checkpoint_storage_error(exc):
+            raise
+        raise BleCheckpointIncompatible(
+            "Field BLE checkpoint schema cannot be read; repair required.", code="STORAGE_ERROR") from exc
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError) as exc:
+        raise BleCheckpointIncompatible(
+            "Field BLE checkpoint data cannot be decoded; repair required.", code="INVALID_DATA") from exc
