@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from direct_history_pipeline import saved_result, utc
 from direct_status import DirectReason
 from sensor_analysis.history import SENSORS, canonical_sensor
+from sensor_analysis.quality import QualityReason
 
 ANALYSIS_RULE_VERSION = "v2026-11-22"
 STRICT_NEGATIVE_MS = 75_000
@@ -218,13 +219,16 @@ def read_field_evidence(
 
 def summarize_confirmed_reasons(
     direct: DirectSnapshot, field: FieldEvidence, *, missing_inputs: tuple[str, ...],
+    quality_reasons: tuple[QualityReason, ...] = (),
 ) -> tuple[str, str | None]:
-    """Apply C-04 to confirmed Direct/BLE reasons and the caller's input coverage."""
-    if field.ble_reason == "BLE_NO_OBSERVATION_REPEATED":
+    """Apply C-04 to confirmed Direct/BLE/quality reasons and input coverage."""
+    if (field.ble_reason == "BLE_NO_OBSERVATION_REPEATED"
+            or any(reason.state == "INSPECTION_CANDIDATE" for reason in quality_reasons)):
         return "INSPECTION_CANDIDATE", "HIGH"
     if direct.reason == DirectReason.STALE:
         return "CAUTION", "HIGH"
-    if direct.reason == DirectReason.DELAYED or field.ble_reason == "BLE_NO_OBSERVATION_SINGLE":
+    if (direct.reason == DirectReason.DELAYED or field.ble_reason == "BLE_NO_OBSERVATION_SINGLE"
+            or any(reason.state == "CAUTION" for reason in quality_reasons)):
         return "CAUTION", "MEDIUM"
     if missing_inputs:
         return "PENDING", None
