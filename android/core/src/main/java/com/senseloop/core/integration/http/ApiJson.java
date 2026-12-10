@@ -3,6 +3,7 @@ package com.senseloop.core.integration.http;
 import com.senseloop.core.integration.api.CancelRequest;
 import com.senseloop.core.integration.api.GameStateDto;
 import com.senseloop.core.integration.api.GpsAuthRequest;
+import com.senseloop.core.integration.api.MissionDto;
 import com.senseloop.core.integration.api.RewardDto;
 import com.senseloop.core.integration.api.SensorBindingDto;
 import com.senseloop.core.integration.api.SessionViewDto;
@@ -147,6 +148,25 @@ final class ApiJson {
         d.lastSettledAt = string(m, "lastSettledAt");
         d.serverNow = string(m, "serverNow");
         return d;
+    }
+
+    static List<MissionDto> missions(String json) {
+        List<Object> items = list(rootObject(json), "items");
+        if (items == null) throw new JsonFormatException("items가 없다");
+        List<MissionDto> result = new ArrayList<>(items.size());
+        for (Object item : items) {
+            Map<String, Object> mission = asObject(item, "items[]");
+            Boolean eligible = bool(mission, "eligible");
+            Long cooldown = longValue(mission, "cooldownRemainingMs");
+            if (eligible == null || cooldown == null || cooldown < 0) {
+                throw new JsonFormatException("미션 참여 가능 여부 또는 대기 시간이 올바르지 않다");
+            }
+            result.add(new MissionDto(requireString(mission, "sensorId"),
+                    requireString(mission, "locationName"), requireString(mission, "participationMode"),
+                    string(mission, "unavailableReason"), intValue(mission, "recommendationScore"),
+                    eligible, cooldown));
+        }
+        return result;
     }
 
     /** 관측 A 응답 {"results":[{eventId,status,reasonCode,qualification}, ...]} */

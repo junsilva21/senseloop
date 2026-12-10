@@ -8,10 +8,10 @@ android {
         targetSdk 35
         versionCode 1
         versionName '0.1-ui-demo'
-        // SenseLoop Backend 주소. 기본값은 폰의 127.0.0.1:8000이다. PC 서버에는 `adb reverse tcp:8000 tcp:8000`으로 연결한다.
-        // 다른 주소를 쓰려면 빌드 때 -PsenseloopServerUrl=http://192.168.0.10:8000 을 준다(http는 network_security_config에 허용한 주소만 된다).
-        buildConfigField 'String', 'SENSELOOP_SERVER_URL',
-                '"' + (project.findProperty('senseloopServerUrl') ?: 'http://127.0.0.1:8000') + '"'
+        // 서버 주소를 명시한 빌드에서는 게임 UI를 실제 API에 연결한다.
+        def serverUrl = project.findProperty('senseloopServerUrl')?.toString()?.trim()
+        buildConfigField 'boolean', 'SENSELOOP_LIVE_BACKEND', serverUrl ? 'true' : 'false'
+        buildConfigField 'String', 'SENSELOOP_SERVER_URL', '"' + (serverUrl ?: 'http://127.0.0.1:8000') + '"'
     }
     buildFeatures {
         buildConfig true
@@ -21,7 +21,6 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 }
-// UI-only preview: actual Retrofit, GPS and BLE remain owned by their teammates.
 
 dependencies {
     // Android Core(01) 모듈: BLE 파싱·GPS 판정·HP·완료 근거·관측 큐

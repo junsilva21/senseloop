@@ -5,28 +5,24 @@ import android.os.SystemClock;
 import com.senseloop.core.integration.KeyValueStore;
 import com.senseloop.core.integration.ServerTimeTracker;
 import com.senseloop.core.integration.api.CoreServerApi;
+import com.senseloop.core.integration.http.HttpCoreServerApi;
 import com.senseloop.core.session.queue.InMemoryObservationQueueStore;
 import com.senseloop.core.session.queue.ObservationQueue;
 import com.senseloop.core.session.store.CompletionEvidenceStore;
 import com.senseloop.core.session.store.InMemoryCompletionEvidenceStore;
 
+import kr.ac.cbnu.senseloop.BuildConfig;
 import kr.ac.cbnu.senseloop.MainActivity;
 import kr.ac.cbnu.senseloop.UiIntegrationContract;
 
 /**
  * Core 어댑터를 MainActivity에 연결하는 진입점.
  *
- * 사용법(서버 클라이언트가 준비된 뒤, MainActivity.onCreate 끝에서 한 줄):
- * <pre>
- *   CoreIntegration.install(this, coreServerApi, backendAdapter);
- * </pre>
- * - coreServerApi: CoreServerApi의 Retrofit 구현(아직 없음, Core 다음 작업)
- * - backendAdapter: 미션 목록·지갑·도감 등을 처리하는 Backend 담당 어댑터(없으면 null)
- * 이 클래스는 MainActivity를 고치지 않고도 연결할 수 있게 만든 것이다. 지금은 아무 곳에서도 부르지 않으므로 앱은 기존 MOCK UI 그대로 실행된다.
+ * Core와 게임 UI가 같은 서버 주소 및 계정 토큰을 공유한다.
  *
- * 저장소 주의: 관측 큐와 완료 근거 저장소는 아직 메모리 구현이다. 앱 프로세스가 끝나면 사라진다.
- *   F3 FR-63·FR-95는 프로세스 종료 뒤에도 남아야 한다고 요구하므로, 실서버 연동 전에 Room/SQLite 구현으로 바꿔야 한다(6단계 ④, 필수).
- *   시작 requestId와 미확인 원세션 ID는 이미 SharedPreferences(commit)에 저장한다.
+ * 관측 큐와 완료 근거는 앱 프로세스가 실행 중인 동안 메모리에 저장한다.
+ * F3 FR-63·FR-95의 프로세스 종료 후 복구에는 영속 저장소가 필요하다.
+ * 시작 requestId와 미확인 원세션 ID는 SharedPreferences에 저장한다.
  */
 public final class CoreIntegration {
     private static ObservationQueue queue;
@@ -34,13 +30,22 @@ public final class CoreIntegration {
     private static AndroidClock clock;
     private static ServerTimeTracker serverTime;
     private static CoreUiAdapter current;
+    private static BackendUiAdapter currentBackend;
 
     private CoreIntegration() {}
+
+    public static synchronized CoreUiAdapter install(MainActivity activity) {
+        HttpCoreServerApi api = CoreServerFactory.createHttp(activity, BuildConfig.SENSELOOP_SERVER_URL);
+        BackendUiAdapter backend = new BackendUiAdapter(activity, api);
+        CoreUiAdapter adapter = install(activity, api, backend);
+        currentBackend = backend;
+        return adapter;
+    }
 
     public static synchronized CoreUiAdapter install(MainActivity activity, CoreServerApi api,
                                                      UiIntegrationContract backendDelegate) {
         if (activity == null || api == null) throw new IllegalArgumentException("activity·api");
-        if (current != null) current.shutdown();
+        uninstall(current);
         if (clock == null) {
             clock = new AndroidClock(activity);
             serverTime = new ServerTimeTracker(clock);
@@ -57,5 +62,13 @@ public final class CoreIntegration {
         current = adapter;
         activity.setIntegration(adapter); // UI가 LOAD_GAME·RESTORE_SESSIONS 등을 보낸다
         return adapter;
+    }
+
+    public static synchronized void uninstall(CoreUiAdapter adapter) {
+        if (adapter == null || adapter != current) return;
+        if (currentBackend != null) currentBackend.close();
+        currentBackend = null;
+        current = null;
+        adapter.shutdown();
     }
 }

@@ -25,7 +25,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 
+import kr.ac.cbnu.senseloop.corebridge.CoreIntegration;
 import kr.ac.cbnu.senseloop.corebridge.CorePermissions;
+import kr.ac.cbnu.senseloop.corebridge.CoreUiAdapter;
 
 /**
  * 4번 담당 Android Game UI/UX implementation preview.
@@ -88,13 +90,17 @@ public class MainActivity extends Activity {
     private String pendingStartRequestId = null;
     private String rewardAnimatedSessionId = null;
     private UiIntegrationContract.Surface overlaySurface = null;
-    private UiIntegrationContract integrations; // null until team Core/Backend connects an adapter
+    private UiIntegrationContract integrations;
+    private CoreUiAdapter coreAdapter;
     private UiIntegrationContract.GameSummary liveGame;
     private UiIntegrationContract.WalletSummary liveWallet;
     private UiIntegrationContract.PickaxeSummary livePickaxe;
     private UiIntegrationContract.MissionItem liveSelectedMission;
     private List<UiIntegrationContract.MissionItem> liveRecommended;
     private List<UiIntegrationContract.MissionItem> liveManual;
+    private boolean gameLoadFailed;
+    private boolean recommendedLoadFailed;
+    private boolean manualLoadFailed;
 
     /** Interface installation is opt-in; UI preview works without credentials or API keys. */
     public void setIntegration(UiIntegrationContract integrations) {
@@ -177,6 +183,7 @@ public class MainActivity extends Activity {
         if (summary == null) return;
         runOnUiThread(() -> {
             liveGame = summary;
+            gameLoadFailed = false;
             if (screen == Screen.MISSIONS) bindMissions();
             if (screen == Screen.DETAIL) bindDetail();
         });
@@ -185,9 +192,16 @@ public class MainActivity extends Activity {
     public void applyMissionList(boolean manual, List<UiIntegrationContract.MissionItem> missions) {
         if (missions == null) return;
         runOnUiThread(() -> {
-            if (manual) liveManual = missions; else liveRecommended = missions;
+            if (manual) {
+                liveManual = missions;
+                manualLoadFailed = false;
+            } else {
+                liveRecommended = missions;
+                recommendedLoadFailed = false;
+            }
             if (screen == Screen.MISSIONS) renderMissionList();
-            if (screen == Screen.DETAIL && liveSelectedMission != null) {
+            if (screen == Screen.DETAIL && manualTab == manual && selectedSensor != null) {
+                liveSelectedMission = null;
                 for (UiIntegrationContract.MissionItem mission : missions) {
                     if (selectedSensor.equals(mission.sensorId)) {
                         liveSelectedMission = mission;
@@ -196,6 +210,19 @@ public class MainActivity extends Activity {
                 }
                 bindDetail();
             }
+        });
+    }
+
+    public void applyExplorationLoadFailure(UiIntegrationContract.Event event) {
+        runOnUiThread(() -> {
+            switch (event) {
+                case LOAD_GAME: gameLoadFailed = true; break;
+                case LOAD_MANUAL: manualLoadFailed = true; break;
+                case LOAD_RECOMMENDED: recommendedLoadFailed = true; break;
+                default: return;
+            }
+            if (screen == Screen.MISSIONS) renderMissionList();
+            if (screen == Screen.DETAIL) bindDetail();
         });
     }
 
@@ -390,8 +417,16 @@ public class MainActivity extends Activity {
         });
         // Never auto-resume mining when the Activity or process restarts.
         // Core/Backend must check server occupancy and persisted original session before any resume.
-        visibility(R.id.demoBanner, integrations == null);
-        show(Screen.MISSIONS);
+        if (BuildConfig.SENSELOOP_LIVE_BACKEND) {
+            coreAdapter = CoreIntegration.install(this);
+        } else {
+            show(Screen.MISSIONS);
+        }
+    }
+
+    @Override protected void onDestroy() {
+        CoreIntegration.uninstall(coreAdapter);
+        super.onDestroy();
     }
 
     private void applySystemBarPadding() {
@@ -494,6 +529,11 @@ public class MainActivity extends Activity {
             }
             return;
         }
+        if (explorationLoadFailed()) {
+            showSurfaceState(UiIntegrationContract.Surface.MISSIONS, UiIntegrationContract.LoadState.ERROR, null);
+        } else {
+            hideSurfaceState(UiIntegrationContract.Surface.MISSIONS);
+        }
         List<UiIntegrationContract.MissionItem> data = manualTab ? liveManual : liveRecommended;
         if (data == null || data.isEmpty()) {
             TextView message = new TextView(this);
@@ -508,6 +548,10 @@ public class MainActivity extends Activity {
         for (UiIntegrationContract.MissionItem item : data) {
             addExploration(list, placeName(item.locationName), missionAvailability(item), item);
         }
+    }
+
+    private boolean explorationLoadFailed() {
+        return gameLoadFailed || (manualTab ? manualLoadFailed : recommendedLoadFailed);
     }
 
     private void addExploration(LinearLayout list, String place, String hint,
@@ -553,10 +597,12 @@ public class MainActivity extends Activity {
             UiIntegrationContract.MissionItem item = liveSelectedMission;
             boolean ready = item != null && item.eligible && liveGame != null
                     && liveGame.activeSessionId == null && liveGame.ownedCount + liveGame.reservedCount < 20
-                    && pendingStartRequestId == null;
+                    && pendingStartRequestId == null && !explorationLoadFailed();
             start.setEnabled(ready);
             start.setText(pendingStartRequestId == null ? "탐험 시작" : "탐험 준비 중…");
-            if (item != null && !item.eligible) {
+            if (explorationLoadFailed()) {
+                setText(R.id.txtExploreDirections, "탐험 목록으로 돌아가 연결을 다시 시도해 주세요.");
+            } else if (item != null && !item.eligible) {
                 setText(R.id.txtExploreDirections, missionAvailability(item));
             } else if (liveGame != null && liveGame.activeSessionId != null) {
                 setText(R.id.txtExploreDirections, "진행 중인 탐험을 먼저 확인해 주세요.");
@@ -1168,7 +1214,7 @@ public class MainActivity extends Activity {
         setText(R.id.txtStateTitle, loading ? "데이터를 불러오는 중" :
                 loadState == UiIntegrationContract.LoadState.EMPTY ? "표시할 내용이 없습니다" :
                         "데이터를 불러오지 못했습니다");
-        setText(R.id.txtStateMessage, loading ? "잠시만 기다려 주세요."
+        setText(R.id.txtStateMessage, message != null ? message : loading ? "잠시만 기다려 주세요."
                 : loadState == UiIntegrationContract.LoadState.EMPTY ? "새 소식이 생기면 여기에 보여 드릴게요."
                 : "잠시 후 다시 시도해 주세요.");
     }

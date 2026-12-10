@@ -5,6 +5,7 @@ import com.senseloop.core.integration.api.CancelRequest;
 import com.senseloop.core.integration.api.CoreServerApi;
 import com.senseloop.core.integration.api.GameStateDto;
 import com.senseloop.core.integration.api.GpsAuthRequest;
+import com.senseloop.core.integration.api.MissionDto;
 import com.senseloop.core.integration.api.SessionViewDto;
 import com.senseloop.core.integration.api.StartAttemptRequest;
 import com.senseloop.core.integration.http.JsonReader.JsonFormatException;
@@ -18,7 +19,7 @@ import java.util.List;
 /**
  * CoreServerApi의 HTTP 구현 (Backend API v1.3 경로 기준).
  *
- * 무엇인지: Core가 부르는 서버 호출 7개를 실제 HTTP 요청으로 보낸다. JDK의 HttpURLConnection만 쓴다.
+ * 무엇인지: Core와 게임 UI가 부르는 서버 요청에 JDK HttpURLConnection을 사용한다.
  * 왜 필요한지: 지금까지 서버 호출은 가짜 서버로만 시험했다. 실서버와 연동하려면 인터페이스 뒤에 진짜 구현이 있어야 한다.
  *   Retrofit을 쓰지 않은 이유: Core는 외부 라이브러리 없이 JVM에서 시험하는 규칙이다. 이 구현도 같은 방식으로 시험할 수 있다.
  * 어떻게 동작하는지
@@ -91,6 +92,11 @@ public final class HttpCoreServerApi implements CoreServerApi {
         return call("GET", "/api/v1/me/game", null, new Parser<GameStateDto>() {
             @Override public GameStateDto parse(String json) { return ApiJson.gameState(json); }
         });
+    }
+
+    public ApiResult<List<MissionDto>> getMissions(boolean manual) {
+        String view = manual ? "manual" : "recommended";
+        return call("GET", "/api/v1/missions?view=" + view, null, ApiJson::missions);
     }
 
     @Override public ApiResult<SessionViewDto> startAttempt(StartAttemptRequest request) {

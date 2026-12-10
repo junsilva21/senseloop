@@ -29,13 +29,15 @@ final class FakeServer implements AutoCloseable {
     static final class Received {
         final String method;
         final String path;
+        final String query;
         final String authorization;
         final String contentType;
         final byte[] body;
 
-        Received(String method, String path, String authorization, String contentType, byte[] body) {
+        Received(String method, String path, String query, String authorization, String contentType, byte[] body) {
             this.method = method;
             this.path = path;
+            this.query = query;
             this.authorization = authorization;
             this.contentType = contentType;
             this.body = body;
@@ -78,6 +80,7 @@ final class FakeServer implements AutoCloseable {
             @Override public void handle(HttpExchange ex) throws IOException {
                 byte[] body = readAll(ex.getRequestBody());
                 received.add(new Received(ex.getRequestMethod(), ex.getRequestURI().getRawPath(),
+                        ex.getRequestURI().getRawQuery(),
                         ex.getRequestHeaders().getFirst("Authorization"),
                         ex.getRequestHeaders().getFirst("Content-Type"), body));
                 Reply reply;
