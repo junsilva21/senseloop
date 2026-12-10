@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch, sentinel
 
 from direct_history_batch import DirectBatchResult
-from direct_sync_worker import run_cycle
+from direct_sync_worker import run_cycle, run_sync_cycle
 
 
 NOW = datetime(2026, 12, 9, 8, tzinfo=timezone.utc)
@@ -50,3 +50,30 @@ class DirectSyncWorkerTest(unittest.TestCase):
         self.assertTrue(all(report["complete"] for report in resumed))
         self.assertEqual(first["start"], collect.call_args_list[1].kwargs["start"])
         self.assertEqual(first["end"], collect.call_args_list[1].kwargs["end"])
+
+    @patch("direct_sync_worker.collect_mobile_batch", return_value=COMPLETE)
+    @patch("direct_sync_worker.collect_direct_batch", return_value=COMPLETE)
+    def test_mobile_bootstrap_uses_own_jobs_after_direct_is_already_complete(self, direct, mobile):
+        self.run_worker()
+        direct.reset_mock()
+        reports = run_sync_cycle(self.path, sentinel.client, INTERVAL, clock=lambda: NOW)
+        direct.assert_not_called()
+        self.assertEqual(["mobile"], [item["mode"] for item in reports])
+        mobile.assert_called_once()
+        self.assertIs(sentinel.client, mobile.call_args.args[1])
+        self.assertEqual(NOW - timedelta(days=1), mobile.call_args.kwargs["start"])
+        self.assertEqual(NOW, mobile.call_args.kwargs["end"])
+        next_reports = run_sync_cycle(
+            self.path, sentinel.client, INTERVAL, clock=lambda: NOW + INTERVAL,
+        )
+        self.assertEqual(["direct","mobile"], [item["mode"] for item in next_reports])
+        self.assertIs(direct.call_args.args[1], mobile.call_args.args[1])
+        self.assertEqual(NOW, mobile.call_args.kwargs["start"])
+
+    @patch("direct_sync_worker.collect_mobile_batch", return_value=COMPLETE)
+    @patch("direct_sync_worker.collect_direct_batch")
+    def test_direct_rate_limit_defers_mobile_for_entire_cycle(self, direct, mobile):
+        direct.return_value = DirectBatchResult((), WAITING, NOW+timedelta(seconds=30))
+        reports = run_sync_cycle(self.path, sentinel.client, INTERVAL, clock=lambda: NOW)
+        self.assertEqual(["direct"], [item["mode"] for item in reports])
+        mobile.assert_not_called()

@@ -29,7 +29,16 @@ Invoke-RestMethod http://127.0.0.1:8000/health | ConvertTo-Json -Compress
 ## Direct history 정기 수집 워커 실행 조건
 
 - **동일 `RESEARCH_API_KEY`당 수집 워커 프로세스는 반드시 하나만 실행합니다.** 여러 서버나 컨테이너에서 같은 키를 공유할 때도 전체 배포 기준으로 한 개만 실행합니다.
-- 배포 및 재시작 시 기존 수집 워커가 완전히 종료된 것을 확인한 뒤 새 워커를 시작합니다. 정기 워커가 실행 중인 동안에는 같은 키로 `--once` 실행이나 별도의 수동 Direct 수집 작업을 동시에 실행하지 않습니다.
+- 배포 및 재시작 시 기존 수집 워커가 완전히 종료된 것을 확인한 뒤 새 워커를 시작합니다. 정기 워커가 실행 중인 동안에는 같은 키로 `--once` 실행이나 별도의 수동 Direct/Mobile 수집 작업을 동시에 실행하지 않습니다.
 - 재시작할 때는 기존 SQLite DB 경로를 재사용해 미완료 구간, 저장된 커서와 HTTP 429·503의 재시도 가능 시각이 이어지도록 합니다.
 
 현재 중복 실행 방지는 단일 워커의 순차 처리와 배포 운영 조건을 전제로 합니다.
+
+Direct와 Mobile을 모두 수집할 때는 기존 워커에 `--include-mobile` 옵션을 추가합니다. 두 경로는 하나의 HTTP 클라이언트와 SQLite DB를 공유하여 호출 간격 및 429·503 재시도 대기를 적용합니다. Mobile은 기존 Direct 완료 구간과 별도로 최근 24시간을 초기 수집합니다.
+
+```powershell
+# backend 폴더, Research 환경변수 및 팀 DB 경로 설정 후
+py -m direct_sync_worker --db ".\senseloop_dev.sqlite3" --include-mobile
+```
+
+기존 명령의 기본 동작은 Direct 수집입니다. 단일 실행 검증은 기존 워커를 종료한 상태에서 위 명령에 `--once`를 추가합니다. Mobile history는 연구실에 저장된 측정 자료이며 SenseLoop의 BLE 현장 검증 또는 미션 완료 근거와 독립입니다.
