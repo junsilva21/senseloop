@@ -274,14 +274,17 @@ def _recovery(old, reasons, direct, field, quality, sensor, ble_ok, refs):
             return {"cause": "NEW_VALID_DIRECT", "evidence": direct}
         return None
     if code in NEGATIVE_CODES:
+        # Recovery is independent of today's negative reason code. A trusted
+        # positive observation can close the old episode even if a later
+        # negative has already opened a new SINGLE or REPEATED reason.
+        if (prior["last_negative_performed_at"] is not None
+                and _later(field["observed_at"], prior["last_negative_performed_at"])
+                and _later(field["observed_at"], prior["observed_at"])):
+            return {"cause": "NEW_QUALIFIED_OBSERVATION",
+                    "source_recovered_at": field["observed_at"], "evidence": field}
         repeated = reasons.get("ble:BLE_NO_OBSERVATION_REPEATED")
         if code == "BLE_NO_OBSERVATION_SINGLE" and repeated is not None:
             return {"cause": "PROMOTED_TO_REPEATED", "evidence": repeated["evidence"]}
-        if (not any(item["code"] in NEGATIVE_CODES for item in reasons.values())
-                and prior["last_negative_performed_at"] is not None
-                and _later(field["observed_at"], prior["last_negative_performed_at"])
-                and _later(field["observed_at"], prior["observed_at"])):
-            return {"cause": "NEW_QUALIFIED_OBSERVATION", "evidence": field}
         return None
     if code == "BLE_DATA_STALE":
         measured = field["measurement"]
@@ -352,11 +355,9 @@ def _record_sensor(db, sensor, now, row, direct, field, quality, ble_ok, config)
                                    and old["confirmed_at"] is not None):
                 recovery = _quality_clear_event(db,sensor,old,quality,field,_stamp(now),
                                                 current["activated_at"] if current else None)
-        if source_trusted and old["code"] in NEGATIVE_CODES:
-            previous_performed = old["evidence"]["last_negative_performed_at"]
-            if previous_performed is not None and _later(proof["observed_at"],previous_performed):
-                recovery = {"cause":"NEW_QUALIFIED_OBSERVATION","evidence":proof}
-        if recovery is None and current is None:
+        # Check all previous negative episodes, including changed or recurring
+        # reasons. _recovery rejects BLE refresh errors and stale observations.
+        if recovery is None and (current is None or old["code"] in NEGATIVE_CODES):
             recovery = _recovery(old, all_reasons, direct, proof, quality, sensor, ble_ok,
                                  field.ble_quality.references if field.ble_quality else {})
         if recovery is not None:
