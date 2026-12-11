@@ -2,7 +2,7 @@
 
 ## 범위 및 운영 경계
 
-- 연구실 API v4 API1의 `GET /sensor/api/map`은 JSON 배열이며 query/API 키가 없다.
+- 연구실 API v4 API1의 `GET /sensor/api/map/`은 JSON 배열이며 query/API 키가 없다.
   기존 `RESEARCH_BASE_URL`에 경로를 붙인다. 자동 리다이렉트와 요청 내부 재시도는 하지 않는다.
 - map은 **팀 전체 60초에 최대 한 번**이다. OCI에서 전용 워커 하나만 시작하며
   기존 Direct/Mobile history 워커와는 별개다. Android, 관리자 요청, 다른 서버/개발 PC에서는
@@ -93,3 +93,11 @@ py -m unittest discover -s tests -v
 ```
 
 테스트는 모의 HTTP와 임시 DB만 사용하며 실제 연구실 API나 OCI의 DB를 변경하지 않는다.
+
+
+## 관리자 및 미션에서 캐시 사용
+
+관리자는 센서별 마지막 map 확인 시각과 Direct/Mobile 행의 현재·보존 여부를 센서 상세에서 확인한다.
+map에 포함된 좌표만으로 접근을 허용하지 않는다. 팀이 확인한 센서 위치 파일을 API 서비스에 설정하고,
+확인된 센서별로 map 좌표 사용을 지정한다. 조회 실패와 부분 응답은 history 분석 사유와 별도로 표시한다.
+배포 전 연구실에 map/history의 Retry-After 적용 범위를 확인한다.

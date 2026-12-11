@@ -8,12 +8,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.error import URLError
 
 from analysis_reevaluation import (
     AnalysisOwnerUnavailable, AnalysisRequestConflict, analysis_owner,
     enqueue_analysis_recheck, run_analysis_cycle,
 )
-from analysis_recheck_worker import main
+from analysis_recheck_worker import main, publish_analysis
+from mobile_history_pipeline import collect_mobile_window
 from direct_history_pipeline import collect_direct_window
 from test_sensor_read_model import HistorySource
 from field_ble_quality_store import RefreshResult, STORE_VERSION, refresh_field_ble_checkpoints
@@ -296,6 +298,54 @@ class AnalysisReevaluationTest(unittest.TestCase):
             with self.assertRaises(HistoryDatabaseUnavailable):
                 self.cycle()
         self.assertFalse(self.path.exists())
+
+    def test_history_windows_trigger_one_evaluation_only_after_success(self):
+        self.cycle(publish=publish_analysis)
+        self.move(5)
+        args = dict(sensor=SENSOR, start=self.clock - timedelta(hours=2), end=self.clock, clock=lambda: self.clock)
+        failure = collect_direct_window(self.path, HistorySource(URLError("offline")), **args)
+        self.assertFalse(failure.complete)
+        self.assertEqual([], self.rows("SELECT kind FROM analysis_recheck_requests"))
+        for kind, collect in (("direct", collect_direct_window), ("mobile", collect_mobile_window)):
+            sample = {"sensor": SENSOR, "mode": kind, "timestamp": (self.clock-timedelta(minutes=70)).timestamp(),
+                      "temp": 23, "co2": 540}
+            self.assertTrue(collect(self.path, HistorySource([sample]), **args).complete)
+            self.assertTrue(collect(self.path, HistorySource(AssertionError("duplicate")), **args).complete)
+        self.assertEqual([("DIRECT_HISTORY",), ("MOBILE_HISTORY",)],
+                         self.rows("SELECT kind FROM analysis_recheck_requests ORDER BY kind"))
+        result = self.cycle(publish=publish_analysis)
+        self.assertEqual((False, 1, 2), (result.full, result.sensors, result.processed))
+        self.assertEqual([("DIRECT_STALE",)], self.rows("SELECT code FROM analysis_reason_episodes"))
+        stored, = self.rows("SELECT payload FROM sensor_state_checkpoints WHERE sensor_id=?", (SENSOR,))
+        self.assertEqual("INSPECTION_PENDING", json.loads(stored[0])["operationState"])
+        self.assertEqual([], self.rows("SELECT * FROM sensor_recheck_campaigns"))
+        self.assertEqual("IDLE", self.cycle(publish=publish_analysis).status)
+
+    def test_admin_elapsed_time_excludes_history_request_latency(self):
+        from admin_read_model import analysis_views
+        measured = self.clock - timedelta(minutes=10)
+        sample = {"sensor": SENSOR, "mode": "direct", "timestamp": measured.timestamp(), "temp": 20, "co2": 500}
+        collect_direct_window(self.path, HistorySource([sample]), sensor=SENSOR,
+                              start=self.clock-timedelta(hours=1), end=self.clock,
+                              clock=lambda: self.clock+timedelta(minutes=2))
+        self.move(120)
+        with closing(sqlite3.connect(self.path)) as db:
+            view = analysis_views(db, self.clock, [SENSOR])[SENSOR]
+            detail, = [r for r in view.reasons if r["code"] == "DIRECT_DELAYED"]
+            self.assertEqual(600, detail["actualValue"])
+            self.assertEqual(300, detail["thresholdValue"])
+
+    def test_publisher_rolls_back_reason_and_ack_on_operation_write_failure(self):
+        self.cycle(publish=publish_analysis)
+        self.move(2)
+        self.observe("new-stale", self.clock, self.clock-timedelta(hours=2), enqueue=True)
+        with patch("analysis_recheck_worker.write_sensor_states", side_effect=RuntimeError("test failure")):
+            with self.assertRaisesRegex(RuntimeError, "test failure"):
+                self.cycle(publish=publish_analysis)
+        self.assertEqual([(None,)], self.rows("SELECT processed_at FROM analysis_recheck_requests"))
+        self.assertEqual([], self.rows("SELECT code FROM analysis_reason_episodes"))
+        self.assertEqual(1, self.cycle(publish=publish_analysis).processed)
+        self.assertEqual([("BLE_DATA_STALE",)], self.rows("SELECT code FROM analysis_reason_episodes"))
 
     def test_cli_logs_aggregate_and_missing_db_refuses_create(self):
         out=io.StringIO()

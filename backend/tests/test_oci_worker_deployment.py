@@ -39,6 +39,37 @@ class OciWorkerDeploymentTest(unittest.TestCase):
             *(["--include-mobile"] if include_mobile else []),
         ])
 
+    def test_external_analysis_does_not_run_a_second_checkpoint_writer(self):
+        self.path.touch()
+        with (patch("sys.argv", ["direct_sync_worker", "--db", str(self.path), "--once",
+                                 "--require-existing-db", "--external-analysis"]),
+              patch("direct_sync_worker.run_cycle", return_value=[]) as cycle,
+              patch("direct_sync_worker.refresh_field_ble_checkpoints") as ble,
+              patch("direct_sync_worker.checkpoint_sensor_states") as state,
+              patch("direct_sync_worker.publish_temperature_basis") as basis,
+              redirect_stderr(io.StringIO()) as captured):
+            self.assertEqual(0, main())
+        cycle.assert_called_once()
+        basis.assert_called_once()
+        ble.assert_not_called()
+        state.assert_not_called()
+        self.assertIn("external_analysis", captured.getvalue())
+
+    def test_systemd_delegation_keeps_the_existing_collection_options(self):
+        self.path.touch()
+        with (patch.dict("os.environ", {"SENSELOOP_EXTERNAL_ANALYSIS": "1"}),
+              self.cli(include_mobile=True),
+              patch("direct_sync_worker.run_sync_cycle", return_value=[]) as collect,
+              patch("direct_sync_worker.refresh_field_ble_checkpoints") as ble,
+              patch("direct_sync_worker.checkpoint_sensor_states") as state,
+              patch("direct_sync_worker.publish_temperature_basis") as temperature,
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(0, main())
+        collect.assert_called_once()
+        temperature.assert_called_once()
+        ble.assert_not_called()
+        state.assert_not_called()
+
     @patch("history_client.urlopen")
     def test_missing_database_prevents_collection_and_file_creation(self, request):
         with self.cli(), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
@@ -183,8 +214,9 @@ class OciWorkerDeploymentTest(unittest.TestCase):
             query = parse_qs(urlsplit(req.full_url).query)
             modes.add(query["mode"][0])
             if query["sensor"] == ["sensor 01"]:
-                # Also exercise both pipelines' failure-recording connections.
-                raise HTTPError(req.full_url, 403, "Forbidden", {}, None)
+                # A per-window failure exercises both pipelines. A shared 403
+                # would correctly stop the batch before Mobile could start.
+                raise HTTPError(req.full_url, 400, "Bad Request", {}, None)
             return io.BytesIO(b'{"rows":[],"next_cursor":null}')
 
         request.side_effect = fake_history

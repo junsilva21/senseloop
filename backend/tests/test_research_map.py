@@ -51,7 +51,7 @@ class ResearchMapTest(unittest.TestCase):
         client = MapClient("http://research.example:10021/", opener=opener)
         self.assertEqual([row()], client.fetch())
         request = opener.call_args.args[0]
-        self.assertEqual("/sensor/api/map", urlsplit(request.full_url).path)
+        self.assertEqual("/sensor/api/map/", urlsplit(request.full_url).path)
         self.assertEqual("", urlsplit(request.full_url).query)
         self.assertEqual("GET", request.get_method())
         self.assertNotIn("x-api-key", {key.lower() for key, _ in request.header_items()})

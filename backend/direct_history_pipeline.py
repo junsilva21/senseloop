@@ -9,6 +9,7 @@ from typing import Callable
 from urllib.error import HTTPError, URLError
 
 from analysis_policy import bind_policy, require_policy
+from analysis_requests import enqueue_analysis_recheck
 from direct_status import DirectReason, DirectStatus, evaluate_direct
 from history_database import HistoryDatabase, connect_history_database
 from history_client import HistoryClient, HistoryRetryLater
@@ -286,6 +287,8 @@ def collect_direct_window(
             (checked_at.isoformat(), reason.value if reason is not None else None, window_key),
         )
         db.execute("DELETE FROM direct_history_failures WHERE window_key = ?", (window_key,))
+        enqueue_analysis_recheck(db, sensor_id=sensor_id, kind="DIRECT_HISTORY",
+                                 event_key=window_key, requested_at=checked_at)
     return result
 
 
