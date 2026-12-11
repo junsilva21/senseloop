@@ -13,11 +13,12 @@ from decimal import Decimal
 from itertools import groupby
 from typing import Iterable
 
+from analysis_policy import SETTINGS
 from sensor_analysis.history import HistoryRow, SENSORS, history_row_fingerprint
 
-RULE_VERSION = "measurement-quality-2026-11-24"
-ERROR_WINDOW = timedelta(minutes=10)
-REQUIRED_SAMPLES = 3
+RULE_VERSION = SETTINGS.rule_version("measurement-quality-2026-11-24")
+ERROR_WINDOW = timedelta(seconds=SETTINGS.quality_error_window_seconds)
+REQUIRED_SAMPLES = SETTINGS.quality_required_samples
 
 
 @dataclass(frozen=True, order=True)
@@ -110,7 +111,7 @@ def _record(tracker: _Tracker, evidence: QualityEvidence) -> None:
     stamp = evidence.measured_at
     existing = tracker.samples.get(stamp)
     tracker.samples[stamp] = _merge(existing, evidence) if existing else evidence
-    # Only the three latest distinct timestamps can affect the next decision.
+    # Only the required latest distinct timestamps can affect the next decision.
     if len(tracker.samples) > REQUIRED_SAMPLES:
         del tracker.samples[min(tracker.samples)]
 

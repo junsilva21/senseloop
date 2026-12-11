@@ -2,6 +2,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 
+from analysis_policy import SETTINGS
+
 
 class DirectReason(str, Enum):
     DELAYED = "DIRECT_DELAYED"
@@ -46,9 +48,9 @@ def evaluate_direct(
     )
     age = max(timedelta(0), elapsed)
 
-    if age >= timedelta(hours=1):
+    if age >= timedelta(seconds=SETTINGS.direct_stale_seconds):
         reason = DirectReason.STALE
-    elif age >= timedelta(minutes=5):
+    elif age >= timedelta(seconds=SETTINGS.direct_delayed_seconds):
         reason = DirectReason.DELAYED
     else:
         reason = None

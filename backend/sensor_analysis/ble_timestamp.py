@@ -10,7 +10,9 @@ from binascii import Error as Base64Error
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-BLE_STALE_AFTER = timedelta(hours=1)
+from analysis_policy import SETTINGS
+
+BLE_STALE_AFTER = timedelta(seconds=SETTINGS.ble_stale_seconds)
 
 
 def aware_timestamp(value):

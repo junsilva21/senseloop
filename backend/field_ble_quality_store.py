@@ -12,6 +12,7 @@ from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 
+from analysis_policy import bind_policy, require_policy
 from history_database import HistoryDatabase, connect_history_database
 from measurement_quality_store import _evidence_list, _json, _load_report, _stamp, _stamp_or_none
 from sensor_analysis.ble_quality import (
@@ -286,11 +287,13 @@ def refresh_field_ble_checkpoints(db_path: HistoryDatabase, *, as_of=None) -> Re
     as_of = as_of or datetime.now(timezone.utc)
     as_of = datetime.fromisoformat(_stamp(as_of))
     with closing(connect_history_database(db_path)) as db:
+        require_policy(db)
         # No BLE observation schema yet; do not announce a completed bootstrap.
         if not _exists(db, "attempts") or not _exists(db, "observations"):
             return RefreshResult(0, 0, None)
         with db:
             db.execute("BEGIN IMMEDIATE")
+            bind_policy(db)
             existing = _meta(db)
             if existing is not None:
                 _require_complete(db, SENSORS)
@@ -366,6 +369,7 @@ def refresh_field_ble_checkpoints(db_path: HistoryDatabase, *, as_of=None) -> Re
 
 def read_field_ble_checkpoint(db, *, as_of, sensors=SENSORS):
     """Bounded, strict read. The caller decides how to present unavailable BLE."""
+    require_policy(db)
     try:
         meta = _meta(db)
         if meta is None:

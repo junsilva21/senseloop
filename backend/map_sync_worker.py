@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import sleep
 
+from analysis_policy import SETTINGS
 from history_database import ExistingHistoryDatabase, HistoryDatabaseUnavailable
 from research_map import MapClient, read_map_snapshot, sync_map
 
@@ -63,7 +64,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, required=True)
     parser.add_argument("--require-existing-db", action="store_true")
-    parser.add_argument("--interval-seconds", type=int, default=60)
+    parser.add_argument("--interval-seconds", type=int, default=SETTINGS.map_interval_seconds)
     commands = parser.add_mutually_exclusive_group()
     commands.add_argument("--once", action="store_true")
     commands.add_argument("--inspect", action="store_true", help="Read cache only; never call Research.")

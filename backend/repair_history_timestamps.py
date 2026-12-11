@@ -14,6 +14,7 @@ from pathlib import Path
 import sqlite3
 
 from direct_history_pipeline import completed_result, saved_result
+from analysis_policy import require_policy
 from history_database import ExistingHistoryDatabase, connect_history_database
 from measurement_quality_store import (
     WINDOW_TABLES, initialize_quality_path, prepare_quality_storage,
@@ -177,6 +178,7 @@ def rebuild_path(db, sensor, mode):
 
 def repair(db):
     """Caller owns a single explicit transaction. Do not commit here."""
+    require_policy(db)
     if not all(exists(db, table) for table in ("direct_history_assessments", "history_sync_pages")):
         raise RepairError("Research history tables are missing; confirm the database path.")
     count = pending_candidates(db)

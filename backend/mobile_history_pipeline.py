@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable
 from urllib.error import HTTPError, URLError
 
+from analysis_policy import bind_policy, require_policy
 from direct_history_batch import HistoryBatchResult, collect_history_batch
 from direct_history_pipeline import KST, first_assessment, prepare_storage, utc
 from history_database import HistoryDatabase, connect_history_database
@@ -49,6 +50,9 @@ def collect_mobile_window(
     key = json.dumps(["mobile-analysis-v1", sensor_id, start.isoformat(), end.isoformat()])
 
     with closing(connect_history_database(db_path)) as db:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            bind_policy(db)
         # The existing assessment table stores both modes and retains first decisions.
         prepare_storage(db)
         prepare_quality_storage(db)
@@ -90,6 +94,7 @@ def collect_mobile_window(
         )
 
     def store_assessments(db, page_number, rows):
+        require_policy(db)
         evaluated_at = utc(clock())
         (stamp,) = db.execute(
             "SELECT last_mobile_at FROM mobile_history_windows WHERE window_key=?", (key,),
@@ -111,6 +116,7 @@ def collect_mobile_window(
 
     def unavailable(message, retry_after_seconds=None):
         with closing(connect_history_database(db_path)) as db, db:
+            require_policy(db)
             db.execute(
                 """UPDATE mobile_history_windows SET failed_at=?, error=?
                    WHERE window_key=? AND checked_at IS NULL""",
@@ -138,6 +144,7 @@ def collect_mobile_window(
 
     checked_at = utc(clock())
     with closing(connect_history_database(db_path)) as db, db:
+        require_policy(db)
         store_completed_quality_window(db, sensor_id, "mobile", key, checked_at)
         db.execute(
             """UPDATE mobile_history_windows SET checked_at=?, failed_at=NULL, error=NULL

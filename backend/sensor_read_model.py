@@ -2,9 +2,12 @@
 
 import json
 import sqlite3
+
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+
+from analysis_policy import SETTINGS, require_policy
 
 from direct_history_pipeline import saved_result, utc
 from direct_status import DirectReason
@@ -34,6 +37,10 @@ def managed_sensors(sensors):
     return tuple(result)
 
 
+# Preserve the legacy base version used by the approved defaults.
+ANALYSIS_RULE_VERSION = SETTINGS.rule_version(ANALYSIS_RULE_VERSION)
+
+
 def has_table(db: sqlite3.Connection, table: str) -> bool:
     return db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,),
@@ -61,6 +68,7 @@ def read_direct_snapshots(
     max_sync_lag: timedelta | None = None,
 ) -> dict[str, DirectSnapshot]:
     """Return last confirmed Direct reasons alongside the newest sync outcome."""
+    require_policy(db)
     ids = managed_sensors(sensors)
     as_of = utc(as_of)
     result = {sensor: DirectSnapshot(sensor) for sensor in ids}
@@ -152,11 +160,11 @@ def negative_reason(records, after: datetime | None) -> str | None:
     for user, performed_at, confirmed_at in records:
         if after is not None and performed_at <= after:
             continue
-        cutoff = confirmed_at - timedelta(hours=24)
+        cutoff = confirmed_at - timedelta(seconds=SETTINGS.negative_window_seconds)
         accepted = [event for event in accepted if event[1] > cutoff]
         if performed_at > cutoff:
             if any(
-                user != other_user or abs(performed_at - earlier) >= timedelta(hours=6)
+                user != other_user or abs(performed_at - earlier) >= timedelta(seconds=SETTINGS.negative_independent_seconds)
                 for other_user, earlier in accepted
             ):
                 return "BLE_NO_OBSERVATION_REPEATED"
@@ -170,6 +178,7 @@ def read_field_evidence(
     db: sqlite3.Connection, *, as_of: datetime, sensors=SENSORS,
 ) -> dict[str, FieldEvidence]:
     """Read qualified observation A and finalized completion B independently."""
+    require_policy(db)
     ids = managed_sensors(sensors)
     as_of = utc(as_of)
     completed: dict[str, datetime] = {}
