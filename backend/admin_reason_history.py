@@ -30,6 +30,7 @@ CODES = {
 MODES = {"direct": "Direct", "mobile": "Mobile", "ble": "현장 BLE"}
 METRICS = {"TEMP": "온도", "CO2": "CO₂", "ECO2": "eCO₂", "GAS_UNKNOWN": "종류 미확정 가스",
            "TIMESTAMP": "측정 시각"}
+UNCONFIRMED_REASONS = {"LEGACY_NEGATIVE_SOURCE_UNIDENTIFIED": "기존 미수신 요약 이력 · 원세션 식별 불가 · 기존 근거 보존"}
 CERTAINTY = {"CONFIRMED": "기록상 활성", "UNCONFIRMED": "확인 보류 · 기존 근거 유지",
              "CLEARED": "종료"}
 ACTIONS = {"ACTIVATED": "활성", "IMPORTED_UNCONFIRMED": "확인 보류 상태로 기록",
@@ -135,6 +136,12 @@ def read_admin_reason_history(db, sensor, *, as_of, days="7", cursor=None, limit
             return {"status":"UNAVAILABLE"}
         row["initial"]=payload(row.pop("initial_json"))
         row["confirmed"]=payload(row.pop("confirmed_json"))
+        if row["certainty"] == "UNCONFIRMED":
+            latest=db.execute("""SELECT after_json FROM analysis_reason_events
+                WHERE episode_id=? AND sensor_id=? AND evaluated_at<=?
+                ORDER BY evaluated_at DESC,event_id DESC LIMIT 1""",
+                (row["episode_id"],sensor,mark[0])).fetchone()
+            row["unconfirmed_reason"]=payload(latest[0]).get("unconfirmed_reason") if latest else None
     conditions=["e.sensor_id=?","e.evaluated_at<=?"]
     values=[sensor,mark[0]]
     if since is not None:
@@ -446,6 +453,9 @@ def _detail(data,row,checker,title):
         items.append(("종료 사유",escape(cause)))
     if data.get("certainty")=="UNCONFIRMED":
         items.append(("판정","확인 보류 · 기존 활성 근거 보존"))
+        explanation=label(UNCONFIRMED_REASONS,data.get("unconfirmed_reason"),"")
+        if explanation:
+            items.append(("미확인 사유",escape(explanation)))
     return ('<details><summary>'+escape(title)+'</summary>'+dl(items)+
             evidence_html(data,row,checker)+'</details>')
 
@@ -490,8 +500,11 @@ def render_admin_reason_history(db,sensor,*,as_of,days="7",cursor=None,query=Non
         for row in history["active"]:
             initial=row["initial"]
             confirmed=row["confirmed"]
-            state=label(CERTAINTY,row["certainty"])
-            active.append(_row((_scope(row),escape(state),_time(row["first_detected_at"]),
+            state=escape(label(CERTAINTY,row["certainty"]))
+            reason=label(UNCONFIRMED_REASONS,row.get("unconfirmed_reason"),"")
+            if reason:
+                state+="<small>"+escape(reason)+"</small>"
+            active.append(_row((_scope(row),state,_time(row["first_detected_at"]),
                 _time(row["last_confirmed_at"]),_time(row["last_evaluated_at"]),
                 duration(row["first_detected_at"],row["last_evaluated_at"]),
                 _detail(confirmed,row,checker,"최근 확인 근거")+_detail(initial,row,checker,"최초 활성 근거"))))
