@@ -5,7 +5,7 @@
     <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:id="@+id/txtCollectionCount"/>
     <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginBottom="8dp">
       <Button android:id="@+id/btnCollectionTab" style="@style/UiPrimaryButton" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="도감"/>
-      <Button android:id="@+id/btnInventoryTab" style="@style/UiSecondaryButton" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="보관함"/>
+      <Button android:layout_marginStart="8dp" android:id="@+id/btnInventoryTab" style="@style/UiSecondaryButton" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="보관함"/>
     </LinearLayout>
     <GridLayout android:id="@+id/gridCollection" android:layout_width="match_parent" android:layout_height="wrap_content" android:columnCount="3" android:useDefaultMargins="true"/>
   </LinearLayout>

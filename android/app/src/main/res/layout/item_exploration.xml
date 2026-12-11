@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent" android:layout_height="wrap_content"
-    android:layout_marginBottom="10dp" android:orientation="vertical"
+    android:layout_marginBottom="16dp" android:orientation="vertical"
     android:background="@drawable/bg_panel">
 
     <LinearLayout
@@ -9,7 +9,7 @@
         android:gravity="center_vertical" android:orientation="horizontal">
 
         <ImageView
-            android:layout_width="46dp" android:layout_height="46dp"
+            android:layout_width="56dp" android:layout_height="56dp"
             android:layout_marginEnd="10dp" android:background="@drawable/bg_egg_glow"
             android:importantForAccessibility="no" android:padding="5dp"
             android:scaleType="fitCenter" android:src="@drawable/egg_0" />
@@ -32,5 +32,5 @@
     <Button
         android:id="@+id/btnOpenExplore" style="@style/UiSecondaryButton"
         android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:layout_marginTop="8dp" android:text="탐험 보기" />
+        android:layout_marginTop="14dp" android:text="탐험 보기" />
 </LinearLayout>
