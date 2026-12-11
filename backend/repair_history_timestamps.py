@@ -1,7 +1,8 @@
 """One-off repair of legacy Research timestamp precision errors from SQLite raw pages.
 
 No network calls. Preview simulates the entire repair and rolls back. Apply requires
-an exclusive maintenance window and a new SQLite backup. Game/BLE data are untouched.
+an exclusive maintenance window and a new SQLite backup. Direct corrections
+request game temperature review for affected dates.
 """
 from __future__ import annotations
 
@@ -13,8 +14,9 @@ import os
 from pathlib import Path
 import sqlite3
 
-from direct_history_pipeline import completed_result, saved_result
+from direct_history_pipeline import KST, completed_result, saved_result
 from analysis_policy import require_policy
+from game_temperature import request_temperature_recheck
 from history_database import ExistingHistoryDatabase, connect_history_database
 from measurement_quality_store import (
     WINDOW_TABLES, initialize_quality_path, prepare_quality_storage,
@@ -183,6 +185,7 @@ def repair(db):
         raise RepairError("Research history tables are missing; confirm the database path.")
     count = pending_candidates(db)
     affected = set()
+    temperature_days = set()
     restored = 0
     still_invalid = 0
     future = 0
@@ -213,6 +216,8 @@ def repair(db):
                    (stamp, new_errors, RULE_VERSION, ref))
         if sensor is not None and mode in WINDOW_TABLES:
             affected.add((sensor, mode))
+            if mode == "direct" and not errors:
+                temperature_days.add(at.astimezone(KST).date())
 
     if affected and exists(db, "measurement_quality_seen"):
         if db.execute("""SELECT 1 FROM measurement_quality_seen s
@@ -220,6 +225,8 @@ def repair(db):
                          WHERE a.fingerprint IS NULL LIMIT 1""").fetchone():
             raise RepairError("Retained quality evidence lacks original assessments; no changes made.")
     windows = sum(rebuild_path(db, sensor, mode) for sensor, mode in sorted(affected))
+    if temperature_days:
+        request_temperature_recheck(db, temperature_days)
     return {
         "legacyCandidates": count,
         "timestampReassessed": count - still_invalid,

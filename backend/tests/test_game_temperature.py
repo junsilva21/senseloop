@@ -8,7 +8,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from direct_history_pipeline import collect_direct_window
-from game_temperature import current_basis, publish_temperature_basis, type7
+from game_temperature import current_basis, publish_temperature_basis, request_temperature_recheck, type7
 from history_database import connect_history_database
 from sensor_analysis.history import SENSORS
 
@@ -57,6 +57,7 @@ class GameTemperatureTest(TestCase):
         first = datetime(2026, 12, 9, 15, tzinfo=timezone.utc)
         last = first + timedelta(days=1)
         start = last + timedelta(hours=4)
+        day = date(2026, 12, 10)
         for index, sensor in enumerate(SENSORS):
             rows = [{"sensor": sensor, "mode": "direct", "timestamp": (first + timedelta(minutes=i)).timestamp(),
                      "temp": 10 + i, "co2": 500} for i in range(31)] if index < 10 else []
@@ -75,12 +76,17 @@ class GameTemperatureTest(TestCase):
                 db.execute("UPDATE direct_history_assessments SET temperature='broken' WHERE fingerprint=?", (ref,))
             publish_temperature_basis(path, start)
             self.assertEqual([], basis())
+            with patch("game_temperature.read_temperature_dataset") as read:
+                publish_temperature_basis(path, start + timedelta(minutes=5))
+                read.assert_not_called()
             with db:
                 db.execute("INSERT INTO history_sync_pages VALUES (?,?,?,?)", page)
+                request_temperature_recheck(db, [day])
             publish_temperature_basis(path, start + timedelta(hours=1))
             self.assertEqual([], basis())
             with db:
                 db.execute("UPDATE direct_history_assessments SET temperature=? WHERE fingerprint=?", (temp, ref))
+                request_temperature_recheck(db, [day])
             publish_temperature_basis(path, start + timedelta(hours=2))
             published = basis()
             self.assertEqual(1, len(published))
@@ -88,7 +94,34 @@ class GameTemperatureTest(TestCase):
             self.assertEqual(start + timedelta(hours=2), datetime.fromisoformat(published[0][2]))
             with db:
                 db.execute("DELETE FROM history_sync_pages")
+                request_temperature_recheck(db, [day])
             with patch("game_temperature.read_temperature_dataset") as read:
                 publish_temperature_basis(path, start + timedelta(hours=3))
                 read.assert_not_called()
             self.assertEqual(published, basis())
+
+    def test_correction_after_read_snapshot_defers_publication(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "temperature.sqlite"
+        day = date(2026, 12, 10)
+        stamp = datetime(2026, 12, 10, 15, 30, tzinfo=timezone.utc)
+        dataset = SimpleNamespace(
+            complete=True, valid_sensor_count=10, independent_count=300,
+            records=tuple(SimpleNamespace(temperature_c=Decimal(i)) for i in range(300)),
+            dataset_version="fixture-dataset",
+        )
+
+        def correct_then_calculate(values, percentile):
+            with closing(connect_history_database(path)) as db, db:
+                request_temperature_recheck(db, [day])
+            return type7(values, percentile)
+
+        with patch("game_temperature.read_temperature_dataset", return_value=dataset) as read:
+            with patch("game_temperature.type7", side_effect=correct_then_calculate):
+                publish_temperature_basis(path, stamp)
+            with closing(connect_history_database(path)) as db:
+                self.assertIsNone(current_basis(db, stamp.isoformat(timespec="microseconds")))
+            retry_at = stamp + timedelta(minutes=1)
+            publish_temperature_basis(path, retry_at)
+            with closing(connect_history_database(path)) as db:
+                self.assertIsNotNone(current_basis(db, retry_at.isoformat(timespec="microseconds")))
+            self.assertEqual(2, read.call_count)
