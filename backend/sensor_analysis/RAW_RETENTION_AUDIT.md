@@ -95,11 +95,26 @@ cd backend
 py -m raw_retention_details --db "C:\path\to\backup.sqlite3" --days 7 --older-only
 ```
 
-특정 센서·경로의 전체 재계산 의존 구간(최근 구간도 포함)을 확인하려면:
+특정 센서·수집 경로에서 선택한 조회 구간만 확인하려면 (최근 구간도 포함):
 
 ```powershell
 py -m raw_retention_details --db "C:\path\to\backup.sqlite3" --sensor "sensor 01" --mode direct --limit 200 --offset 0
 ```
+
+위 필터는 **실제 원본이 저장된 수집 구간**을 선택하는 용도다. 판정 대상이 Direct인
+원본이 Mobile 구간에만 있을 수도 있으므로 선택한 센서·경로의 결과만으로 전체
+재처리 근거를 판단하지 않는다.
+
+전체 재처리 근거를 확인하려면 `--sensor`, `--mode`, `--older-only`를 모두 생략한다.
+
+```powershell
+py -m raw_retention_details --db "C:\path\to\backup.sqlite3" --limit 200 --offset 0
+```
+
+응답의 `next_offset`이 null이 될 때까지 같은 필터·limit에서 offset을 그 값으로
+바꾸어 다음 페이지를 확인한다. 변경되지 않는 백업본을 사용한다. 원본이 저장된
+구간과 실제 판정 대상 센서·경로가 다를 때에는
+`pending_legacy_raw_refs_in_window.assessment_paths`에서 판정 대상을 확인한다.
 
 - 각 행: 센서 ID, direct/mobile/unknown, 조회 시작·종료 시각(UTC), 완료 확인
   시각, 페이지 수, 원본 배열 원소 수, payload 바이트, 기존 집계 사유 및
