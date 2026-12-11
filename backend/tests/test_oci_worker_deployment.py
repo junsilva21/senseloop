@@ -214,8 +214,9 @@ class OciWorkerDeploymentTest(unittest.TestCase):
             query = parse_qs(urlsplit(req.full_url).query)
             modes.add(query["mode"][0])
             if query["sensor"] == ["sensor 01"]:
-                # Also exercise both pipelines' failure-recording connections.
-                raise HTTPError(req.full_url, 403, "Forbidden", {}, None)
+                # A per-window failure exercises both pipelines. A shared 403
+                # would correctly stop the batch before Mobile could start.
+                raise HTTPError(req.full_url, 400, "Bad Request", {}, None)
             return io.BytesIO(b'{"rows":[],"next_cursor":null}')
 
         request.side_effect = fake_history

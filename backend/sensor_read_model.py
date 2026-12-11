@@ -73,7 +73,19 @@ def read_direct_snapshots(
     ids = managed_sensors(sensors)
     as_of = utc(as_of)
     result = {sensor: DirectSnapshot(sensor) for sensor in ids}
+    # A held batch did not contact these sensors. A later completed window
+    # supersedes a hold even when it came from a compacted or retried job.
+    deferred = {}
+    if has_table(db, "direct_history_deferrals"):
+        deferred = dict(db.execute(
+            """SELECT sensor, MAX(end_at) FROM direct_history_deferrals
+               WHERE end_at<=? AND deferred_at<=? GROUP BY sensor""",
+            (as_of.isoformat(), as_of.isoformat()),
+        ))
     if not has_table(db, "direct_history_windows"):
+        for sensor in ids:
+            if sensor in deferred:
+                result[sensor] = DirectSnapshot(sensor, unavailable_reason="HISTORY_DEFERRED")
         return result
     has_table_failures = has_table(db, "direct_history_failures")
 
@@ -104,7 +116,12 @@ def read_direct_snapshots(
             as_of - datetime.fromisoformat(success[3]) > max_sync_lag
         )
         unavailable_reason = None
-        if failure_is_latest:
+        held_until = deferred.get(sensor)
+        if (held_until is not None and (success is None or held_until > success[3])
+                and (failed is None or held_until > failed[2])):
+            unavailable_reason = "HISTORY_DEFERRED"
+            failure_is_latest = False
+        elif failure_is_latest:
             unavailable_reason = failed[1]
         elif confirmed is None:
             unavailable_reason = "HISTORY_NOT_CHECKED"
@@ -194,7 +211,8 @@ def _negative_summary(records):
         return None, None
     selected = [records[i] for i in indices]
     # Only the protected history receives the session references. No user IDs.
-    proof = {"source_refs": "VERIFIED_SESSION_PROOF", "sessions": [{
+    proof = {"source_refs": "VERIFIED_SESSION_PROOF", "last_verified_session_id": records[-1].session_id,
+             "sessions": [{
         "session_id": event.session_id, "performed_at": event.performed_at.isoformat(),
         "stored_at": event.stored_at.isoformat(), "verified_at": event.verified_at.isoformat(),
         "qualified_scan_ms": event.qualified_scan_ms, "required_scan_ms": event.required_scan_ms,
@@ -245,8 +263,11 @@ def read_field_evidence(
             # Event A becomes available upon server verification/storage, not
             # final reward. Use the same cutoff as positive BLE checkpoint
             # evidence to avoid mixing a newer negative with an older positive.
-            for evidence in read_verified_negatives(db, sensors=ids, as_of=ble_as_of):
-                negatives[evidence.sensor_id].append(evidence)
+            # A known contradiction immediately invalidates the old proof.
+            # New negatives still wait for a coherent positive BLE checkpoint.
+            for evidence in read_verified_negatives(db, sensors=ids, as_of=as_of):
+                if evidence.verified_at <= ble_as_of:
+                    negatives[evidence.sensor_id].append(evidence)
 
             if checkpoint is None:
                 for sensor, session, payload, binding in observation_rows(db, ids):

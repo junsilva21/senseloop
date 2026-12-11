@@ -172,6 +172,6 @@ def collect_mobile_batch(
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> HistoryBatchResult[MobileHistoryResult]:
     return collect_history_batch(
-        db_path, client, collect_window=collect_mobile_window,
+        db_path, client, collect_window=collect_mobile_window, mode="mobile",
         start=start, end=end, sensors=sensors, clock=clock,
     )

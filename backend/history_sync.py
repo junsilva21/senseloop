@@ -42,14 +42,15 @@ def sync_next_page(
 
         # 요청 또는 응답 검증이 실패하면 저장된 커서는 그대로 남는다.
         page = fetch_page(cursor)
-        if not isinstance(page, dict) or "next_cursor" not in page:
-            raise ValueError("history 응답에 next_cursor가 없습니다.")
+        if not isinstance(page, dict):
+            raise ValueError("history 응답은 객체여야 합니다.")
 
         rows = page.get("rows")
-        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        if not isinstance(rows, list) or len(rows) > 5000 or any(not isinstance(row, dict) for row in rows):
             raise ValueError("history 응답의 rows는 객체 배열이어야 합니다.")
 
-        next_cursor = page["next_cursor"]
+        # The last page can omit the cursor or explicitly return null.
+        next_cursor = page.get("next_cursor")
         if next_cursor is not None:
             if not isinstance(next_cursor, str) or not next_cursor.strip():
                 raise ValueError("next_cursor는 비어 있지 않은 문자열 또는 null이어야 합니다.")

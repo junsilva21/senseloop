@@ -250,7 +250,7 @@ import map_sync_worker as map_worker
 from contextlib import nullcontext
 os.environ.update(RESEARCH_BASE_URL='https://example.invalid',RESEARCH_API_KEY='local-fake-key')
 db=sys.argv[1]
-for extra, expected in (([],37),(['--interval-seconds','42'],42)):
+for extra, expected in (([],7200),(['--interval-seconds','300'],3600),(['--interval-seconds','5400'],5400)):
     with patch.object(sys,'argv',['worker','--db',db,'--once',*extra]), \
          patch.object(worker,'HistoryClient'), \
          patch.object(worker,'refresh_field_ble_checkpoints',return_value=RefreshResult(0,0,None)), \
@@ -265,7 +265,7 @@ with patch.object(sys,'argv',['map','--db',db,'--once']), \
     assert run.call_args.kwargs['interval_seconds']==90
 """
         self.run_custom(["-c",script,str(self.path)],
-                        {"history_interval_seconds":37,"map_interval_seconds":90})
+                        {"history_interval_seconds":7200,"map_interval_seconds":90})
 
 
     def test_runtime_settings_revision_history_preserves_previous_version_and_first_use(self):

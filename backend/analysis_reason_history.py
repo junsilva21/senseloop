@@ -19,6 +19,7 @@ from measurement_quality_store import _evidence_list
 from sensor_analysis.history import SENSORS, RULE_VERSION as INPUT_VERSION
 from sensor_analysis.ble_quality import BLE_INPUT_RULE_VERSION
 from sensor_analysis.ble_timestamp import BLE_STALE_AFTER
+from sensor_analysis.negative_evidence import read_negative_retractions
 from sensor_analysis.quality import ERROR_WINDOW, REQUIRED_SAMPLES, QualityScope
 
 class ReasonHistorySnapshotChanged(RuntimeError):
@@ -336,9 +337,16 @@ def _record_sensor(db, sensor, now, row, direct, field, quality, ble_ok, config)
         old = json.loads(episode["confirmed_json"])
         current = reasons.pop(key, None)
         trusted = current is not None and _trusted(current, direct, proof, quality, sensor, ble_ok)
-        # A delayed or incompatible source must never move confirmation time back.
+        # A delayed source cannot move confirmation time back. When an
+        # unrelated third negative is withdrawn, the original independent
+        # pair remains confirmed even though its last verification is older.
+        retracted = {}
+        if ble_ok and old["code"] in NEGATIVE_CODES:
+            retracted = read_negative_retractions(db, sensors=(sensor,), as_of=_stamp(now))
         if trusted and old["confirmed_at"] is not None:
-            trusted = current["confirmed_at"] is not None and _stamp(current["confirmed_at"]) >= _stamp(old["confirmed_at"])
+            trusted = current["confirmed_at"] is not None and (
+                _stamp(current["confirmed_at"]) >= _stamp(old["confirmed_at"])
+                or old["evidence"].get("last_verified_session_id") in retracted)
         recovery = None
         # A recovery and second activation may occur between two ticks. Use
         # the source lifecycle or a new positive observation boundary, not
@@ -350,10 +358,16 @@ def _record_sensor(db, sensor, now, row, direct, field, quality, ble_ok, config)
                 recovery = _quality_clear_event(db,sensor,old,quality,field,_stamp(now),
                                                 current["activated_at"] if current else None)
         if ble_ok and old["code"] in NEGATIVE_CODES:
-            # A positive boundary closes the previous episode even if the next
-            # negative already has a different reason code at this evaluation.
+            # Retraction and genuine positive recovery are distinct reasons
+            # to close an episode, even if the resulting code stays the same.
             prior = old["evidence"]
-            if (prior["last_negative_performed_at"] is not None
+            withdrawn = next((retracted[s["session_id"]] for s in prior.get("sessions", ())
+                              if s["session_id"] in retracted), None)
+            if withdrawn:
+                # Close only the episode supported by the withdrawn proof.
+                # A remaining single or independent pair opens on its own proof.
+                recovery = {"cause": "NEGATIVE_RETRACTED", "evidence": withdrawn}
+            elif (prior["last_negative_performed_at"] is not None
                     and _later(proof["observed_at"], prior["last_negative_performed_at"])
                     and _later(proof["observed_at"], prior["observed_at"])):
                 recovery = {"cause": "NEW_QUALIFIED_OBSERVATION", "evidence": proof}

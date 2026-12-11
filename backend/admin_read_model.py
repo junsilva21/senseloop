@@ -319,6 +319,13 @@ def verification_detail(db, row, key, include_evidence):
             WHERE session_id=? ORDER BY event_id""", (row["session_id"],)).fetchall()
         if has_table(db, "observations") else []
     )
+    audit = {
+        event_id: {"receivedAt": received, "storedAt": stored, "verifiedAt": verified,
+                   "ghostConflict": conflict}
+        for event_id, received, stored, verified, conflict in db.execute(
+            """SELECT event_id, received_at, stored_at, verified_at, ghost_conflict
+               FROM observation_audit WHERE session_id=?""", (row["session_id"],))
+    } if has_table(db, "observation_audit") else {}
     events = []
     accepted_ids = set()
     for event_id, payload, qualification, reason in observations:
@@ -339,6 +346,8 @@ def verification_detail(db, row, key, include_evidence):
             }
         events.append({
             "eventId": event_id, "phase": event.get("phase"), "observedAt": event.get("observedAt"),
+            "measuredAt": event.get("measuredAt"), "ruleVersion": event.get("ruleVersion"),
+            "reasonCode": reason, **audit.get(event_id, {}),
             "targetObserved": event.get("targetObserved"), "packetParsed": event.get("packetParsed"),
             "qualification": qualification, "storeStatus": "REJECTED" if reason else "STORED",
             "measurementId": measurement_id, "measurementValidity": validity,
@@ -363,6 +372,8 @@ def verification_detail(db, row, key, include_evidence):
             "activeQualifiedObserved": any(e["qualification"] == "ACTIVE_QUALIFIED" for e in events),
         },
         "observedEventRefs": events if include_evidence else [],
+        "cancelledAt": snapshot.get("cancelledAt"),
+        "ghostConflictCount": sum(bool(e.get("ghostConflict")) for e in events),
         "deviceStopReason": termination.get("reasonCode"),
         "gpsValidation": {
             "generalSatisfied": (submitted["totalValidScanMs"] >= settings.get("minScanMs", 30_000)

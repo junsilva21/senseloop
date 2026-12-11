@@ -14,8 +14,8 @@ from uuid import uuid4
 
 from analysis_policy import SETTINGS, AnalysisPolicyMismatch
 from admin_read_model import checkpoint_sensor_states
-from direct_history_batch import collect_direct_batch
-from direct_history_pipeline import KST, utc
+from direct_history_batch import collect_direct_batch, defer_direct
+from direct_history_pipeline import utc
 from field_ble_quality_store import (
     BleCheckpointIncompatible, is_checkpoint_storage_error, refresh_field_ble_checkpoints,
 )
@@ -26,10 +26,47 @@ from history_database import (
     connect_history_database,
 )
 from mobile_history_pipeline import collect_mobile_batch
+from sensor_analysis.history import SENSORS
 from worker_performance import CyclePerformance
 
 UTC = timezone.utc
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+MAX_WINDOW = timedelta(days=7)
+MIN_POLL_SECONDS = 3600
+
+
+def queue_history(db, mode, table, boundary):
+    """Plan coverage atomically. Never resize a window with saved data or a cursor."""
+    db.execute("BEGIN IMMEDIATE")
+    newest = db.execute(f"SELECT MAX(end_at) FROM {table}").fetchone()[0]
+    start = datetime.fromisoformat(newest) if newest else boundary - MAX_WINDOW
+    if start < boundary:
+        end = min(boundary, start + MAX_WINDOW)
+        db.execute(f"INSERT INTO {table} (start_at,end_at) VALUES (?,?)",
+                   (start.isoformat(timespec="microseconds"), end.isoformat(timespec="microseconds")))
+
+    # Older deployments queued many short windows while the whole host was down.
+    # Compact only unstarted/empty jobs. Raw pages and failure history stay intact.
+    jobs = db.execute(f"SELECT start_at,end_at FROM {table} WHERE completed=0 ORDER BY end_at").fetchall()
+    if len(jobs) < 2:
+        return
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    windows = f"{mode}_history_windows"
+    prior = None
+    for left, right in jobs:
+        if windows in tables:
+            saved = "checked_at IS NOT NULL"
+            if "history_sync_pages" in tables:
+                saved += " OR EXISTS (SELECT 1 FROM history_sync_pages p WHERE p.window_key=w.window_key)"
+            if db.execute(f"SELECT 1 FROM {windows} w WHERE end_at=? AND ({saved}) LIMIT 1",
+                          (datetime.fromisoformat(right).isoformat(),)).fetchone():
+                prior = None
+                continue
+        if prior and prior[1] == left and datetime.fromisoformat(right) - datetime.fromisoformat(prior[0]) <= MAX_WINDOW:
+            left = prior[0]
+            db.execute(f"DELETE FROM {table} WHERE end_at=? AND completed=0", (prior[1],))
+            db.execute(f"UPDATE {table} SET start_at=? WHERE end_at=? AND completed=0", (left, right))
+        prior = (left, right)
 
 
 def run_mode_cycle(
@@ -57,25 +94,8 @@ def run_mode_cycle(
                 completed INTEGER NOT NULL DEFAULT 0
             )
         """)
-        newest = db.execute(f"SELECT MAX(end_at) FROM {table}").fetchone()[0]
-        starts_at = datetime.fromisoformat(newest) if newest else boundary - timedelta(days=1)
-        if starts_at < boundary:
-            ends_at = min(boundary, starts_at + timedelta(days=1))
-            with db:
-                db.execute(
-                    f"INSERT OR IGNORE INTO {table} (end_at, start_at) VALUES (?, ?)",
-                    (ends_at.isoformat(timespec="microseconds"), starts_at.isoformat(timespec="microseconds")),
-                )
-                if newest is None and mode == "direct":
-                    midnight = boundary.astimezone(KST).replace(hour=0, minute=0, second=0, microsecond=0)
-                    yesterday = utc(midnight - timedelta(days=1))
-                    if yesterday < starts_at:
-                        # Cover the KST calendar-day prefix outside the initial rolling 24 hours.
-                        db.execute(
-                            f"INSERT OR IGNORE INTO {table} (end_at, start_at) VALUES (?, ?)",
-                            (starts_at.isoformat(timespec="microseconds"),
-                             yesterday.isoformat(timespec="microseconds")),
-                        )
+        with db:
+            queue_history(db, mode, table, boundary)
 
         # Retry least-recently attempted work and process the newest window.
         oldest = db.execute(
@@ -88,8 +108,7 @@ def run_mode_cycle(
         ).fetchone()
 
         summaries = []
-        targets = (latest, oldest) if newest is None else (oldest, latest)
-        for start_at, end_at in dict.fromkeys(job for job in targets if job is not None):
+        for start_at, end_at in dict.fromkeys(job for job in (oldest, latest) if job is not None):
             def collect():
                 return collect_batch(
                     db_path, client, start=datetime.fromisoformat(start_at),
@@ -112,6 +131,11 @@ def run_mode_cycle(
                 "retryAt": batch.retry_at.isoformat() if batch.retry_at else None,
             })
             if batch.retry_at is not None:
+                # A blocked backlog job can also prevent the current interval
+                # from starting. Already confirmed coverage wins on read.
+                if mode == "direct" and latest and latest[1] != end_at:
+                    with db:
+                        defer_direct(db, SENSORS, datetime.fromisoformat(latest[1]), utc(clock()))
                 break
     return summaries
 
@@ -225,6 +249,9 @@ def main() -> int:
     args = parser.parse_args()
     if not 1 <= args.interval_seconds <= 86_400:
         parser.error("--interval-seconds must be between 1 and 86400.")
+    if args.interval_seconds < MIN_POLL_SECONDS:
+        print("Research history interval raised to 3600 seconds.", file=sys.stderr, flush=True)
+        args.interval_seconds = MIN_POLL_SECONDS
     base_url = os.getenv("RESEARCH_BASE_URL")
     api_key = os.getenv("RESEARCH_API_KEY")
     if not base_url or not api_key:
@@ -280,7 +307,13 @@ def main() -> int:
             metrics.finish(cycle_status)
         if args.once:
             return int(any(not row["complete"] for row in summaries))
-        sleep(max(0.0, args.interval_seconds - (monotonic() - started)))
+        # A failure near the end of a batch must not cause a whole extra idle cycle.
+        delay = max(0.0, args.interval_seconds - (monotonic() - started))
+        for report in summaries:
+            if report["retryAt"]:
+                remaining = datetime.fromisoformat(report["retryAt"]) - datetime.now(UTC)
+                delay = max(delay, remaining.total_seconds())
+        sleep(delay)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@
 
 - 새로운 Research API 호출/수집 워커나 GPS/세션/보상 검증 로직을 추가하지 않는다.
 - 기본 60초 전체 평가, 1초 이벤트 큐 확인. 설정 가능한 간격이며 실시간 SLA가 아니다.
-  수집 워커의 300초 주기/외부 요청 실패와 독립적이다.
+  수집 워커의 시간 단위 조회 및 외부 요청 실패와 독립적이다.
 - 개별 요청은 중복 센서끼리 묶어 평가한다. 전체 tick과 요청이 겹치면 전체 한 번으로
   합친다. BLE 체크포인트 갱신은 기존처럼 전체에서 신규 변경분만 가져오며, 공통
   분석 조회를 대상으로 지정한 센서에 적용한다.
@@ -37,6 +37,8 @@ enqueue_analysis_recheck(
 )
 # 검증된 미수신 근거 저장 때:
 # kind="VERIFIED_NEGATIVE", event_key=session_id
+# 상충 관측으로 인정 미수신 근거를 철회할 때:
+# kind="NEGATIVE_RETRACTED", event_key=session_id
 # 최종 보상 커밋 시:
 # kind="FINAL_COMPLETION", event_key=session_id
 # Direct/Mobile 완료창의 처리·저장 시:
@@ -100,7 +102,7 @@ py -m analysis_recheck_worker --db ".\test.sqlite3" --interval-seconds 60 --poll
 
 1. 같은 운영 SQLite 및 단일 분석 워커 소유권.
 2. 기존 history 워커의 BLE 체크포인트/종합 상태 기록 호출과 중복되지 않도록 소유자 전환.
-   기존 Research 300초 수집 및 온도 기준 발행/호출 제한은 그대로 유지한다.
+   Research 수집 간격은 최소 3,600초이며 온도 기준 발행과 호출 제한을 유지한다.
 3. 사건 A/B와 history 완료의 큐 연결, #37 운영/감사 이력 연결 확정.
 4. 실제 OCI의 34대 평가 주기, 이벤트 반영 지연, DB 경합 측정.
 

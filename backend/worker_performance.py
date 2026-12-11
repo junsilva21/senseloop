@@ -4,8 +4,20 @@ import sys
 from datetime import datetime, timezone
 from time import monotonic
 
+from history_client import shared_failure_status
+
 PREFIX = "SenseLoop perf "
 VERSION = 1
+
+
+def collection_status(complete, errors, waiting):
+    if complete:
+        return "complete"
+    for error in errors:
+        status = shared_failure_status(error)
+        if status:
+            return status
+    return "rate_limited" if waiting else "incomplete"
 
 
 def utc_now():
@@ -75,9 +87,11 @@ class CyclePerformance:
         status = "error"
         try:
             reports = collect()
-            status = ("no_jobs" if not reports else "complete" if all(r["complete"] for r in reports)
-                      else "rate_limited" if any(r["retryAt"] is not None for r in reports)
-                      else "incomplete")
+            status = collection_status(
+                all(r["complete"] for r in reports),
+                (error for r in reports for error in r["failureReasons"].values()),
+                any(r["retryAt"] is not None for r in reports),
+            ) if reports else "no_jobs"
             return reports
         finally:
             self.data[mode].update(self.finish_span(token), status=status)
@@ -88,7 +102,7 @@ class CyclePerformance:
         try:
             result = collect()
             report.update(
-                status="complete" if result.complete else "rate_limited" if result.retry_at else "incomplete",
+                status=collection_status(result.complete, (r.error for r in result.results), result.retry_at),
                 resultSensors=len(result.results),
                 failedSensors=sum(not item.complete for item in result.results),
                 deferredSensors=len(result.deferred_sensors),

@@ -63,7 +63,7 @@ class WorkerPerformanceTest(unittest.TestCase):
             sleeps.append(delay)
             if len(sleeps) == 2:
                 raise KeyboardInterrupt()
-            self.f.clock += timedelta(minutes=5)
+            self.f.clock += timedelta(hours=1)
             add_observation(2)
         add_observation(1)
         with patch("direct_sync_worker.refresh_field_ble_checkpoints",

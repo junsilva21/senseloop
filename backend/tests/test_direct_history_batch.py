@@ -1,5 +1,7 @@
 import json
+import sqlite3
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from email.message import Message
 from io import BytesIO
@@ -11,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from direct_history_batch import collect_direct_batch
 from history_client import HistoryClient
+from sensor_read_model import read_direct_snapshots
 
 
 NOW = datetime(2026, 12, 9, 8, tzinfo=timezone.utc)
@@ -44,33 +47,35 @@ class DirectHistoryBatchTest(unittest.TestCase):
 
     @patch("history_client.sleep")
     @patch("history_client.urlopen")
-    def test_timeout_continues_other_sensors_and_retry_uses_saved_cursor(self, open_url, _):
-        open_url.side_effect = [page(), page("sensor-02-page-2"), TimeoutError(), page()]
-
+    def test_timeout_stops_other_sensors_and_retry_uses_saved_cursor(self, open_url, _):
+        open_url.side_effect = [page(), page("sensor-02-page-2"), TimeoutError()]
         first = self.collect()
-
-        self.assertEqual(SENSORS, tuple(result.sensor for result in first.results))
-        self.assertEqual([True, False, True], [result.complete for result in first.results])
+        self.assertEqual(SENSORS[:2], tuple(result.sensor for result in first.results))
+        self.assertEqual([True, False], [result.complete for result in first.results])
         self.assertEqual("HISTORY_CONNECTION_FAILED", first.results[1].error)
         self.assertFalse(first.results[1].status.latest_available)
         self.assertFalse(first.complete)
-        self.assertIsNone(first.retry_at)
-        self.assertEqual((), first.deferred_sensors)
+        self.assertEqual(NOW + timedelta(hours=1), first.retry_at)
+        self.assertEqual(SENSORS[2:], first.deferred_sensors)
+        with closing(sqlite3.connect(self.directory / "history.sqlite3")) as db:
+            snapshots = read_direct_snapshots(db, as_of=NOW, sensors=SENSORS)
+        self.assertTrue(snapshots["sensor 01"].latest_available)
+        self.assertEqual("HISTORY_CONNECTION_FAILED", snapshots["sensor 02"].unavailable_reason)
+        self.assertEqual("HISTORY_DEFERRED", snapshots["sensor 03"].unavailable_reason)
         self.assertEqual(
-            [("sensor 01", None), ("sensor 02", None),
-             ("sensor 02", "sensor-02-page-2"), ("sensor 03", None)],
+            [("sensor 01", None), ("sensor 02", None), ("sensor 02", "sensor-02-page-2")],
             requested_sensors_and_cursors(open_url),
         )
-
         open_url.reset_mock()
-        open_url.side_effect = [page()]
-        resumed = self.collect(now=NOW + timedelta(minutes=1))
-
+        open_url.side_effect = [page(), page()]
+        self.assertFalse(self.collect(now=first.retry_at - timedelta(seconds=1)).complete)
+        open_url.assert_not_called()
+        resumed = self.collect(now=first.retry_at)
         self.assertTrue(resumed.complete)
         self.assertEqual(first.results[0], resumed.results[0])
-        self.assertEqual(first.results[2], resumed.results[2])
         self.assertTrue(resumed.results[1].status.latest_available)
-        self.assertEqual([("sensor 02", "sensor-02-page-2")], requested_sensors_and_cursors(open_url))
+        self.assertEqual([("sensor 02", "sensor-02-page-2"), ("sensor 03", None)],
+                         requested_sensors_and_cursors(open_url))
 
     @patch("history_client.sleep")
     @patch("history_client.urlopen")
@@ -89,6 +94,10 @@ class DirectHistoryBatchTest(unittest.TestCase):
                 self.assertFalse(limited.complete)
                 self.assertEqual(f"HTTP {code}", limited.results[-1].error)
                 self.assertEqual(("sensor 03",), limited.deferred_sensors)
+                with closing(sqlite3.connect(self.directory / database)) as db:
+                    snapshots = read_direct_snapshots(db, as_of=NOW, sensors=SENSORS)
+                self.assertTrue(snapshots["sensor 01"].latest_available)
+                self.assertEqual("HISTORY_DEFERRED", snapshots["sensor 03"].unavailable_reason)
                 self.assertEqual(deadline, limited.retry_at)
                 self.assertEqual(
                     [("sensor 01", None), ("sensor 02", None), ("sensor 02", "resume")],

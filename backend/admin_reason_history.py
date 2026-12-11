@@ -39,6 +39,7 @@ CAUSES = {"PROMOTED_TO_DIRECT_STALE": "장시간 미갱신으로 승격",
           "PROMOTED_TO_REPEATED": "독립 반복 미수신으로 승격",
           "NEW_VALID_DIRECT": "새 유효 Direct 측정",
           "NEW_QUALIFIED_OBSERVATION": "새 적격 BLE 관측",
+          "NEGATIVE_RETRACTED": "상충 관측으로 인정 미수신 근거 철회",
           "NEW_FRESH_BLE_MEASUREMENT": "새 신선 BLE 측정",
           "SCOPE_QUALITY_RECOVERY": "동일 경로·항목의 정상 측정으로 회복"}
 STATE_NAMES = {"NORMAL": "정상", "CAUTION": "주의", "INSPECTION_CANDIDATE": "점검 후보",
@@ -394,6 +395,9 @@ def evidence_html(data,row,checker):
     if window is not None:
         fields.append(("완료창 원본",escape(checker.check("window",window))+
                        " · 창 페이지 기준, 개별 측정 보존 여부와 별개"))
+    if evidence.get("ghost_conflict") in ("BEFORE_REWARD", "AFTER_REWARD"):
+        fields.append(("근거 철회", "보상 확정 전" if evidence["ghost_conflict"] == "BEFORE_REWARD"
+                       else "보상 확정 후 · 기존 보상 유지"))
     if evidence.get("session_id") is not None:
         fields.append(("현장 근거",_field_ref(checker,evidence)))
     if isinstance(evidence.get("observation_ref"),dict):

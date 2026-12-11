@@ -309,6 +309,48 @@ class ReasonHistoryTest(unittest.TestCase):
         self.assertEqual(stamp(at(8)),closed["recovery"]["source_recovered_at"])
         self.assertEqual(stamp(at(12)),closed["cleared_at"])
 
+    def withdraw(self, session, minute):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""CREATE TABLE observation_audit
+                (session_id,event_id,stored_at,verified_at,ghost_conflict)""")
+            db.execute("INSERT INTO observation_audit VALUES (?,'late',?,?,'AFTER_REWARD')",
+                       (session, stamp(at(minute)), stamp(at(minute))))
+
+    def test_withdraw_latest_extra_negative_retains_confirmed_pair(self):
+        self.negative("a", "x", 1)
+        self.negative("b", "y", 2)
+        self.negative("c", "z", 3)
+        self.refresh(4)
+        self.evaluate(4)
+        key = "ble:BLE_NO_OBSERVATION_REPEATED"
+        original = self.active(4)[key]
+        self.withdraw("c", 5)
+        self.refresh(6)
+        self.evaluate(6)
+        pair = self.active(6)[key]
+        self.assertEqual(original["episode_id"], pair["episode_id"])
+        self.assertEqual("CONFIRMED", pair["certainty"])
+        self.assertEqual(2, pair["confirmed"]["evidence"]["negative_count"])
+        self.assertFalse(self.history(6)["closed_episodes"])
+
+    def test_withdraw_one_negative_keeps_independent_session(self):
+        self.negative("a", "x", 1)
+        self.negative("b", "y", 2)
+        self.refresh(3)
+        self.evaluate(3)
+        self.assertIn("ble:BLE_NO_OBSERVATION_REPEATED", self.active(3))
+        self.withdraw("b", 4)
+        self.refresh(5)
+        self.evaluate(5)
+        self.evaluate(6)
+        history = self.history(6)
+        closed, = history["closed_episodes"]
+        active, = history["open_episodes"]
+        self.assertEqual("NEGATIVE_RETRACTED", closed["recovery"]["cause"])
+        self.assertEqual("b", closed["recovery"]["evidence"]["session_id"])
+        self.assertEqual("BLE_NO_OBSERVATION_SINGLE", active["code"])
+        self.assertEqual(["a"], [r["session_id"] for r in active["confirmed"]["evidence"]["sessions"]])
+
     def test_repeated_recovers_before_different_negative_between_ticks(self):
         self.negative("a", "x", 1)
         self.negative("b", "y", 2)

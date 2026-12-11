@@ -52,6 +52,7 @@ REASON_NAMES = {
     "BLE_DATA_STALE": f"BLE 측정 노후 · 관측 당시 {threshold_label(SETTINGS.ble_stale_seconds)} 이상",
     "HISTORY_NOT_CHECKED": "아직 수집 확인 이력 없음",
     "HISTORY_CONNECTION_FAILED": "연구실 연결 실패",
+    "HISTORY_DEFERRED": "공통 수집 대기로 최신 조회 보류",
     "HISTORY_SYNC_DELAYED": "자료 확인 지연",
     "INVALID_HISTORY_RESPONSE": "연구실 응답 형식 오류",
 }

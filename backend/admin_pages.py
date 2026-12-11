@@ -133,8 +133,13 @@ def attempt_detail(item, csrf, request_id):
     if item["status"] in OPEN_STATES:
         controls = form(path + "/safety-cancel/form", {"requestId": request_id, "csrfToken": csrf},
                         REASON, "안전 취소 확정")
+    warning = ""
+    if item.get("ghostConflictCount"):
+        outcome = "이미 지급한 보상은 유지됩니다." if item["status"] == "COMPLETED" else "보상 지급을 차단했습니다."
+        warning = (f'<p role="alert"><strong>GHOST 판정과 상충하는 관측 {item["ghostConflictCount"]}건</strong> '
+                   f'{outcome} 아래 관측 기록에서 실제 관측 시각과 서버 수신 시각을 확인하세요.</p>')
     evidence = escape(json.dumps(item, ensure_ascii=False, indent=2))
     sensor = "/admin/sensors/" + quote(item["sensorId"], safe="")
     return frame("현장 검증 상세", f'<p>{pages_link(sensor, item["sensorId"])}</p>'
                  f'<p>상태 {show(item["status"])} · 최종 완료 {show(item["completedAt"])}</p>'
-                 f'{controls}<details open><summary>검증·보상 근거</summary><pre>{evidence}</pre></details>')
+                 f'{warning}{controls}<details open><summary>검증·보상 근거</summary><pre>{evidence}</pre></details>')
