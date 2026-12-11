@@ -228,3 +228,64 @@ class DirectTemperatureDatasetTest(unittest.TestCase):
         self.assertFalse(after.complete)
         self.assertEqual(0, after.independent_count)
         self.assertFalse(self.db.in_transaction)
+
+    def test_read_failure_flag_corruption_cannot_create_300th_sample(self):
+        from sensor_analysis.history import SENSORS as MANAGED
+        from decimal import Decimal
+
+        for index, sensor in enumerate(MANAGED):
+            # 34 complete sensors, 300 raw rows: 299 legitimate values and one
+            # explicitly rejected -50 C read failure.
+            count = 9 if index < 28 else 8
+            rows = [reading(FIRST+timedelta(seconds=i),sensor=sensor,temp=20+index)
+                    for i in range(count)]
+            if index == 0:
+                rows[-1]["temp"] = -50
+            self.assertTrue(self.collect(sensor,FIRST,LAST,(rows,None)).complete)
+        def full_day():
+            return read_temperature_dataset(self.db,DAY,sensors=MANAGED,evaluated_at=NOW)
+        before = full_day()
+        self.assertTrue(before.complete)
+        self.assertEqual(299,before.independent_count)
+        self.assertEqual(34,before.valid_sensor_count)
+        self.assertNotIn(Decimal("-50"),[r.temperature_c for r in before.records])
+        # Emulate the reported damaged stored assessment, not a raw mutation.
+        self.db.execute("""UPDATE direct_history_assessments
+            SET temperature=json_set(temperature,'$.error',NULL)
+            WHERE json_extract(temperature,'$.error')='READ_FAILURE'""")
+        damaged = full_day()
+        self.assertFalse(damaged.complete)
+        self.assertEqual(299,damaged.independent_count)
+        self.assertEqual("HISTORY_ASSESSMENTS_UNAVAILABLE",damaged.incomplete[0].reason)
+        self.assertNotIn(Decimal("-50"),[r.temperature_c for r in damaged.records])
+        self.db.rollback()
+        self.assertEqual(before.dataset_version,full_day().dataset_version)
+
+    def test_stored_temperature_version_and_inclusive_bounds(self):
+        from decimal import Decimal
+        from sensor_analysis.history import RULE_VERSION
+        self.collect(SENSORS[0],FIRST,LAST,([reading(FIRST,temp=-40),
+                     reading(FIRST+timedelta(seconds=1),temp=85),
+                     reading(FIRST+timedelta(seconds=2),temp=86)],None))
+        self.collect(SENSORS[1],FIRST,LAST,([],None))
+        # Legacy timestamp rule used the same temperature bounds.
+        for version in (RULE_VERSION,"history-input-2026-11-24"):
+            with self.subTest(version=version):
+                self.db.execute("UPDATE direct_history_assessments SET rule_version=?",(version,))
+                before=self.dataset()
+                self.assertTrue(before.complete)
+                self.assertEqual([Decimal("-40"),Decimal("85")],
+                                 [row.temperature_c for row in before.records])
+                self.db.execute("""UPDATE direct_history_assessments
+                    SET temperature=json_set(temperature,'$.error',NULL)
+                    WHERE json_extract(temperature,'$.error')='OUT_OF_RANGE'""")
+                damaged=self.dataset()
+                self.assertFalse(damaged.complete)
+                self.assertEqual(2,damaged.independent_count)
+                self.assertEqual("HISTORY_ASSESSMENTS_UNAVAILABLE",damaged.incomplete[0].reason)
+                self.db.rollback()
+        self.db.execute("UPDATE direct_history_assessments SET rule_version='unverified-future-rule'")
+        unknown=self.dataset()
+        self.assertFalse(unknown.complete)
+        self.assertEqual(0,unknown.independent_count)
+        self.assertEqual("HISTORY_ASSESSMENTS_UNAVAILABLE",unknown.incomplete[0].reason)

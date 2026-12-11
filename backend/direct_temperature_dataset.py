@@ -17,6 +17,15 @@ from sensor_read_model import has_table, managed_sensors
 
 DATASET_RULE_VERSION = "direct-temperature-input-2026-12-11"
 
+# The two stored history input versions differ in timestamp normalization,
+# not in the admitted temperature range or read-failure sentinel. Keep the
+# validation keyed by the *stored* version, so a future producer version
+# cannot silently certify its values against an older policy.
+_TEMPERATURE_RULES = {
+    "history-input-2026-11-24": (Decimal("-40"), Decimal("85"), Decimal("-50")),
+    "history-input-2026-12-10": (Decimal("-40"), Decimal("85"), Decimal("-50")),
+}
+
 
 @dataclass(frozen=True)
 class TemperatureRecord:
@@ -95,6 +104,17 @@ def _assessed_temperature(row, cutoff):
     temp = Decimal(str(value))
     if not temp.is_finite():
         raise ValueError("Non-finite assessed temperature.")
+    # A missing error marker is not proof of validity: check whether this
+    # value could have been accepted by its documented assessment version.
+    # This is an integrity check only; never repair/re-assess stored fields.
+    limits = _TEMPERATURE_RULES.get(version)
+    if limits is None:
+        raise ValueError("Unknown stored temperature validation rule.")
+    minimum, maximum, read_failure = limits
+    if temp == read_failure or not minimum <= temp <= maximum:
+        raise ValueError("Stored temperature contradicts its valid assessment.")
+    if mode == "mobile" and sensor in {"sensor 31", "sensor 32"} and temp == 0:
+        raise ValueError("Known zero contradicts its valid mobile assessment.")
     if mode != "direct" or (sensor in {"sensor 31", "sensor 32"} and temp == 0):
         return None
     return sensor, measured, temp, version
