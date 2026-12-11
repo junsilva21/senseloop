@@ -5,12 +5,13 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 from direct_history_pipeline import KST, utc
-from direct_temperature_dataset import read_temperature_dataset
+from direct_temperature_dataset import DATASET_RULE_VERSION, read_temperature_dataset
 from history_database import connect_history_database
 from sensor_read_model import has_table
 
 
 RULE_VERSION = "temperature-type7-v1"
+REPAIRABLE_FAILURES = {"HISTORY_PAGES_UNAVAILABLE", "HISTORY_ASSESSMENTS_UNAVAILABLE"}
 
 
 def type7(values, percentile):
@@ -34,18 +35,18 @@ def prepare_temperature_basis(db):
 def review_marker(db, day, stamp):
     first = datetime.combine(day, time.min, KST)
     last = first + timedelta(days=1)
-    count, checked_at = (0, "")
+    count, checked_at = (0, None)
     if has_table(db, "direct_history_windows"):
         count, checked_at = db.execute("""SELECT COUNT(*), MAX(checked_at)
-            FROM direct_history_windows WHERE checked_at IS NOT NULL AND end_at>?
+            FROM direct_history_windows WHERE checked_at<=? AND end_at>?
             AND json_extract(window_key, '$[2]')<?""",
-            (utc(first).isoformat(), utc(last).isoformat())).fetchone()
+            (utc(stamp).isoformat(), utc(first).isoformat(), utc(last).isoformat())).fetchone()
     after_auxiliary_review = stamp >= last + timedelta(hours=3, minutes=30)
-    return f"{count}/{checked_at}/{after_auxiliary_review}"
+    return f"{DATASET_RULE_VERSION}/{count}/{checked_at}/{after_auxiliary_review}"
 
 
 def publish_temperature_basis(db_path, stamp):
-    """Review the prior KST day and retry incomplete days when coverage changes."""
+    """Review the prior KST day, changed coverage and previously damaged inputs."""
     local = stamp.astimezone(KST)
     previous = local.date() - timedelta(days=1)
     with closing(connect_history_database(db_path)) as db, db:
@@ -67,6 +68,11 @@ def publish_temperature_basis(db_path, stamp):
                 continue
             dataset = read_temperature_dataset(db, day, evaluated_at=stamp)
             db.commit()
+
+            # Repairs to stored pages or assessments do not change checked_at.
+            # Keep the day pending, bypassing the coverage cache on the next cycle.
+            if any(REPAIRABLE_FAILURES.intersection(issue.reason.split(",")) for issue in dataset.incomplete):
+                marker = "RECHECK_EVIDENCE"
 
             if dataset.complete and dataset.valid_sensor_count >= 10 and dataset.independent_count >= 300:
                 values = sorted(record.temperature_c for record in dataset.records)
