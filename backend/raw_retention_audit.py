@@ -175,6 +175,22 @@ def history_reason(db, key, identity, count, chain, cutoff, protected_before, as
     return REVIEW
 
 
+def iter_history_window_stats(db):
+    """Shared raw-page grouping for aggregate and opt-in detailed inspection."""
+    if not has_columns(db, "history_sync_pages", ("window_key", "page_number", "rows_json", "next_cursor")):
+        return
+    yield from db.execute("""
+        SELECT window_key,COUNT(*),COALESCE(SUM(length(CAST(rows_json AS BLOB))),0),
+               SUM(CASE WHEN json_valid(rows_json) THEN
+                   CASE WHEN json_type(rows_json)='array' THEN json_array_length(rows_json) ELSE 0 END ELSE 0 END),
+               SUM(CASE WHEN json_valid(rows_json) THEN
+                   CASE WHEN json_type(rows_json)='array' THEN 0 ELSE 1 END ELSE 1 END),
+               MIN(page_number),MAX(page_number),SUM(next_cursor IS NULL),
+               MAX(CASE WHEN next_cursor IS NULL THEN page_number END)
+        FROM history_sync_pages GROUP BY window_key ORDER BY window_key
+    """)
+
+
 def audit_history(db, cutoff, protected_before, as_of):
     modes = ("direct", "mobile", "unknown")
     result = {"status": "NOT_AVAILABLE", "by_mode": {mode: {} for mode in modes},
@@ -184,16 +200,7 @@ def audit_history(db, cutoff, protected_before, as_of):
     result["status"] = "AVAILABLE"
     # Count stored JSON text bytes, not allocated SQLite page/file size.
     # Malformed payloads are counted separately; do not report their row count as zero evidence.
-    for key, pages, bytes_, raw_count, unreadable, minimum, maximum, finals, final_page in db.execute("""
-        SELECT window_key,COUNT(*),COALESCE(SUM(length(CAST(rows_json AS BLOB))),0),
-               SUM(CASE WHEN json_valid(rows_json) THEN
-                   CASE WHEN json_type(rows_json)='array' THEN json_array_length(rows_json) ELSE 0 END ELSE 0 END),
-               SUM(CASE WHEN json_valid(rows_json) THEN
-                   CASE WHEN json_type(rows_json)='array' THEN 0 ELSE 1 END ELSE 1 END),
-               MIN(page_number),MAX(page_number),SUM(next_cursor IS NULL),
-               MAX(CASE WHEN next_cursor IS NULL THEN page_number END)
-        FROM history_sync_pages GROUP BY window_key
-    """):
+    for key, pages, bytes_, raw_count, unreadable, minimum, maximum, finals, final_page in iter_history_window_stats(db):
         identity = window_identity(key)
         mode = identity[0] if identity else "unknown"
         count = {"windows": 1, "pages": pages, "known_raw_rows": raw_count,

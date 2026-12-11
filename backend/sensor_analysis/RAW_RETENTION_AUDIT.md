@@ -84,3 +84,73 @@ py -m unittest discover -s tests -v
 모의 history와 임시 BLE 저장 DB를 사용해 완결/미완료/경계/늦은 수집/원본 오류/
 미반영/체크포인트 장애를 검증하고, 보고 전후 DB 바이트와 읽기 전용 동작을 확인한다.
 OCI 운영 DB와 Raw 데이터는 변경하지 않는다.
+
+## 센서·수집 경로·조회 구간별 상세 검사 (#39 후속)
+
+기존 집계는 그대로 사용하고, Direct/Mobile의 상세 보고서는 별도 명령으로
+조회한다. 7일 초과 구간만 보려면 다음과 같이 실행한다.
+
+```powershell
+cd backend
+py -m raw_retention_details --db "C:\path\to\backup.sqlite3" --days 7 --older-only
+```
+
+특정 센서·수집 경로에서 선택한 조회 구간만 확인하려면 (최근 구간도 포함):
+
+```powershell
+py -m raw_retention_details --db "C:\path\to\backup.sqlite3" --sensor "sensor 01" --mode direct --limit 200 --offset 0
+```
+
+위 필터는 **실제 원본이 저장된 수집 구간**을 선택하는 용도다. 판정 대상이 Direct인
+원본이 Mobile 구간에만 있을 수도 있으므로 선택한 센서·경로의 결과만으로 전체
+재처리 근거를 판단하지 않는다.
+
+전체 재처리 근거를 확인하려면 `--sensor`, `--mode`, `--older-only`를 모두 생략한다.
+
+```powershell
+py -m raw_retention_details --db "C:\path\to\backup.sqlite3" --limit 200 --offset 0
+```
+
+응답의 `next_offset`이 null이 될 때까지 같은 필터·limit에서 offset을 그 값으로
+바꾸어 다음 페이지를 확인한다. 변경되지 않는 백업본을 사용한다. 원본이 저장된
+구간과 실제 판정 대상 센서·경로가 다를 때에는
+`pending_legacy_raw_refs_in_window.assessment_paths`에서 판정 대상을 확인한다.
+
+- 각 행: 센서 ID, direct/mobile/unknown, 조회 시작·종료 시각(UTC), 완료 확인
+  시각, 페이지 수, 원본 배열 원소 수, payload 바이트, 기존 집계 사유 및
+  추가 보존 사유. 구간 식별이 불확실하면 미확인으로 표시한다.
+- `aggregate_reason`은 기존 #39 분류와 동일하다.
+  `REVIEW_CANDIDATE`여도 `deletion_allowed=false`를 유지한다.
+- `PENDING_LEGACY_TIMESTAMP_REPAIR_PATH`: #30이 검사하는 기존 규칙 버전의
+  측정 시각 미확정·INVALID_TIMESTAMP 평가가 해당 센서/경로에 남아 있다.
+  #30은 정정 대상 평가가 있는 경로의 **전체 등록 조회 구간**을 재계산하므로
+  정상 평가/빈 완료 구간도 이 사유가 표시된다.
+- `PENDING_LEGACY_TIMESTAMP_RAW_REFERENCE`: 실제 원본 페이지에 위 조건을
+  만족하는 평가의 원본 fingerprint가 존재한다. 구간 내 재전송 중복은
+  한 건으로 계산하고, 평가에 저장된 센서/경로별 매칭 건수를 제공한다.
+  요청 경로와 평가 경로가 다를 때도 원본 참조를 놓치지 않는다.
+- `FUTURE_TIMESTAMP_OR_QUALITY_REPLAY_SOURCE`,
+  `WINDOW_COVERAGE_AND_CURSOR_SOURCE`: 향후 재처리와 구간 완결성 검증에
+  필요한 원본 의존성을 나타낸다. 현재 legacy 대상이 0이어도 해당 원본의
+  삭제가 안전하다는 뜻이 아니다.
+- `COMPLETED_WINDOW_RAW_MISSING`: 완료 메타데이터는 있으나 Raw 페이지가
+  없다. 기존 집계에 포함되지 않는 행이므로 `counted_in_aggregate=false`이며,
+  `aggregate_reason=null`이다. 페이지가 없는 미완료 구간과 스키마 미확인
+  상태도 별도 표시한다.
+- pending 평가 또는 원본 확인이 불가능하거나 데이터가 깨져 있으면
+  `PARTIAL`/`NOT_AVAILABLE` 등의 상태와 보존 사유를 표시한다. 해당 구간의
+  확인된 매칭 건수는 전체 DB에 대한 유일한 건수가 아니므로 합산하지 않는다.
+  현재 오류 후보가 실제로 정정 가능한지 판단하거나 #30 정정을 실행하지 않는다.
+- `--older-only`는 요청 구간 종료가 cutoff보다 **엄격히 이전**인 행만
+  출력한다. 정확한 경계와 시각 미확인 대상은 필터에서 제외되므로
+  전체 검사는 이 옵션 없이 실행한다. `next_offset` 값으로 다음 페이지를
+  조회할 수 있다. 일관된 페이지 결과가 필요하면 변경되지 않는 백업본을
+  사용한다. 기본 200행(1~1000); 전체 후보 수와 legacy backlog는 필터
+  결과 및 페이지와 구분해서 읽는다.
+- CLI는 읽기 전용으로 DB를 열며, 원본 payload·cursor·fingerprint·사용자 ID를
+  출력하지 않는다. 임시 DB 테이블 생성이나 시각 정정, 실제 삭제도 실행하지
+  않는다. 원본 페이지를 순회하므로 운영 서비스가 아닌 승인된 백업본에서 검사한다.
+
+```powershell
+py -m unittest discover -s tests -p test_raw_retention_details.py -v
+```
