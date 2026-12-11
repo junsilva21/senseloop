@@ -48,11 +48,13 @@ public class CoreSessionControllerTest {
         final Deque<ApiResult<SessionViewDto>> submit = new ArrayDeque<ApiResult<SessionViewDto>>();
         final Deque<ApiResult<SessionViewDto>> attempt = new ArrayDeque<ApiResult<SessionViewDto>>();
         final Deque<ApiResult<SessionViewDto>> cancel = new ArrayDeque<ApiResult<SessionViewDto>>();
+        final Deque<ApiResult<SessionViewDto>> terminate = new ArrayDeque<ApiResult<SessionViewDto>>();
         final List<StartAttemptRequest> startCalls = new ArrayList<StartAttemptRequest>();
         final List<GpsAuthRequest> gpsCalls = new ArrayList<GpsAuthRequest>();
         final List<String> submitCalls = new ArrayList<String>();
         final List<String> attemptCalls = new ArrayList<String>();
         final List<CancelRequest> cancelCalls = new ArrayList<CancelRequest>();
+        final List<String> terminateCalls = new ArrayList<String>();
         final List<String> observationCalls = new ArrayList<String>();
 
         static <T> ApiResult<T> next(Deque<ApiResult<T>> q) {
@@ -65,6 +67,7 @@ public class CoreSessionControllerTest {
         @Override public ApiResult<SessionViewDto> submitCompletion(String id, String json) { submitCalls.add(json); return next(submit); }
         @Override public ApiResult<SessionViewDto> getAttempt(String id) { attemptCalls.add(id); return next(attempt); }
         @Override public ApiResult<SessionViewDto> cancel(String id, CancelRequest r) { cancelCalls.add(r); return next(cancel); }
+        @Override public ApiResult<SessionViewDto> terminate(String id, String json) { terminateCalls.add(json); return next(terminate); }
 
         @Override public ApiResult<List<EventResult>> postObservations(String sessionId, String json) {
             observationCalls.add(json);
@@ -487,6 +490,7 @@ public class CoreSessionControllerTest {
         assertTrue(lastDisplay.activityEnded);
         assertEquals(1, fieldStops);
         assertTrue(server.submitCalls.isEmpty());
+        assertEquals("완료 근거 대신 종료 보고를 보낸다", 1, server.terminateCalls.size());
         assertEquals(Collections.singletonList("s1"), server.attemptCalls);
         assertNull(controller.getFieldSessionId());
         assertSame(Stage.ACTIVE, last().stage);
@@ -639,6 +643,7 @@ public class CoreSessionControllerTest {
                 sessions.get(sessions.size() - 2).stage);
         assertSame("서버의 접수·저장 상태가 오면 그 값을 쓴다", Stage.COMPLETION_PENDING, last().stage);
         assertSame(Storage.CONFIRMED_STORED, last().storage);
+        assertTrue("완료 근거를 제출하면 종료 보고는 보내지 않는다", server.terminateCalls.isEmpty());
     }
 
     @Test
@@ -675,5 +680,126 @@ public class CoreSessionControllerTest {
         server.attempt.add(ApiResult.success(200, view("ACTIVE")));
         restarted.refresh("s1");
         assertFalse("다시 조회해도 현장 엔진 없음", last().live);
+    }
+
+    // ---------------------------------------------------------------- 비정상 종료 보고 (/terminations)
+
+    static SessionViewDto failed(String reason) {
+        SessionViewDto v = view("FAILED");
+        v.reasonCode = reason;
+        return v;
+    }
+
+    @Test
+    public void bluetoothOff_reportsTerminationAtStopOffset() {
+        startAndActivate();
+        clock.advanceMs(10_000);
+        controller.onDeviceState(new DeviceState(true, true, false, true, true, true)); // Bluetooth 꺼짐
+        server.terminate.add(ApiResult.success(200, failed("BLUETOOTH_OFF")));
+        controller.tick();
+
+        assertEquals(1, server.terminateCalls.size());
+        String json = server.terminateCalls.get(0);
+        assertTrue(json, json.startsWith("{\"requestId\":\"u"));
+        assertTrue(json, json.contains("\"reasonCode\":\"BLUETOOTH_OFF\""));
+        assertTrue(json, json.contains("\"occurredAt\":\"2026-11-22T06:00:10Z\""));
+        assertTrue(json, json.contains("\"phase\":\"ACTIVE\""));
+        assertTrue(json, json.contains("\"phaseAnchorAt\":\"2026-11-22T06:00:00Z\""));
+        assertTrue(json, json.contains("\"offsetMs\":10000,\"deviceEvent\":{\"offsetMs\":10000,"
+                + "\"observedAt\":\"2026-11-22T06:00:10Z\""));
+        assertTrue("서버는 사유와 같은 기기 신호를 대조한다", json.contains("\"bluetoothEnabled\":false"));
+        assertTrue("원 표본 시각이 없는 표본은 보내지 않는다", json.endsWith("\"gpsFix\":null}"));
+
+        assertSame("서버가 닫은 결과를 바로 보여 준다", Stage.FAILED, last().stage);
+        assertTrue("성공하면 따로 조회하지 않는다", server.attemptCalls.isEmpty());
+        assertTrue(server.submitCalls.isEmpty());
+        assertEquals(1, fieldStops);
+        assertNull(controller.getFieldSessionId());
+    }
+
+    @Test
+    public void terminationOutcomeUnknown_resendsSameBodyUntilAnswered() {
+        startAndActivate();
+        clock.advanceMs(10_000);
+        controller.onDeviceState(new DeviceState(true, true, true, true, true, false)); // 스캔 중단
+        server.attempt.add(ApiResult.success(200, view("ACTIVE")));
+        controller.tick(); // 응답 없음(가짜 서버 기본값: 통신 실패)
+        assertEquals(1, server.terminateCalls.size());
+        assertEquals("결과를 모르면 서버 상태를 조회해 보여 준다", 1, server.attemptCalls.size());
+
+        clock.advanceMs(CoreSessionController.RETRY_DELAYS_MS[0] - 1);
+        controller.tick();
+        assertEquals("재시도 간격 전에는 보내지 않는다", 1, server.terminateCalls.size());
+
+        server.terminate.add(ApiResult.success(200, failed("SCAN_INTERRUPTED")));
+        clock.advanceMs(1);
+        controller.tick();
+        assertEquals(2, server.terminateCalls.size());
+        assertEquals("같은 requestId·같은 본문", server.terminateCalls.get(0), server.terminateCalls.get(1));
+        assertSame(Stage.FAILED, last().stage);
+
+        clock.advanceMs(600_000);
+        controller.tick();
+        assertEquals("확정된 뒤에는 다시 보내지 않는다", 2, server.terminateCalls.size());
+    }
+
+    @Test
+    public void terminationRejected_isNotResent() {
+        startAndActivate();
+        clock.advanceMs(10_000);
+        controller.onDeviceState(new DeviceState(false, true, true, true, true, true)); // 전경 이탈
+        server.terminate.add(ApiResult.<SessionViewDto>httpError(422, "TERMINATION_EVIDENCE_INVALID", null));
+        server.attempt.add(ApiResult.success(200, view("ACTIVE")));
+        controller.tick();
+        assertTrue(server.terminateCalls.get(0).contains("\"reasonCode\":\"FOREGROUND_EXIT\""));
+        assertEquals("거절되면 서버 상태를 조회한다", Collections.singletonList("s1"), server.attemptCalls);
+
+        clock.advanceMs(600_000);
+        controller.tick();
+        assertEquals("거절된 본문은 다시 보내지 않는다", 1, server.terminateCalls.size());
+        assertFalse("활동이 끝났으므로 채굴 화면을 열지 않는다", last().live);
+    }
+
+    @Test
+    public void outOfRange_keepsDistanceAndAgeWithoutWallTime() {
+        startAndActivate();
+        clock.advanceMs(5_000);
+        controller.onLocation(new LocationSample(FieldSessionEngineTest.LAT + 52, FieldSessionEngineTest.LON, 10,
+                clock.nanos - 200_000_000L, null));
+        server.terminate.add(ApiResult.success(200, failed("OUT_OF_RANGE")));
+        controller.tick();
+        String json = server.terminateCalls.get(0);
+        assertTrue(json, json.contains("\"gpsFix\":{\"fixId\":\"f1\",\"sampledOffsetMs\":5000,"
+                + "\"distanceMeters\":52,\"accuracyMeters\":10,\"fixAgeMs\":200}"));
+        assertSame(Stage.FAILED, last().stage);
+    }
+
+    @Test
+    public void outOfRange_reportsExitFix() {
+        startAndActivate();
+        clock.advanceMs(5_000);
+        // 1초 전에 찍힌 정확한 표본(10m)인데 거리가 52m: 실제 이탈(테스트 거리 계산은 위도 차이를 미터로 쓴다)
+        controller.onLocation(new LocationSample(FieldSessionEngineTest.LAT + 52, FieldSessionEngineTest.LON, 10,
+                clock.nanos - 1_000_000_000L, 1_795_327_204_000L));
+        server.terminate.add(ApiResult.success(200, failed("OUT_OF_RANGE")));
+        controller.tick();
+
+        String json = server.terminateCalls.get(0);
+        assertTrue(json, json.contains("\"reasonCode\":\"OUT_OF_RANGE\""));
+        assertTrue(json, json.contains("\"offsetMs\":5000,"));
+        assertTrue("이탈을 판정한 표본을 같은 오프셋으로 보낸다",
+                json.contains("\"gpsFix\":{\"fixId\":\"f1\",\"sampledOffsetMs\":5000,\"distanceMeters\":52,"
+                        + "\"accuracyMeters\":10,\"fixAgeMs\":1000,\"sampledAt\":\"2026-11-22T06:00:04Z\"}"));
+        assertSame(Stage.FAILED, last().stage);
+    }
+
+    @Test
+    public void deviceOffDuringGpsPending_doesNotReportTermination() {
+        server.start.add(ApiResult.success(201, FieldSessionEngineTest.startView(CoreRules.DEFAULT_VERSION)));
+        controller.startMission("sensor 01", "ui-1");
+        clock.advanceMs(5_000);
+        controller.onDeviceState(new DeviceState(true, true, false, true, true, true));
+        controller.tick();
+        assertTrue("GPS 대기 중 정지는 Core가 판단하지 않는다(서버 180초 기한)", server.terminateCalls.isEmpty());
     }
 }

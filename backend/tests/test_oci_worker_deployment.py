@@ -55,6 +55,21 @@ class OciWorkerDeploymentTest(unittest.TestCase):
         state.assert_not_called()
         self.assertIn("external_analysis", captured.getvalue())
 
+    def test_systemd_delegation_keeps_the_existing_collection_options(self):
+        self.path.touch()
+        with (patch.dict("os.environ", {"SENSELOOP_EXTERNAL_ANALYSIS": "1"}),
+              self.cli(include_mobile=True),
+              patch("direct_sync_worker.run_sync_cycle", return_value=[]) as collect,
+              patch("direct_sync_worker.refresh_field_ble_checkpoints") as ble,
+              patch("direct_sync_worker.checkpoint_sensor_states") as state,
+              patch("direct_sync_worker.publish_temperature_basis") as temperature,
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(0, main())
+        collect.assert_called_once()
+        temperature.assert_called_once()
+        ble.assert_not_called()
+        state.assert_not_called()
+
     @patch("history_client.urlopen")
     def test_missing_database_prevents_collection_and_file_creation(self, request):
         with self.cli(), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:

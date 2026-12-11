@@ -107,7 +107,8 @@ public final class ObservationJson {
         return o.close();
     }
 
-    private static String gpsFix(GpsFixDto f) {
+    /** gpsFix 객체. 종료 보고(TerminationJson)도 같은 형식을 쓴다. */
+    static String gpsFix(GpsFixDto f) {
         Obj o = new Obj();
         o.str("fixId", f.fixId);
         o.num("sampledOffsetMs", f.sampledOffsetMs);
@@ -118,7 +119,8 @@ public final class ObservationJson {
         return o.close();
     }
 
-    private static String deviceEvent(DeviceEventDto e) {
+    /** deviceEvent 객체. 종료 보고(TerminationJson)도 같은 형식을 쓴다. */
+    static String deviceEvent(DeviceEventDto e) {
         Obj o = new Obj();
         o.num("offsetMs", e.offsetMs);
         o.str("observedAt", e.observedAt);

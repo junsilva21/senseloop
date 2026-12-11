@@ -219,6 +219,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--external-analysis", action="store_true",
+        default=os.getenv("SENSELOOP_EXTERNAL_ANALYSIS") == "1",
         help="Delegate BLE checkpoints and sensor state history to analysis_recheck_worker.",
     )
     args = parser.parse_args()

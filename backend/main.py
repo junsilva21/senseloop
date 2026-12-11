@@ -723,7 +723,8 @@ def authenticate_gps(sessionId: str, body: GpsRequest, credentials=Depends(beare
 class ObservationFix(BaseModel):
     fixId: str
     sampledOffsetMs: int = Field(ge=0)
-    sampledAt: AwareDatetime
+    # Core may only have monotonic sample time. Never invent an acquisition timestamp.
+    sampledAt: AwareDatetime | None = None
     distanceMeters: float = Field(ge=0, allow_inf_nan=False)
     accuracyMeters: float = Field(ge=0, allow_inf_nan=False)
     fixAgeMs: int = Field(ge=0)
@@ -807,7 +808,7 @@ def qualify_observation(event, row, snapshot, received):
     fix_age = fix.fixAgeMs + event.offsetMs - fix.sampledOffsetMs
     valid = (
         fix.sampledOffsetMs <= event.offsetMs
-        and fix.sampledAt <= event.observedAt
+        and (fix.sampledAt is None or fix.sampledAt <= event.observedAt)
         and event.fixAgeMs == fix_age <= settings["maxFixAgeMs"]
         and event.distanceMeters == fix.distanceMeters <= settings["startRadiusMeters"]
         and event.accuracyMeters == fix.accuracyMeters <= settings["startAccuracyMeters"]
@@ -1377,11 +1378,6 @@ def cancel_attempt(sessionId: str, body: CancelRequest, credentials=Depends(bear
         return session_view(db, find_attempt(db, user_id, sessionId), stamp)
 
 
-class TerminationFix(ObservationFix):
-    # The original device wall-clock time is optional. Offsets and age are monotonic.
-    sampledAt: AwareDatetime | None = None
-
-
 class TerminationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1395,7 +1391,7 @@ class TerminationRequest(BaseModel):
     phaseAnchorAt: AwareDatetime
     offsetMs: int = Field(ge=0, strict=True)
     deviceEvent: ObservationDeviceEvent
-    gpsFix: TerminationFix | None
+    gpsFix: ObservationFix | None
 
 
 def valid_termination(row, body, snapshot, received):

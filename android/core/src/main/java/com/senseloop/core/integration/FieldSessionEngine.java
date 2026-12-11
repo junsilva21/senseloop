@@ -30,6 +30,7 @@ import com.senseloop.core.session.StopReason;
 import com.senseloop.core.session.StrikeCue;
 import com.senseloop.core.session.api.ObservationDto;
 import com.senseloop.core.session.api.SessionDtoMapper;
+import com.senseloop.core.session.api.TerminationJson;
 import com.senseloop.core.session.queue.ObservationQueue;
 import com.senseloop.core.session.store.CompletionEvidenceStore;
 import com.senseloop.core.session.store.CompletionFreezer;
@@ -57,7 +58,7 @@ import java.util.Collections;
  *      동결한 뒤로는 광고·위치를 받지 않는다(새 활동은 조건 성립 시각에서 끝난다, FR-30).
  *
  * 하지 않는 일: 서버 호출, 스레드, 재실행 복원(완료 조건 전 종료 뒤에는 자동 채굴을 재개하지 않으므로 이 객체를 다시 만들지 않는다, F3 FR-68).
- *   Research 큐는 7단계라 아직 빈 목록을 넘긴다. 종료 보고(/terminations)도 아직 보내지 않는다.
+ *   Research 큐는 7단계라 아직 빈 목록을 넘긴다. 종료 보고는 본문(terminationJson)만 만들고, 전송은 CoreSessionController가 한다.
  * 스레드: 한 스레드에서만 부른다(ObservationQueue와 같은 스레드).
  */
 public final class FieldSessionEngine {
@@ -459,6 +460,25 @@ public final class FieldSessionEngine {
     /** 조건 성립 전에 활동이 멈춘 원인(실제 이탈·권한·Bluetooth·스캔·전경). 없으면 null. */
     public StopReason getStopReason() {
         return lastEvaluation == null ? null : lastEvaluation.getStopReason();
+    }
+
+    /**
+     * 비정상 종료 보고 본문(TerminationJson). 보고할 정지가 아니면 null이다.
+     *
+     * 보고하는 경우: ACTIVE에서 완료 조건이 성립하기 전에 정지(STOPPED)했고, 정지 시각이 300초 한도 안이다.
+     * 보고하지 않는 경우와 이유:
+     *   - GPS_PENDING: Core는 이 단계에서 정지를 판단하지 않는다(센서로 걸어가는 중). 180초 기한은 서버가 관리한다.
+     *   - 조건 성립·근거 동결: 종료가 아니라 기존 근거의 제출·복구로 간다(F3 FR-14 2항).
+     *   - 300초 초과·다른 부팅: 서버가 기한으로 판정한다. 한도 뒤 시각은 서버가 받지 않는다.
+     *   - 위치 서비스 OFF: Core는 종료가 아니라 누적 정지로 다룬다(StopReason에 없음).
+     */
+    public String terminationJson(String requestId) {
+        if (activeTimeline == null || !activityEnded || freezeResult != null || lastEvaluation == null) return null;
+        if (lastEvaluation.getState() != MiningEvaluation.State.STOPPED) return null;
+        StopReason reason = lastEvaluation.getStopReason();
+        Long stopOffset = lastEvaluation.getStopOffsetMs();
+        if (reason == null || stopOffset == null || !activeTimeline.isWithinActiveLimit(stopOffset)) return null;
+        return TerminationJson.write(requestId, reason, activeTimeline.contextAt(stopOffset));
     }
 
     // ---------------------------------------------------------------- 내부

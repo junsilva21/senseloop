@@ -160,6 +160,28 @@ class SessionAndAdminApiTest(TestCase):
         self.assertEqual(200, result.status_code, result.text)
         self.assertEqual("OUT_OF_RANGE", result.json()["reasonCode"])
 
+    def test_observation_without_wall_time_uses_age_and_rejects_future_or_stale_fixes(self):
+        uri, anchor = self.activate_general_sensor()
+        self.clock += timedelta(seconds=2)
+        stamp = self.clock.isoformat()
+
+        def event(name, age, **extra):
+            return {"eventId": name, "sensorId": "sensor 02", "ruleVersion": "rule-1",
+                    "observedAt": stamp, "measuredAt": None, "phase": "ACTIVE", "offsetMs": 2000,
+                    "phaseAnchorAt": anchor, "targetObserved": True, "packetParsed": False,
+                    "distanceMeters": 5, "accuracyMeters": 5, "fixAgeMs": age + 500,
+                    "advertisement": {"bleName": "sensor 02"}, "deviceEvent": self.device(stamp, 2000),
+                    "gpsFix": {"fixId": "f", "sampledOffsetMs": 1500, "distanceMeters": 5,
+                               "accuracyMeters": 5, "fixAgeMs": age, **extra}}
+        batch = [event("at-limit", 29500), event("stale", 29501),
+                 event("future", 0, sampledAt=(self.clock + timedelta(milliseconds=1)).isoformat())]
+        reply = self.client.post(uri + "/observations", headers=self.player, json={"events": batch})
+        self.assertEqual(200, reply.status_code, reply.text)
+        self.assertEqual(["ACTIVE_QUALIFIED", "SESSION_ONLY", "SESSION_ONLY"],
+                         [row["qualification"] for row in reply.json()["results"]])
+        with closing(open_database()) as db:
+            self.assertEqual(1, db.execute("SELECT COUNT(*) FROM analysis_recheck_requests").fetchone()[0])
+
     def test_qualified_observation_only_queues_once_and_rolls_back_with_storage(self):
         uri, anchor = self.activate_general_sensor()
         self.clock += timedelta(seconds=2)
