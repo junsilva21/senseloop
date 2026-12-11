@@ -24,6 +24,12 @@ COMPLETION_PENDING, ACTIVE, FAILED, CANCELLED, EXPIRED는 완료 제출 주장�
 취급한다. REWARD_PENDING에서 COMPLETED가 되어도 기존 동일 미수신 횟수가 증가하지 않는다.
 복사된 비정상 스키마의 상충된 중복 세션도 중복 집계하지 않는다.
 
+서버가 봉인 시점까지의 상충 관측을 확인하면 해당 세션의 인정 미수신 근거를 철회한다.
+`observation_audit`의 `BEFORE_REWARD`와 `AFTER_REWARD`를 확인하며, 늦게 도착한
+관측은 서버에 저장된 시각부터 반영한다. 이미 확정한 보상과 최종 완료 시각은 유지한다.
+`SESSION_ONLY`만으로 적격 관측이나 정상 측정이 생기지 않는다. 같은 세션의 철회 요청은
+한 번만 처리하고 남아 있는 독립 세션으로 미수신 판정을 다시 계산한다.
+
 ## 원세션 스캔 기준
 
 - 명시적으로 동결된 `snapshot.ghostScanRequiredMs`가 있으면 해당 양의 정수 값을 사용한다.

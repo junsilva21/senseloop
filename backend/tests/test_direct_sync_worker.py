@@ -4,6 +4,7 @@ import sqlite3
 from contextlib import closing
 import unittest
 from datetime import datetime, timedelta, timezone
+from http.client import IncompleteRead
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch, sentinel
@@ -99,6 +100,32 @@ class DirectSyncWorkerTest(unittest.TestCase):
                                INTERVAL, clock=lambda: NOW + timedelta(minutes=59))
         self.assertEqual(first[0]["retryAt"], again[0]["retryAt"])
         request.assert_called_once()
+
+    @patch("history_client.sleep")
+    @patch("history_client.urlopen")
+    def test_shared_failures_stop_both_modes_and_survive_restart(self, request, _):
+        from worker_performance import CyclePerformance
+
+        for code in (500, 502, 504, None):
+            with self.subTest(code=code):
+                path = self.path.with_name(f"outage-{code}.sqlite3")
+                request.reset_mock()
+                headers = {"Retry-After": "7200"} if code == 502 else {}
+                request.side_effect = (HTTPError("https://research.example", code, "error", headers, None)
+                                       if code else IncompleteRead(b'{"rows":['))
+                client = HistoryClient("https://research.example", "test-key")
+                metrics = CyclePerformance("test", 1, 3600, True, started_tick=0, run_start_tick=0, previous_tick=None)
+                report, = run_sync_cycle(path, client, INTERVAL, clock=lambda: NOW, telemetry=metrics)
+                self.assertEqual(["sensor 01"], report["failedSensors"])
+                self.assertEqual(33, len(report["deferredSensors"]))
+                until = NOW + (2 * INTERVAL if code == 502 else INTERVAL)
+                self.assertEqual(until.isoformat(), report["retryAt"])
+                expected = "service_unavailable" if code else "connection_failed"
+                self.assertEqual(expected, metrics.data["direct"]["status"])
+                self.assertEqual("deferred_by_direct", metrics.data["mobile"]["status"])
+                run_sync_cycle(path, HistoryClient("https://research.example", "test-key"),
+                               INTERVAL, clock=lambda: until - timedelta(seconds=1))
+                request.assert_called_once()
 
     @patch("history_client.sleep")
     @patch("history_client.urlopen")

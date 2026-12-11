@@ -11,7 +11,7 @@ from typing import Callable, Generic, Iterable, Protocol, TypeVar
 
 from direct_history_pipeline import DirectHistoryResult, collect_direct_window, utc
 from history_database import HistoryDatabase, connect_history_database
-from history_client import HISTORY_OUTAGE_WAIT_SECONDS, HistoryClient
+from history_client import HistoryClient, shared_retry_delay
 from sensor_analysis.history import SENSORS, canonical_sensor
 
 
@@ -114,10 +114,7 @@ def collect_history_batch(
                 db_path, client, sensor=sensor, start=start, end=end, clock=clock,
             )
             results.append(result)
-            # A transport outage or rejected shared key affects both modes.
-            delay = result.retry_after_seconds
-            if result.error in ("HISTORY_CONNECTION_FAILED", "HTTP 401", "HTTP 403"):
-                delay = max(HISTORY_OUTAGE_WAIT_SECONDS, delay or 0)
+            delay = shared_retry_delay(result.error, result.retry_after_seconds)
             if delay is not None:
                 stopped = utc(clock())
                 retry_at = stopped + timedelta(seconds=delay)

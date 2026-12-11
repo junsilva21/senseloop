@@ -1,5 +1,7 @@
 import json
+import sqlite3
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from email.message import Message
 from io import BytesIO
@@ -11,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from direct_history_batch import collect_direct_batch
 from history_client import HistoryClient
+from sensor_read_model import read_direct_snapshots
 
 
 NOW = datetime(2026, 12, 9, 8, tzinfo=timezone.utc)
@@ -54,6 +57,11 @@ class DirectHistoryBatchTest(unittest.TestCase):
         self.assertFalse(first.complete)
         self.assertEqual(NOW + timedelta(hours=1), first.retry_at)
         self.assertEqual(SENSORS[2:], first.deferred_sensors)
+        with closing(sqlite3.connect(self.directory / "history.sqlite3")) as db:
+            snapshots = read_direct_snapshots(db, as_of=NOW, sensors=SENSORS)
+        self.assertTrue(snapshots["sensor 01"].latest_available)
+        self.assertEqual("HISTORY_CONNECTION_FAILED", snapshots["sensor 02"].unavailable_reason)
+        self.assertEqual("HISTORY_DEFERRED", snapshots["sensor 03"].unavailable_reason)
         self.assertEqual(
             [("sensor 01", None), ("sensor 02", None), ("sensor 02", "sensor-02-page-2")],
             requested_sensors_and_cursors(open_url),
@@ -86,6 +94,10 @@ class DirectHistoryBatchTest(unittest.TestCase):
                 self.assertFalse(limited.complete)
                 self.assertEqual(f"HTTP {code}", limited.results[-1].error)
                 self.assertEqual(("sensor 03",), limited.deferred_sensors)
+                with closing(sqlite3.connect(self.directory / database)) as db:
+                    snapshots = read_direct_snapshots(db, as_of=NOW, sensors=SENSORS)
+                self.assertTrue(snapshots["sensor 01"].latest_available)
+                self.assertEqual("HISTORY_DEFERRED", snapshots["sensor 03"].unavailable_reason)
                 self.assertEqual(deadline, limited.retry_at)
                 self.assertEqual(
                     [("sensor 01", None), ("sensor 02", None), ("sensor 02", "resume")],

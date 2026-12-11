@@ -377,6 +377,30 @@ class SessionAndAdminApiTest(TestCase):
         result = self.client.get(uri, headers=self.player).json()
         self.assertEqual(("FAILED", None), (result["status"], result["reward"]))
 
+    def test_independent_negative_survives_other_sessions_conflict(self):
+        first_player = self.player
+        first, anchor = self.activate_general_sensor()
+        self.clock += timedelta(seconds=76)
+        paid = self.client.post(first + "/submissions", headers=self.player, json=self.ghost_payload(anchor))
+        self.assertEqual("COMPLETED", paid.json()["status"])
+        self.player = self.register()
+        other, second_anchor = self.activate_general_sensor()
+        self.clock += timedelta(seconds=76)
+        paid = self.client.post(other + "/submissions", headers=self.player, json=self.ghost_payload(second_anchor))
+        self.assertEqual("COMPLETED", paid.json()["status"])
+        before = self.analyze().snapshot["sensors"]["sensor 02"]
+        self.assertIn("BLE_NO_OBSERVATION_REPEATED", [r["code"] for r in before["active_reasons"]])
+        self.clock += timedelta(seconds=1)
+        self.player = first_player
+        self.post_events(first, {**self.target(anchor, 75000), "gpsFix": None})
+        cycle = self.analyze()
+        self.assertEqual(1, cycle.processed)
+        with closing(open_database()) as db:
+            records = read_verified_negatives(db, sensors=["sensor 02"], as_of=self.clock)
+            self.assertEqual([other.split("/")[-1]], [r.session_id for r in records])
+            active = db.execute("SELECT code FROM analysis_reason_episodes WHERE cleared_at IS NULL")
+            self.assertEqual(["BLE_NO_OBSERVATION_SINGLE"], [item[0] for item in active])
+
     def test_withdraw_session_only_after_payment(self):
         self.check_session_only_retraction(paid=True)
 
