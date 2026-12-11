@@ -274,6 +274,7 @@ def measurement_response(db, sensor, stamp, start, end, mode, field):
 def verification_summary(db, row, key):
     snapshot = json.loads(row["snapshot"])
     completion = snapshot.get("completion", {})
+    receipt = snapshot.get("completionReceipt", {})
     submission = completion.get("submission", {})
     status = row["status"]
     outcome = submission.get("outcomeClaim")
@@ -296,9 +297,11 @@ def verification_summary(db, row, key):
     observed_range = {"from": iso(min(observed)), "to": iso(max(observed))} if observed else None
     return {
         "sessionId": row["session_id"], "sensorId": row["sensor_id"], "userPseudonym": pseudonym,
-        "outcome": outcome, "status": status, "reasonCode": row["reason"], "processingPhase": None,
+        "outcome": outcome, "status": status, "reasonCode": row["reason"],
+        "processingPhase": "RECEIVING" if receipt and status in ("ACTIVE", "SUBMISSION_GRACE") else None,
         "startedAt": row["started_at"], "activeAt": row["gps_at"], "observedAtRange": observed_range,
-        **{field: completion.get(field) for field in ("receivedAt", "storedAt", "verifiedAt", "completedAt")},
+        "receivedAt": completion.get("receivedAt", receipt.get("receivedAt")),
+        **{field: completion.get(field) for field in ("storedAt", "verifiedAt", "completedAt")},
         "researchUploadSummary": {"total": len(uploads), "pending": counts["PENDING"],
                                   "succeeded": counts["SUCCEEDED"], "failed": counts["FAILED"],
                                   "unknown": counts["UNKNOWN"], "notAttempted": counts["NOT_ATTEMPTED"]},

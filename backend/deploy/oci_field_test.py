@@ -77,7 +77,9 @@ def check_idle(db):
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone():
         busy = db.execute("""SELECT 1 FROM attempts WHERE
             (status='GPS_PENDING' AND gps_deadline>=?) OR
-            (status IN ('ACTIVE','SUBMISSION_GRACE') AND submission_deadline>=?) OR
+            (status IN ('ACTIVE','SUBMISSION_GRACE') AND (
+                submission_deadline>=? OR json_extract(snapshot,'$.completionReceipt.receivedAt') IS NOT NULL
+            )) OR
             status IN ('COMPLETION_PENDING','REWARD_PENDING') LIMIT 1""", (now, now)).fetchone()
         require(not busy, 'A mission is still in progress. Finish or recover it before deploying.')
 

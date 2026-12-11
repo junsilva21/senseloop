@@ -4,10 +4,12 @@ import json
 import re
 import sqlite3
 from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -18,7 +20,7 @@ from admin_auth import hash_password
 from analysis_recheck_worker import publish_analysis
 from analysis_reevaluation import run_analysis_cycle
 from game_temperature import prepare_temperature_basis
-from main import app, database_path, open_database, prepare_attempts
+from main import accept_completion, app, database_path, open_database, prepare_attempts, record_completion_receipt
 from research_map import MapFetchError, sync_map
 from sensor_operations import effective_state, reconcile_campaigns, record_recheck_completion
 from analysis_reason_history import read_reason_history
@@ -535,6 +537,168 @@ class SessionAndAdminApiTest(TestCase):
         self.assertEqual("COMPLETED", paid["status"])
         self.assertNotEqual("GHOST", paid["reward"]["monster"]["element"])
         self.assertNotIn("COLLECTION_SUCCESS", [g["type"] for g in paid["reward"]["grants"]])
+
+    def pause_submission(self, function, send, while_paused):
+        entered = Event()
+        resume = Event()
+
+        def pause(*args):
+            entered.set()
+            self.assertTrue(resume.wait(5))
+            return function(*args)
+
+        with patch("main." + function.__name__, side_effect=pause), ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(send)
+            try:
+                self.assertTrue(entered.wait(5))
+                while_paused()
+            finally:
+                resume.set()
+            return pending.result(timeout=5)
+
+    def test_timely_receipt_survives_expiry_and_new_start_before_receipt_commit(self):
+        self.check_submission_race(record_completion_receipt, offset_ms=-1, durable=False)
+
+    def test_exact_deadline_receipt_survives_expiry_and_new_start_before_proof_storage(self):
+        self.check_submission_race(accept_completion, offset_ms=0, durable=True)
+
+    def check_submission_race(self, function, *, offset_ms, durable):
+        uri, anchor = self.activate_general_sensor()
+        deadline = self.client.get(uri, headers=self.player).json()["submissionDeadlineAt"]
+        self.clock = datetime.fromisoformat(deadline) + timedelta(milliseconds=offset_ms)
+        arrival = self.clock.isoformat(timespec="microseconds")
+        payload = self.ghost_payload(anchor)
+
+        def submit():
+            return self.client.post(uri + "/submissions", headers=self.player, json=payload)
+
+        def check_reserved():
+            self.clock = datetime.fromisoformat(deadline) + timedelta(milliseconds=1)
+            response = self.client.get(uri, headers=self.player).json()
+            self.assertEqual("SUBMISSION_GRACE", response["status"])
+            self.assertEqual("RECEIVING" if durable else None, response["processingPhase"])
+            self.assertEqual(arrival if durable else None, response["receivedAt"])
+            self.assertIsNone(response["storedAt"])
+            self.assertIsNone(response["reward"])
+            game = self.client.get("/api/v1/me/game", headers=self.player).json()
+            self.assertEqual((response["sessionId"], 1), (game["activeSessionId"], game["reservedCount"]))
+            start = self.client.post("/api/v1/attempts", headers=self.player, json={
+                "requestId": str(uuid4()), "sensorId": "sensor 03", "coreRuleVersion": "ghost-core-v2",
+            })
+            self.assertEqual(409, start.status_code, start.text)
+            self.assertEqual("SESSION_ALREADY_OCCUPIED", start.json()["error"]["code"])
+
+        completed = self.pause_submission(function, submit, check_reserved)
+        self.assertEqual(200, completed.status_code, completed.text)
+        self.assertEqual("COMPLETED", completed.json()["status"])
+        self.assertEqual(arrival, completed.json()["receivedAt"])
+        self.assertGreater(completed.json()["storedAt"], deadline)
+        self.assertEqual(completed.json()["reward"], submit().json()["reward"])
+        self.assertEqual(1, self.client.get("/api/v1/me/game", headers=self.player).json()["ownedCount"])
+
+    def test_first_submission_after_deadline_cannot_reopen_an_expired_attempt(self):
+        uri, anchor = self.activate_general_sensor()
+        deadline = self.client.get(uri, headers=self.player).json()["submissionDeadlineAt"]
+        self.clock = datetime.fromisoformat(deadline) + timedelta(milliseconds=1)
+        late = self.client.post(uri + "/submissions", headers=self.player, json=self.ghost_payload(anchor))
+        self.assertEqual(409, late.status_code, late.text)
+        self.assertEqual("SUBMISSION_EXPIRED", late.json()["error"]["code"])
+        view = self.client.get(uri, headers=self.player).json()
+        self.assertEqual("EXPIRED", view["status"])
+        self.assertIsNone(view["receivedAt"])
+        self.start(sensor="sensor 03")
+
+    def test_other_users_submission_does_not_stop_expiry(self):
+        other = self.register()
+        uri, anchor = self.activate_general_sensor()
+        deadline = self.client.get(uri, headers=self.player).json()["submissionDeadlineAt"]
+        self.clock = datetime.fromisoformat(deadline)
+
+        def expire():
+            self.clock += timedelta(milliseconds=1)
+            view = self.client.get(uri, headers=self.player).json()
+            self.assertEqual("EXPIRED", view["status"])
+            self.assertIsNone(view["receivedAt"])
+            self.start(sensor="sensor 03")
+
+        rejected = self.pause_submission(
+            record_completion_receipt,
+            lambda: self.client.post(uri + "/submissions", headers=other, json=self.ghost_payload(anchor)),
+            expire,
+        )
+        self.assertEqual(404, rejected.status_code, rejected.text)
+
+    def test_invalid_evidence_resolves_after_deadline_and_releases_slot(self):
+        uri, anchor = self.activate_general_sensor()
+        deadline = self.client.get(uri, headers=self.player).json()["submissionDeadlineAt"]
+        self.clock = datetime.fromisoformat(deadline)
+        payload = {**self.ghost_payload(anchor), "evidencePersistedOffsetMs": 300001}
+
+        def pass_deadline():
+            self.clock += timedelta(milliseconds=1)
+
+        rejected = self.pause_submission(
+            accept_completion,
+            lambda: self.client.post(uri + "/submissions", headers=self.player, json=payload),
+            pass_deadline,
+        )
+        self.assertEqual(422, rejected.status_code, rejected.text)
+        view = self.client.get(uri, headers=self.player).json()
+        self.assertEqual("FAILED", view["status"])
+        self.assertEqual(deadline, view["receivedAt"])
+        self.assertIsNone(view["storedAt"])
+        self.assertIsNone(view["reward"])
+        self.start(sensor="sensor 03")
+
+    def test_receipt_survives_failed_proof_storage_and_only_accepts_original_payload(self):
+        uri, anchor = self.activate_general_sensor()
+        deadline = self.client.get(uri, headers=self.player).json()["submissionDeadlineAt"]
+        self.clock = datetime.fromisoformat(deadline)
+        payload = self.ghost_payload(anchor)
+        failure = sqlite3.OperationalError("fixture: proof storage interrupted")
+        failure.sqlite_errorcode = sqlite3.SQLITE_FULL
+        with patch("main.reporting.merge_frozen_uploads", side_effect=failure):
+            failed = self.client.post(uri + "/submissions", headers=self.player, json=payload)
+        self.assertEqual(503, failed.status_code, failed.text)
+        self.assertEqual("SUBMISSION_UNCONFIRMED", failed.json()["error"]["code"])
+        self.clock += timedelta(seconds=1)
+        with TestClient(app, base_url="https://testserver") as client:
+            state = client.get(uri, headers=self.player).json()
+            self.assertEqual("RECEIVING", state["processingPhase"])
+            self.assertEqual(deadline, state["receivedAt"])
+            self.assertIsNone(state["storedAt"])
+            altered = client.post(uri + "/submissions", headers=self.player, json={**payload, "bonusHits": []})
+            self.assertEqual(409, altered.status_code, altered.text)
+            self.assertEqual("IDEMPOTENCY_CONFLICT", altered.json()["error"]["code"])
+            restored = client.post(uri + "/submissions", headers=self.player, json=payload)
+        self.assertEqual(200, restored.status_code, restored.text)
+        self.assertEqual("COMPLETED", restored.json()["status"])
+        self.assertEqual(deadline, restored.json()["receivedAt"])
+
+    def test_user_can_cancel_after_receipt_but_before_proof_storage(self):
+        uri, anchor = self.activate_general_sensor()
+        deadline = self.client.get(uri, headers=self.player).json()["submissionDeadlineAt"]
+        self.clock = datetime.fromisoformat(deadline)
+
+        def cancel():
+            self.clock += timedelta(milliseconds=1)
+            response = self.client.post(uri + "/cancel", headers=self.player, json={
+                "requestId": str(uuid4()), "reasonCode": "USER_CANCELLED",
+            })
+            self.assertEqual(200, response.status_code, response.text)
+            state = response.json()
+            self.assertEqual("CANCELLED", state["status"])
+            self.assertEqual(deadline, state["receivedAt"])
+            self.assertIsNone(state["storedAt"])
+            self.start(sensor="sensor 03")
+
+        response = self.pause_submission(
+            accept_completion,
+            lambda: self.client.post(uri + "/submissions", headers=self.player, json=self.ghost_payload(anchor)),
+            cancel,
+        )
+        self.assertEqual(409, response.status_code, response.text)
+        self.assertEqual("SESSION_CLOSED", response.json()["error"]["code"])
 
     def test_cancel_cutoff_uses_observation_time_not_delivery_time(self):
         uri, anchor = self.activate_general_sensor()

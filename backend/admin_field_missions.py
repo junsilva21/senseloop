@@ -200,6 +200,7 @@ def mission_detail(db, row):
     session_id, state, reason, started_at, encoded, user, core, gps_deadline, gps_at, active_deadline, submission_deadline, gps_encoded = row
     snapshot = object_json(encoded)
     completion = object_value(snapshot.get("completion"))
+    receipt = object_value(snapshot.get("completionReceipt"))
     submission = object_value(completion.get("submission"))
     gps = object_json(gps_encoded)
     settings = object_value(snapshot.get("settings"))
@@ -222,7 +223,7 @@ def mission_detail(db, row):
         ("GPS 시작 거리 / 정확도 기준(원세션)", numeric(settings.get("startRadiusMeters"), " m") + " / " + numeric(settings.get("startAccuracyMeters"), " m")),
         ("ACTIVE 기한", local_stamp(active_deadline)),
         ("제출 유예 기한", local_stamp(submission_deadline)),
-        ("완료 사건 B · 최초 서버 수신", local_stamp(completion.get("receivedAt"))),
+        ("완료 사건 B · 최초 서버 수신", local_stamp(completion.get("receivedAt", receipt.get("receivedAt")))),
         ("완료 사건 B · 영속 저장 기록", local_stamp(completion.get("storedAt"))),
         ("완료 사건 B · 검증 완료 기록", verified),
         ("완료 사건 B · 최종 보상 확정", completed),

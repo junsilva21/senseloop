@@ -5,9 +5,10 @@ import math
 import secrets
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Condition
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -461,13 +462,49 @@ def add_ms(stamp, ms):
     return (datetime.fromisoformat(stamp) + timedelta(milliseconds=ms)).isoformat(timespec="microseconds")
 
 
+_submission_arrivals_changed = Condition()
+_submission_arrivals = {}
+
+
+@contextmanager
+def completion_arrival(session_id, credentials):
+    """Bridge request arrival to the first durable write in the API process."""
+    key = object()
+    owner = (session_id, digest(credentials.credentials))
+    with _submission_arrivals_changed:
+        received = now()
+        _submission_arrivals[key] = (*owner, received)
+    try:
+        with _submission_arrivals_changed:
+            # Whichever request obtains SQLite's write lock first must still
+            # honor the first arrival for this owner and session.
+            _submission_arrivals_changed.wait_for(lambda: next(
+                queued for queued, arrival in _submission_arrivals.items() if arrival[:2] == owner
+            ) is key)
+        yield received
+    finally:
+        with _submission_arrivals_changed:
+            del _submission_arrivals[key]
+            _submission_arrivals_changed.notify_all()
+
+
 def advance_attempts(db, stamp):
     db.execute("""UPDATE attempts SET status='FAILED', reason='GPS_EXPIRED'
         WHERE status='GPS_PENDING' AND gps_deadline < ?""", (stamp,))
     db.execute("""UPDATE attempts SET status='SUBMISSION_GRACE'
         WHERE status='ACTIVE' AND active_deadline < ?""", (stamp,))
-    db.execute("""UPDATE attempts SET status='EXPIRED'
-        WHERE status='SUBMISSION_GRACE' AND submission_deadline < ?""", (stamp,))
+    with _submission_arrivals_changed:
+        arrivals = json.dumps(list(_submission_arrivals.values()))
+    db.execute("""UPDATE attempts SET status='EXPIRED', reason='SUBMISSION_EXPIRED'
+        WHERE status='SUBMISSION_GRACE' AND submission_deadline < ?
+          AND json_extract(snapshot, '$.completionReceipt.receivedAt') IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM json_each(?) AS arrival JOIN accounts
+                ON accounts.token_hash=json_extract(arrival.value, '$[1]')
+              WHERE accounts.user_id=attempts.user_id
+                AND attempts.session_id=json_extract(arrival.value, '$[0]')
+                AND json_extract(arrival.value, '$[2]')<=attempts.submission_deadline
+          )""", (stamp, arrivals))
     db.execute("""UPDATE attempts SET status='FAILED', reason='OBSERVATION_EVIDENCE_INCOMPLETE'
         WHERE status='COMPLETION_PENDING'
           AND json_extract(snapshot, '$.completion.reconciliationDeadlineAt') < ?""", (stamp,))
@@ -545,6 +582,7 @@ def apply_availability(db, item, user_id, stamp, occupied):
 def session_view(db, row, stamp):
     snapshot = json.loads(row["snapshot"])
     completion = snapshot.get("completion", {})
+    receipt = snapshot.get("completionReceipt", {})
     settings = snapshot["settings"]
     if "miningDamageUnitsPerMs" in settings:
         settings.setdefault("minBleAnimationIntervalMs", MIN_BLE_ANIMATION_INTERVAL_MS)
@@ -554,7 +592,8 @@ def session_view(db, row, stamp):
         "startedAt": row["started_at"], "gpsDeadlineAt": row["gps_deadline"],
         "gpsReceivedAt": row["gps_at"], "activeAt": row["gps_at"],
         "activeDeadlineAt": row["active_deadline"], "submissionDeadlineAt": row["submission_deadline"],
-        "receivedAt": completion.get("receivedAt"), "storedAt": completion.get("storedAt"),
+        "receivedAt": completion.get("receivedAt", receipt.get("receivedAt")), "storedAt": completion.get("storedAt"),
+        "processingPhase": "RECEIVING" if receipt and row["status"] in ("ACTIVE", "SUBMISSION_GRACE") else None,
         "verifiedAt": completion.get("verifiedAt"), "completedAt": completion.get("completedAt"),
         "reconciliationDeadlineAt": completion.get("reconciliationDeadlineAt"),
         "reward": completion.get("reward") if row["status"] == "COMPLETED" else None,
@@ -1143,29 +1182,70 @@ def completion_measurements(db, row, body, snapshot):
 
 @app.post("/api/v1/attempts/{sessionId}/submissions")
 def submit_completion(sessionId: str, body: CompletionSubmission, credentials=Depends(bearer)):
-    received = now()
-    account = get_account(credentials)
-    if account is None:
+    if credentials is None:
         return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
-
     try:
-        response = accept_completion(sessionId, account["user_id"], body, received)
+        with completion_arrival(sessionId, credentials) as received:
+            account = get_account(credentials)
+            if account is None:
+                return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
+            user_id = account["user_id"]
+            rejected = record_completion_receipt(sessionId, user_id, body, received)
+            if rejected is not None:
+                return rejected
+        response = accept_completion(sessionId, user_id, body)
     except sqlite3.OperationalError as exc:
         if not retryable_storage_failure(exc):
             raise
         return error(503, "SUBMISSION_UNCONFIRMED", "완료 접수를 확인할 수 없습니다.")
     if isinstance(response, JSONResponse):
         return response
-    response = recover_reward(account["user_id"], response)
+    response = recover_reward(user_id, response)
     if response["status"] in ("COMPLETION_PENDING", "REWARD_PENDING"):
         return JSONResponse(status_code=202, content=response)
     return response
 
 
-def accept_completion(sessionId, user_id, body, received):
+def completion_payload_hash(body):
+    return digest(json.dumps([body.model_dump(mode="json"), "bonusHits" in body.model_fields_set], sort_keys=True))
+
+
+def completion_closed(row):
+    if row["status"] == "EXPIRED":
+        return error(409, "SUBMISSION_EXPIRED", "완료 근거 제출 기한이 지났습니다.")
+    return error(409, "SESSION_CLOSED", "완료 근거를 제출할 수 없는 세션입니다.")
+
+
+def record_completion_receipt(session_id, user_id, body, received):
     with closing(open_database()) as db, db:
         prepare_attempts(db)
-        advance_attempts(db, received)
+        advance_attempts(db, now())
+        row = find_attempt(db, user_id, session_id)
+        if row is None:
+            return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
+        snapshot = json.loads(row["snapshot"])
+        if snapshot.get("completion"):
+            return  # The existing completion handles idempotent replays.
+        if row["status"] not in ("ACTIVE", "SUBMISSION_GRACE"):
+            return completion_closed(row)
+        if snapshot.get("completionReceipt"):
+            return  # The storage transaction checks the original proof.
+        if received > row["submission_deadline"]:
+            return error(409, "SUBMISSION_EXPIRED", "완료 근거 제출 기한이 지났습니다.")
+        settings = snapshot["settings"]
+        if (
+            body.coreRuleVersion != row["core_version"]
+            or body.settingsVersion != settings["version"]
+            or body.ruleVersion != settings["ruleVersion"]
+        ):
+            return error(409, "CONFIG_VERSION_MISMATCH", "세션의 설정 버전과 다릅니다.")
+        snapshot["completionReceipt"] = {"receivedAt": received, "payloadHash": completion_payload_hash(body)}
+        db.execute("UPDATE attempts SET snapshot=? WHERE session_id=?", (json.dumps(snapshot), session_id))
+
+
+def accept_completion(sessionId, user_id, body):
+    with closing(open_database()) as db, db:
+        prepare_attempts(db)
         row = find_attempt(db, user_id, sessionId)
         if row is None:
             return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
@@ -1188,20 +1268,23 @@ def accept_completion(sessionId, user_id, body, received):
                 return error(409, "IDEMPOTENCY_CONFLICT", "최초 완료 제출과 내용이 다릅니다.")
             return session_view(db, row, now())
         if row["status"] not in ("ACTIVE", "SUBMISSION_GRACE"):
-            return error(409, "SESSION_CLOSED", "완료 근거를 제출할 수 없는 세션입니다.")
+            return completion_closed(row)
 
-        settings = snapshot["settings"]
-        if (
-            body.coreRuleVersion != row["core_version"]
-            or body.settingsVersion != settings["version"]
-            or body.ruleVersion != settings["ruleVersion"]
-        ):
-            return error(409, "CONFIG_VERSION_MISMATCH", "세션의 설정 버전과 다릅니다.")
-        reason = completion_error(db, row, body, received, settings)
+        receipt = snapshot.get("completionReceipt")
+        if receipt is None or receipt["payloadHash"] != completion_payload_hash(body):
+            return error(409, "IDEMPOTENCY_CONFLICT", "최초 완료 제출과 내용이 다릅니다.")
+        received = receipt["receivedAt"]
+        reason = completion_error(db, row, body, received, snapshot["settings"])
         if reason and reason != "OBSERVATION_EVIDENCE_INCOMPLETE":
+            if now() > row["submission_deadline"]:
+                db.execute("UPDATE attempts SET status='FAILED', reason=? WHERE session_id=?", (reason, sessionId))
+            else:
+                del snapshot["completionReceipt"]
+                db.execute("UPDATE attempts SET snapshot=? WHERE session_id=?", (json.dumps(snapshot), sessionId))
             return error(422, reason, "완료 근거를 확인하세요.")
         stored = now()
         reporting.merge_frozen_uploads(db, sessionId, body.researchUploads, stored)
+        del snapshot["completionReceipt"]
         snapshot["completion"] = {
             "submission": payload, "receivedAt": received, "storedAt": stored,
             "bonusHitsProvided": "bonusHits" in body.model_fields_set,
