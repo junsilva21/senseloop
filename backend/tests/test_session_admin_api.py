@@ -377,6 +377,36 @@ class SessionAndAdminApiTest(TestCase):
         result = self.client.get(uri, headers=self.player).json()
         self.assertEqual(("FAILED", None), (result["status"], result["reward"]))
 
+    def test_same_sensor_reopens_at_30_minutes_without_promoting_a_second_negative(self):
+        def mission():
+            items = self.client.get("/api/v1/missions?view=all", headers=self.player).json()["items"]
+            return next(item for item in items if item["sensorId"] == "sensor 02")
+
+        uri, anchor = self.activate_general_sensor()
+        self.clock += timedelta(seconds=76)
+        paid = self.client.post(uri + "/submissions", headers=self.player, json=self.ghost_payload(anchor)).json()
+        deadline = datetime.fromisoformat(paid["reward"]["cooldownUntil"])
+        self.assertEqual(1_800_000, mission()["cooldownRemainingMs"])
+        self.clock += timedelta(minutes=30, milliseconds=-1)
+        self.assertEqual(1, mission()["cooldownRemainingMs"])
+        blocked = self.client.post("/api/v1/attempts", headers=self.player, json={
+            "requestId": str(uuid4()), "sensorId": "sensor 02", "coreRuleVersion": "ghost-core-v2",
+        })
+        self.assertEqual(409, blocked.status_code)
+        self.assertEqual("MISSION_COOLDOWN", blocked.json()["error"]["code"])
+        self.clock += timedelta(milliseconds=1)
+        self.assertEqual(deadline, self.clock)
+        item = mission()
+        self.assertEqual((True, 0), (item["eligible"], item["cooldownRemainingMs"]))
+        uri, anchor = self.activate_general_sensor()
+        self.clock += timedelta(seconds=76)
+        paid = self.client.post(uri + "/submissions", headers=self.player, json=self.ghost_payload(anchor)).json()
+        self.assertEqual("COMPLETED", paid["status"])
+        row = self.analyze().snapshot["sensors"]["sensor 02"]
+        reasons = {reason["code"] for reason in row["active_reasons"]}
+        self.assertIn("BLE_NO_OBSERVATION_SINGLE", reasons)
+        self.assertNotIn("BLE_NO_OBSERVATION_REPEATED", reasons)
+
     def test_independent_negative_survives_other_sessions_conflict(self):
         first_player = self.player
         first, anchor = self.activate_general_sensor()
@@ -543,7 +573,7 @@ class SessionAndAdminApiTest(TestCase):
         self.clock += timedelta(seconds=1)
         completed = self.client.get(uri, headers=self.player).json()
         self.assertEqual("COMPLETED", completed["status"])
-        self.assertEqual(timedelta(hours=6), datetime.fromisoformat(completed["reward"]["cooldownUntil"])
+        self.assertEqual(timedelta(minutes=30), datetime.fromisoformat(completed["reward"]["cooldownUntil"])
                          - datetime.fromisoformat(completed["completedAt"]))
         again = self.client.post(uri + "/submissions", headers=self.player, json=payload)
         self.assertEqual(completed["reward"], again.json()["reward"])
@@ -770,7 +800,7 @@ class SessionAndAdminApiTest(TestCase):
         completed = response.json()
         self.assertEqual(pending.json()["storedAt"], completed["storedAt"])
         self.assertEqual(pending.json()["verifiedAt"], completed["verifiedAt"])
-        self.assertEqual(timedelta(hours=6), datetime.fromisoformat(completed["reward"]["cooldownUntil"])
+        self.assertEqual(timedelta(minutes=30), datetime.fromisoformat(completed["reward"]["cooldownUntil"])
                          - datetime.fromisoformat(completed["completedAt"]))
         self.assertEqual("FIRE", completed["reward"]["monster"]["element"])
         self.assertIn("COLLECTION_SUCCESS", [grant["type"] for grant in completed["reward"]["grants"]])

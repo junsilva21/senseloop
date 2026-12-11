@@ -1,4 +1,4 @@
-"""완료 쿨타임: 같은 사용자·센서는 최종 완료 시각부터 6시간 동안 다시 시작할 수 없다."""
+"""완료 쿨타임: 같은 사용자·센서는 최종 완료 시각부터 30분 동안 다시 시작할 수 없다."""
 import sqlite3
 import unittest
 
@@ -24,32 +24,34 @@ class CompletionCooldownTest(unittest.TestCase):
         item = sensor or self.sensor07
         return main.apply_availability(self.db, item, user, main.add_ms(COMPLETED, offset_ms), False)
 
-    def test_cooldown_is_six_hours(self):
-        self.assertEqual(main.COMPLETION_COOLDOWN_MS, 6 * 60 * 60 * 1000)
+    def test_cooldown_is_thirty_minutes(self):
+        self.assertEqual(main.COMPLETION_COOLDOWN_MS, 30 * 60 * 1000)
 
-    def test_blocked_until_exactly_six_hours(self):
-        just_before = self.availability(6 * 60 * 60 * 1000 - 1)
+    def test_blocked_until_exactly_thirty_minutes(self):
+        just_before = self.availability(30 * 60 * 1000 - 1)
         self.assertFalse(just_before.eligible)
         self.assertEqual(just_before.unavailableReason, "MISSION_COOLDOWN")
         self.assertEqual(just_before.cooldownRemainingMs, 1)
 
-        at_limit = self.availability(6 * 60 * 60 * 1000)
+        at_limit = self.availability(30 * 60 * 1000)
         self.assertTrue(at_limit.eligible)
         self.assertEqual(at_limit.cooldownRemainingMs, 0)
 
     def test_remaining_time_reported_right_after_completion(self):
         item = self.availability(0)
-        self.assertEqual(item.cooldownRemainingMs, 6 * 60 * 60 * 1000)
+        self.assertEqual(item.cooldownRemainingMs, 30 * 60 * 1000)
 
     def test_remaining_is_exact_at_interior_milliseconds(self):
-        cutoff_in_ms = 6 * 60 * 60 * 1000
+        cutoff_in_ms = 30 * 60 * 1000
         self.assertEqual(2007, self.availability(cutoff_in_ms - 2007).cooldownRemainingMs)
 
-    def test_preserve_preexisting_field_test_deadline(self):
-        legacy_ms = 30 * 60 * 1000
+    def test_preserve_preexisting_six_hour_deadline(self):
+        legacy_ms = 6 * 60 * 60 * 1000
         self.db.execute("UPDATE mission_monsters SET cooldown_until=? WHERE session_id='s1'",
                         (main.add_ms(COMPLETED, legacy_ms),))
-        self.assertEqual(1, self.availability(legacy_ms - 1).cooldownRemainingMs)
+        after_half_hour = self.availability(30 * 60 * 1000)
+        self.assertFalse(after_half_hour.eligible)
+        self.assertEqual(legacy_ms - 30 * 60 * 1000, after_half_hour.cooldownRemainingMs)
         self.assertTrue(self.availability(legacy_ms).eligible)
 
     def test_gps_timeout_still_has_a_five_minute_limit(self):
