@@ -12,11 +12,13 @@ from time import monotonic, sleep
 from typing import Callable
 from uuid import uuid4
 
+from admin_read_model import checkpoint_sensor_states
 from direct_history_batch import collect_direct_batch
 from direct_history_pipeline import KST, utc
 from field_ble_quality_store import (
     BleCheckpointIncompatible, is_checkpoint_storage_error, refresh_field_ble_checkpoints,
 )
+from game_temperature import publish_temperature_basis
 from history_client import HistoryClient
 from history_database import (
     ExistingHistoryDatabase, HistoryDatabase, HistoryDatabaseUnavailable,
@@ -246,6 +248,14 @@ def main() -> int:
             finally:
                 metrics.finish_ble(ble_token, result=ble, error=ble_error)
             summaries = cycle(db_path, client, interval, telemetry=metrics)
+            stamp = datetime.now(UTC)
+            try:
+                publish_temperature_basis(db_path, stamp)
+                checkpoint_sensor_states(db_path, stamp)
+            except sqlite3.OperationalError as exc:
+                if (getattr(exc, "sqlite_errorcode", 0) & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                print("Game and operations refresh deferred: database busy", file=sys.stderr, flush=True)
             for report in summaries:
                 print(json.dumps(report, ensure_ascii=False), flush=True)
             cycle_status = ("no_jobs" if not summaries else

@@ -93,3 +93,11 @@ py -m unittest discover -s tests -v
 ```
 
 테스트는 모의 HTTP와 임시 DB만 사용하며 실제 연구실 API나 OCI의 DB를 변경하지 않는다.
+
+
+## 관리자 및 미션에서 캐시 사용
+
+관리자는 센서별 마지막 map 확인 시각과 Direct/Mobile 행의 현재·보존 여부를 센서 상세에서 확인한다.
+map에 포함된 좌표만으로 접근을 허용하지 않는다. 팀이 확인한 센서 위치 파일을 API 서비스에 설정하고,
+확인된 센서별로 map 좌표 사용을 지정한다. 조회 실패와 부분 응답은 history 분석 사유와 별도로 표시한다.
+배포 전 연구실에 map/history의 Retry-After 적용 범위를 확인한다.

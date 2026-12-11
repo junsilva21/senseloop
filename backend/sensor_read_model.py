@@ -16,10 +16,11 @@ from sensor_analysis.ble_timestamp import (
     BleMeasurementTime, aware_timestamp, latest_evidence, measurement_time_evidence,
 )
 from sensor_analysis.quality import QualityReason
+from session_reporting import GHOST_SCAN_REQUIRED_MS
 from sensor_analysis.ble_quality import BleQualityReplay, assess_ble_quality, replay_ble_quality
 
 ANALYSIS_RULE_VERSION = "v2026-11-22"
-STRICT_NEGATIVE_MS = 75_000
+LEGACY_STRICT_NEGATIVE_MS = 75_000
 
 
 def managed_sensors(sensors):
@@ -209,9 +210,13 @@ def read_field_evidence(
                       AND json_extract(snapshot, '$.completion.verifiedAt') IS NOT NULL
                       AND json_extract(snapshot, '$.completion.storedAt') IS NOT NULL
                       AND json_extract(snapshot, '$.completion.submission.outcomeClaim')='NEGATIVE_COMPLETE'
-                      AND json_extract(snapshot, '$.completion.submission.qualifiedNegativeScanMs') >= ?
+                      AND json_extract(snapshot, '$.completion.submission.qualifiedNegativeScanMs') >= COALESCE(
+                        json_extract(snapshot, '$.ghostScanRequiredMs'),
+                        CASE WHEN json_extract(snapshot, '$.settings.miningDamageUnitsPerMs') IS NULL
+                             THEN ? ELSE ? END
+                      )
                     ORDER BY completed_at, session_id""",
-                (*ids, ble_as_of.isoformat(timespec="microseconds"), STRICT_NEGATIVE_MS),
+                (*ids, ble_as_of.isoformat(timespec="microseconds"), LEGACY_STRICT_NEGATIVE_MS, GHOST_SCAN_REQUIRED_MS),
             ):
                 performed_at = utc(datetime.fromisoformat(anchor)) + timedelta(milliseconds=offset)
                 confirmed_at = utc(datetime.fromisoformat(stamp))

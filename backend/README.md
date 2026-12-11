@@ -90,7 +90,57 @@ Python 실행 파일, 기존 DB 백업, 동일 Research 키의 다른 워커 종
 
 ## Backend 내부 분석 결과 조회
 
-`analysis_snapshot.read_analysis_snapshot(db)`로 관리자와 동일한 센서 상태,
-필요도, 활성 사유 및 최종 완료 기준 현장 공백을 읽을 수 있습니다.
-게임 미션/운영 Gate에는 아직 연결하지 않으며, 내부 데이터 계약은
-[sensor_analysis/ANALYSIS_CONTRACT.md](sensor_analysis/ANALYSIS_CONTRACT.md)를 참고하세요.
+`analysis_snapshot.read_analysis_snapshot(db)`로 관리자와 같은 센서 상태,
+필요도, 활성 사유와 최종 완료 기준 현장 공백을 읽을 수 있습니다.
+게임 미션과 관리자 조회는 공통 평가를 사용합니다. 참여 가능 여부는 팀에서 확인한
+센서 등록 정보와 Backend의 운영 상태·안전 제한을 적용합니다.
+내부 데이터 계약은 [sensor_analysis/ANALYSIS_CONTRACT.md](sensor_analysis/ANALYSIS_CONTRACT.md)를 참고하세요.
+
+## 관리자 로그인과 운영 API
+
+HTTPS로 `/admin/login`에 접속합니다. API 서비스에 `ADMIN_ID`와
+`SENSELOOP_ADMIN_PASSWORD_HASH`를 설정하면 세션 로그인 방식이 적용됩니다.
+기존 `/admin/`의 센서 상세·필터 화면도 같은 세션으로 확인할 수 있습니다.
+로그인 설정을 적용하기 전에는 기존 `/admin/`의 Basic 인증을 사용합니다.
+
+`SENSELOOP_ADMIN_PASSWORD_HASH`는 16바이트 이상의 솔트(16진수)와
+PBKDF2-SHA256(600,000회) 결과(16진수)를 `$`로 연결한 값입니다.
+backend 폴더에서 아래 명령으로 생성하고 OCI의 API 서비스 비밀 설정에 보관합니다.
+
+```bash
+python -c 'from getpass import getpass; from secrets import token_bytes; from admin_auth import hash_password; salt = token_bytes(16); print(salt.hex() + "$" + hash_password(getpass("관리자 비밀번호: "), salt))'
+```
+
+세션 만료는 기본 8시간이며 `SENSELOOP_ADMIN_SESSION_SECONDS`에서 초 단위로 설정할 수 있습니다.
+관리자 JSON 조회는 `GET /admin/sensors`에 `Accept: application/json`을 보냅니다.
+운영 상태 변경과 안전 취소에는 이 응답의 `X-CSRF-Token`을 요청 헤더로 함께 보냅니다.
+운영 상태 변경에는 조회한 `operationVersion`을 `expectedVersion`으로 보내야 합니다.
+센서 상세에서 현장 검증 이력·운영 변경·안전 취소·상태 변경 이력으로 이동할 수 있습니다.
+세션 로그인 환경의 성능 측정은 운영 HTTPS 주소와 `--auth session`을 사용합니다.
+[운영 성능 검증 가이드](deploy/OPERATIONAL_PERFORMANCE.md)를 참고하세요.
+
+## 실측 센서 위치와 게임 연동
+
+API 서비스의 `SENSELOOP_SENSOR_REGISTRY`에 팀에서 확인한 센서 위치 JSON 파일 경로를 지정합니다.
+형식은 `sensorId`, `locationName`, `latitude`, `longitude`를 담은 객체의 배열입니다.
+센서 ID는 `sensor 01`부터 `sensor 34`까지 사용합니다.
+등록하지 않았거나 좌표를 확보하지 못한 센서는 목록에 참여 불가로 표시합니다.
+위치 파일을 지정하기 전에는 개발용 미션 목록이 나옵니다.
+
+현장 접근을 확인한 센서의 두 좌표를 `null`로 두고 `useMapCoordinates: true`를 지정하면
+같은 SQLite에 저장된 map 좌표를 사용할 수 있습니다. 팀 확인 좌표를 넣은 센서에는 그 좌표를 우선 적용합니다.
+두 경로의 좌표가 충돌하거나 좌표를 확인할 수 없으면 새 미션을 열지 않습니다.
+`accessAllowed: false`는 좌표가 있어도 시작을 차단합니다. 이미 시작한 세션은 시작 응답의 좌표로 검증합니다.
+map 캐시의 조회 상태는 history의 최신 확인 및 센서 이상 판정과 구분해 관리자 화면에 표시합니다.
+
+기존 단일 Research 워커가 같은 SQLite에 센서 판정·운영 이력을 기록하고
+KST 전날 Direct 온도 자료를 검사합니다. 완결성과 표본 조건을 만족한 기준은
+새 세션에 고정되며, 서버는 기준 유효 기간과 최신 기준일을 조회해 적용합니다.
+연구실 업로드 상태 보고는 Android가 수행한 업로드의 상태만 보관합니다.
+
+
+### 미션 완료 후 재참여
+
+실기 시험에 맞춰 신규 완료의 사용자·센서별 재참여 제한은 최종 완료 시각부터 30분이다.
+이미 저장된 완료 기록은 해당 기록의 `cooldown_until`을 적용한다.
+GPS 대기 만료는 별도로 5분을 적용하며, 같은 사용자의 독립 BLE 미수신 집계는 기존 6시간 간격을 적용한다.

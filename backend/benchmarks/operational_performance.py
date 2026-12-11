@@ -1,13 +1,15 @@
 """Low-rate authenticated admin probe and offline worker/probe log summary.
 
-Only GET /admin/ is used by the probe. No production SQLite connection,
-Research API requests, credential logging or persistent server changes.
+Measure GET /admin/ with Basic auth or an HTTPS administrator session.
+The probe never opens SQLite or contacts Research.
 """
 import argparse
 import base64
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from getpass import getpass
+from html.parser import HTMLParser
+from http.cookiejar import CookieJar
 from http.client import HTTPException
 import ipaddress
 import json
@@ -20,7 +22,7 @@ import sys
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 
 from worker_performance import PREFIX, VERSION, ms
@@ -68,11 +70,52 @@ def latency_stats(values):
     }
 
 
+class LoginTokenParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.tokens = []
+
+    def handle_starttag(self, tag, attributes):
+        fields = dict(attributes)
+        if tag == "input" and fields.get("name") == "csrfToken" and fields.get("value"):
+            self.tokens.append(fields["value"])
+
+
+def login_session(opener, origin, auth, timeout):
+    if urlsplit(origin).scheme != "https":
+        raise ValueError("Session authentication requires HTTPS.")
+    login_url = origin + "/admin/login"
+    try:
+        with opener.open(Request(login_url, headers={"Accept": "text/html"}), timeout=timeout) as response:
+            body = response.read(MAX_PAGE_BYTES + 1)
+            if response.status != 200 or len(body) > MAX_PAGE_BYTES:
+                raise ValueError("Administrator login form unavailable.")
+        parser = LoginTokenParser()
+        parser.feed(body.decode("utf-8"))
+        if len(parser.tokens) != 1:
+            raise ValueError("Administrator login form has no unambiguous CSRF token.")
+        data = urlencode({"username": auth[0], "password": auth[1], "csrfToken": parser.tokens[0]})
+        request = Request(login_url, data=data.encode(), headers={
+            "Content-Type": "application/x-www-form-urlencoded", "Accept": "text/html",
+        })
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                status, location = response.status, response.headers.get("Location")
+        except HTTPError as exc:
+            with exc:
+                status, location = exc.code, exc.headers.get("Location")
+    except (OSError, HTTPException) as exc:
+        raise ValueError("Administrator session authentication failed.") from exc
+    if status != 303 or location != "/admin/sensors":
+        raise ValueError("Administrator session login was rejected.")
+
+
 def probe_one(opener, origin, auth, route, sensor, timeout):
     path = "/admin/" if route == "list" else "/admin/?" + urlencode({"sensor": sensor})
     request = Request(origin + path, headers={"Accept": "text/html", "Cache-Control": "no-cache"})
-    credential = base64.b64encode((auth[0] + ":" + auth[1]).encode("utf-8")).decode("ascii")
-    request.add_unredirected_header("Authorization", "Basic " + credential)
+    if auth is not None:
+        credential = base64.b64encode((auth[0] + ":" + auth[1]).encode("utf-8")).decode("ascii")
+        request.add_unredirected_header("Authorization", "Basic " + credential)
     start, tick = now(), monotonic()
     status = None
     outcome = "network_error"
@@ -108,12 +151,17 @@ def probe_one(opener, origin, auth, route, sensor, timeout):
     }
 
 
-def probe(origin, auth, output, *, sensor, rounds, interval, timeout, opener=None):
+def probe(origin, auth, output, *, sensor, rounds, interval, timeout, auth_mode="basic", opener=None):
     origin = base_url(origin)
     if sensor not in SENSORS or not 1 <= rounds <= 240 or not 10 <= interval <= 300 or not 1 <= timeout <= 30:
         raise ValueError("Invalid sensor, round count, interval or timeout.")
     # No redirects/proxy forwarding of admin credentials, TLS verification remains enabled.
-    opener = opener or build_opener(ProxyHandler({}), NoRedirect())
+    if auth_mode == "session":
+        opener = opener or build_opener(ProxyHandler({}), NoRedirect(), HTTPCookieProcessor(CookieJar()))
+        login_session(opener, origin, auth, timeout)
+        auth = None
+    else:
+        opener = opener or build_opener(ProxyHandler({}), NoRedirect())
     samples = []
     probe_id = uuid4().hex
     for number in range(1, rounds + 1):
@@ -307,6 +355,8 @@ def main():
     p.add_argument("--interval-seconds", type=int, default=15)
     p.add_argument("--timeout-seconds", type=int, default=10)
     p.add_argument("--output", required=True, type=Path)
+    p.add_argument("--auth", choices=("basic", "session"), default="basic",
+                   help="Use session after enabling administrator form login (HTTPS required).")
     p = modes.add_parser("summarize", help="Summarize locally saved logs, without contacting the server.")
     p.add_argument("--worker-log", type=Path)
     p.add_argument("--admin-log", type=Path)
@@ -318,12 +368,13 @@ def main():
                 parser.error("rounds=1..240, interval=10..300 seconds, timeout=1..30 seconds.")
             username = os.environ.get("ADMIN_ID") or getpass("Admin ID: ")
             password = os.environ.get("ADMIN_PASSWORD") or getpass("Admin password: ")
-            if not username or not password or ":" in username:
+            if not username or not password or (args.auth == "basic" and ":" in username):
                 parser.error("A valid admin ID and password are required.")
             with args.output.open("x", encoding="utf-8") as output:
                 samples = probe(args.base_url, (username, password), output,
                                 sensor=args.sensor, rounds=args.rounds,
-                                interval=args.interval_seconds, timeout=args.timeout_seconds)
+                                interval=args.interval_seconds, timeout=args.timeout_seconds,
+                                auth_mode=args.auth)
             print(json.dumps({"admin": summarize_admin(samples)}, indent=2))
             return int(any(row["outcome"] != "ok" for row in samples))
         if args.worker_log is None and args.admin_log is None:

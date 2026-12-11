@@ -12,10 +12,11 @@ from string import Template
 from typing import Callable, Literal
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
+from admin_auth import AdminError, authenticated_session
 from admin_measurement_history import render_measurement_history
 from admin_field_missions import render_field_mission_details
 from admin_quality_view import reason_label, render_quality_detail
@@ -198,11 +199,21 @@ def recent_missions(db: sqlite3.Connection, sensor: str) -> str:
 def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
     router = APIRouter()
 
+    def authenticate_dashboard(request: Request, credentials: HTTPBasicCredentials | None = Depends(basic)):
+        if not os.environ.get("SENSELOOP_ADMIN_PASSWORD_HASH"):
+            return require_admin(credentials)
+        try:
+            return authenticated_session(database_path, request)[0]
+        except AdminError as exc:
+            if exc.response.status_code not in (401, 403):
+                raise
+            raise HTTPException(303, headers={"Location": "/admin/login", "Cache-Control": "no-store"}) from None
+
     @router.get("/admin/", response_class=HTMLResponse, include_in_schema=False)
     def sensors(
         sensor: str | None = None,
         need: Literal["ALL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"] = "ALL",
-        _: None = Depends(require_admin),
+        _: str | None = Depends(authenticate_dashboard),
         state: Literal["ALL", "NORMAL", "CAUTION", "INSPECTION_CANDIDATE", "PENDING"] = "ALL",
         reason: Literal[
             "ALL", "DIRECT_DELAYED", "DIRECT_STALE", "BLE_NO_OBSERVATION_SINGLE",
@@ -347,6 +358,11 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
         rows = "\n".join(row.html for row in sort_rows(listed, sort)) or '<tr><td class="empty" colspan="7">조건에 맞는 센서가 없습니다.</td></tr>'
         return HTMLResponse(
             template.substitute(
+                logout=(
+                    '<form method="post" action="/admin/logout"><button>로그아웃</button>'
+                    f'<input type="hidden" name="csrfToken" value="{escape(_, quote=True)}"></form>'
+                    if isinstance(_, str) else ""
+                ),
                 evaluated_at=display_time(now), ble_checkpoint_note=escape(checkpoint_note), rows=rows,
                 need_options=options_html(NEED_OPTIONS, query["need"]),
                 state_options=options_html(STATE_OPTIONS, query["state"]),
