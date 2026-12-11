@@ -8,6 +8,7 @@ from typing import Callable, Iterable
 from urllib.error import HTTPError, URLError
 
 from analysis_policy import bind_policy, require_policy
+from analysis_requests import enqueue_analysis_recheck
 from direct_history_batch import HistoryBatchResult, collect_history_batch
 from direct_history_pipeline import KST, first_assessment, prepare_storage, utc
 from history_database import HistoryDatabase, connect_history_database
@@ -151,6 +152,8 @@ def collect_mobile_window(
                WHERE window_key=?""",
             (checked_at.isoformat(), key),
         )
+        enqueue_analysis_recheck(db, sensor_id=sensor_id, kind="MOBILE_HISTORY",
+                                 event_key=key, requested_at=checked_at)
         (stamp,) = db.execute(
             "SELECT last_mobile_at FROM mobile_history_windows WHERE window_key=?", (key,),
         ).fetchone()

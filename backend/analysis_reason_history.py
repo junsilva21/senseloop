@@ -8,6 +8,7 @@ import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 
+from analysis_policy import SETTINGS
 from analysis_snapshot import (
     configured_max_sync_lag, evaluate_sensor, export_sensor, iso, read_analysis_inputs,
 )
@@ -77,15 +78,16 @@ def _prepare(db):
 
 def _config(max_sync_lag):
     # Record the applied constants, not an editable second set of parameters.
-    # NFR-05's externalized configuration is a separate follow-up.
     return {"analysis_rule_version": ANALYSIS_RULE_VERSION,
             "input_rule_version": INPUT_VERSION, "ble_input_rule_version": BLE_INPUT_RULE_VERSION,
             "direct_max_sync_lag_seconds": max_sync_lag.total_seconds() if max_sync_lag else None,
-            "direct_delayed_seconds": 300, "direct_stale_seconds": 3600,
+            "direct_delayed_seconds": SETTINGS.direct_delayed_seconds,
+            "direct_stale_seconds": SETTINGS.direct_stale_seconds,
             "ble_stale_seconds": BLE_STALE_AFTER.total_seconds(),
             "error_window_seconds": ERROR_WINDOW.total_seconds(),
             "required_samples": REQUIRED_SAMPLES,
-            "negative_window_seconds": 86400, "negative_independent_seconds": 21600,
+            "negative_window_seconds": SETTINGS.negative_window_seconds,
+            "negative_independent_seconds": SETTINGS.negative_independent_seconds,
             "negative_required_events": 2}
 
 
@@ -176,16 +178,17 @@ def _reason_inputs(sensor, row, direct_proof, field_proof, quality, field, confi
         payload = {**reason, "config_version": version, "config": config}
         if code in DIRECT_CODES:
             payload["evidence"] = {**direct_proof,
-                                   "threshold_seconds": 3600 if code == "DIRECT_STALE" else 300}
+                                   "threshold_seconds": config[code.lower() + "_seconds"]}
             payload["confirmed_at"] = direct_proof["checked_at"]
         elif code in NEGATIVE_CODES:
             payload["evidence"] = {key: field_proof[key] for key in (
                 "observed_at", "negative_count", "last_negative_performed_at", "last_negative_confirmed_at")}
-            payload["evidence"]["threshold"] = {"window_seconds": 86400, "events": 2,
-                                                "same_user_interval_seconds": 21600}
-            # The shared reader currently exports a summary, not the individual
-            # admitted sessions. Do not infer session IDs from unrelated missions.
-            payload["evidence"]["source_refs"] = "SUMMARY_ONLY"
+            payload["evidence"]["threshold"] = {
+                "window_seconds": config["negative_window_seconds"],
+                "events": config["negative_required_events"],
+                "same_user_interval_seconds": config["negative_independent_seconds"],
+            }
+            payload["evidence"].update(field.negative_proof or {"source_refs": "SUMMARY_ONLY"})
             payload["confirmed_at"] = field_proof["last_negative_confirmed_at"]
         elif code == "BLE_DATA_STALE":
             payload["evidence"] = {**field_proof["measurement"], "threshold_seconds": BLE_STALE_AFTER.total_seconds()}
@@ -277,11 +280,6 @@ def _recovery(old, reasons, direct, field, quality, sensor, ble_ok, refs):
         repeated = reasons.get("ble:BLE_NO_OBSERVATION_REPEATED")
         if code == "BLE_NO_OBSERVATION_SINGLE" and repeated is not None:
             return {"cause": "PROMOTED_TO_REPEATED", "evidence": repeated["evidence"]}
-        if (not any(item["code"] in NEGATIVE_CODES for item in reasons.values())
-                and prior["last_negative_performed_at"] is not None
-                and _later(field["observed_at"], prior["last_negative_performed_at"])
-                and _later(field["observed_at"], prior["observed_at"])):
-            return {"cause": "NEW_QUALIFIED_OBSERVATION", "evidence": field}
         return None
     if code == "BLE_DATA_STALE":
         measured = field["measurement"]
@@ -337,8 +335,7 @@ def _record_sensor(db, sensor, now, row, direct, field, quality, ble_ok, config)
     for key, episode in previous.items():
         old = json.loads(episode["confirmed_json"])
         current = reasons.pop(key, None)
-        source_trusted = current is not None and _trusted(current, direct, proof, quality, sensor, ble_ok)
-        trusted = source_trusted
+        trusted = current is not None and _trusted(current, direct, proof, quality, sensor, ble_ok)
         # A delayed or incompatible source must never move confirmation time back.
         if trusted and old["confirmed_at"] is not None:
             trusted = current["confirmed_at"] is not None and _stamp(current["confirmed_at"]) >= _stamp(old["confirmed_at"])
@@ -352,10 +349,14 @@ def _record_sensor(db, sensor, now, row, direct, field, quality, ble_ok, config)
                                    and old["confirmed_at"] is not None):
                 recovery = _quality_clear_event(db,sensor,old,quality,field,_stamp(now),
                                                 current["activated_at"] if current else None)
-        if source_trusted and old["code"] in NEGATIVE_CODES:
-            previous_performed = old["evidence"]["last_negative_performed_at"]
-            if previous_performed is not None and _later(proof["observed_at"],previous_performed):
-                recovery = {"cause":"NEW_QUALIFIED_OBSERVATION","evidence":proof}
+        if ble_ok and old["code"] in NEGATIVE_CODES:
+            # A positive boundary closes the previous episode even if the next
+            # negative already has a different reason code at this evaluation.
+            prior = old["evidence"]
+            if (prior["last_negative_performed_at"] is not None
+                    and _later(proof["observed_at"], prior["last_negative_performed_at"])
+                    and _later(proof["observed_at"], prior["observed_at"])):
+                recovery = {"cause": "NEW_QUALIFIED_OBSERVATION", "evidence": proof}
         if recovery is None and current is None:
             recovery = _recovery(old, all_reasons, direct, proof, quality, sensor, ble_ok,
                                  field.ble_quality.references if field.ble_quality else {})
@@ -394,7 +395,7 @@ def _record_sensor(db, sensor, now, row, direct, field, quality, ble_ok, config)
 
 
 def record_reason_history(db, *, as_of, sensors=SENSORS, max_sync_lag=_CONFIGURED_LAG,
-                          ble_refresh_ok=True, expected_snapshot=None):
+                          ble_refresh_ok=True, expected_snapshot=None, publish_states=None):
     """Write episodes/events from one consistent shared evaluation.
 
     Caller holds BEGIN IMMEDIATE and owns commit/rollback. An optional expected
@@ -429,10 +430,13 @@ def record_reason_history(db, *, as_of, sensors=SENSORS, max_sync_lag=_CONFIGURE
         db.execute("""INSERT INTO analysis_reason_evaluations(sensor_id,evaluated_at,store_version)
             VALUES(?,?,?) ON CONFLICT(sensor_id) DO UPDATE SET evaluated_at=excluded.evaluated_at""",
             (sensor,now,STORE_VERSION))
+    if publish_states is not None and ble_refresh_ok:
+        # Do not drop an active recheck campaign on an unreliable BLE refresh.
+        publish_states(db, as_of, direct, fields, quality)
     return rows
 
 
-def publish_reason_history(db, snapshot, *, ble_refresh_ok, ble_refresh_error):
+def publish_reason_history(db, snapshot, *, ble_refresh_ok, ble_refresh_error, publish_states=None):
     """Optional callback for run_analysis_cycle(..., publish=...).
 
     Comparison and writes occur in the worker's acknowledgement transaction.
@@ -443,7 +447,7 @@ def publish_reason_history(db, snapshot, *, ble_refresh_ok, ble_refresh_error):
                           sensors=tuple(snapshot["sensors"]),
                           max_sync_lag=timedelta(seconds=seconds) if seconds is not None else None,
                           ble_refresh_ok=ble_refresh_ok and ble_refresh_error is None,
-                          expected_snapshot=snapshot)
+                          expected_snapshot=snapshot, publish_states=publish_states)
 
 
 def _read_reason_history(db, sensor, *, as_of, since=None, limit=200):

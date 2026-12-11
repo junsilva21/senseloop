@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
+from analysis_policy import SETTINGS
 from analysis_snapshot import configured_max_sync_lag, evaluate_sensor, read_analysis_inputs
 from sensor_analysis.ble_quality import assess_ble_quality
 from history_database import connect_history_database
@@ -48,6 +49,10 @@ def analysis_views(db, stamp, sensors):
     direct, fields, quality = read_analysis_inputs(
         db, as_of=stamp, sensors=sensors, max_sync_lag=configured_max_sync_lag(),
     )
+    return views_from_inputs(direct, fields, quality)
+
+
+def views_from_inputs(direct, fields, quality):
     views = {}
     for sensor, snapshot in direct.items():
         field = fields[sensor]
@@ -56,11 +61,10 @@ def analysis_views(db, stamp, sensors):
         reasons = []
         if snapshot.reason:
             stale = snapshot.reason == "DIRECT_STALE"
-            threshold = 3600 if stale else 300
+            threshold = SETTINGS.direct_stale_seconds if stale else SETTINGS.direct_delayed_seconds
             since = snapshot.last_direct_at + timedelta(seconds=threshold) if snapshot.last_direct_at else None
-            actual = (snapshot.checked_at - snapshot.last_direct_at).total_seconds() if (
-                snapshot.checked_at and snapshot.last_direct_at
-            ) else None
+            # The history window ends before the collector finishes its HTTP request.
+            actual = snapshot.confirmed_age.total_seconds() if snapshot.confirmed_age is not None else None
             reasons.append(reason_detail(snapshot.reason, since, snapshot.checked_at,
                                          ANALYSIS_RULE_VERSION, actual, threshold, "s"))
         if field.ble_reason:
@@ -70,7 +74,7 @@ def analysis_views(db, stamp, sensors):
             measurement = field.ble_measurement
             reasons.append(reason_detail(
                 measurement.reason, measurement.observed_at, measurement.observed_at,
-                ANALYSIS_RULE_VERSION, measurement.age.total_seconds(), 3600, "s",
+                ANALYSIS_RULE_VERSION, measurement.age.total_seconds(), SETTINGS.ble_stale_seconds, "s",
                 [f"{measurement.session_id}/{measurement.event_id}"],
             ))
         high = {"DIRECT_STALE"} if snapshot.reason == "DIRECT_STALE" else set()
@@ -167,24 +171,32 @@ def sensor_summary(db, sensor, stamp, view, location, map_snapshot=None):
 
 def checkpoint_sensor_states(db_path, stamp):
     """Record observed analysis changes from the collector's known read snapshot."""
-    stored_at = iso(stamp)
     with closing(connect_history_database(db_path)) as db, db:
-        prepare_operations(db)
         db.execute("BEGIN")
         views = analysis_views(db, stamp, SENSORS)
         db.commit()
-
         db.execute("BEGIN IMMEDIATE")
-        for sensor, view in views.items():
-            state, _, _, _, changed_at = read_operation(db, sensor)
-            # This evaluation predated an explicit administrator update.
-            if changed_at and changed_at > stored_at:
-                continue
-            eligible = view.high_reasons & view.field_recheck_codes if state not in (
-                "INSPECTION_PENDING", "UNAVAILABLE"
-            ) else set()
-            reconcile_campaigns(db, sensor, eligible, ANALYSIS_RULE_VERSION, stored_at)
-            record_sensor_state(db, sensor_summary(db, sensor, stamp, view, None), reasons=view.reasons)
+        write_sensor_states(db, stamp, views)
+
+
+def write_sensor_states(db, stamp, views):
+    """Share the publisher transaction with the reason history and queue ACKs."""
+    prepare_operations(db)
+    stored_at = iso(stamp)
+    for sensor, view in views.items():
+        previous = db.execute("SELECT evaluated_at FROM sensor_state_checkpoints WHERE sensor_id=?",
+                              (sensor,)).fetchone()
+        if previous and previous[0] > stored_at:
+            continue
+        state, _, _, _, changed_at = read_operation(db, sensor)
+        # This evaluation predated an explicit administrator update.
+        if changed_at and changed_at > stored_at:
+            continue
+        eligible = view.high_reasons & view.field_recheck_codes if state not in (
+            "INSPECTION_PENDING", "UNAVAILABLE"
+        ) else set()
+        reconcile_campaigns(db, sensor, eligible, ANALYSIS_RULE_VERSION, stored_at)
+        record_sensor_state(db, sensor_summary(db, sensor, stamp, view, None), reasons=view.reasons)
 
 
 def measurement_series(history, field):

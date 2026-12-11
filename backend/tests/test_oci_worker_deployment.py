@@ -39,6 +39,22 @@ class OciWorkerDeploymentTest(unittest.TestCase):
             *(["--include-mobile"] if include_mobile else []),
         ])
 
+    def test_external_analysis_does_not_run_a_second_checkpoint_writer(self):
+        self.path.touch()
+        with (patch("sys.argv", ["direct_sync_worker", "--db", str(self.path), "--once",
+                                 "--require-existing-db", "--external-analysis"]),
+              patch("direct_sync_worker.run_cycle", return_value=[]) as cycle,
+              patch("direct_sync_worker.refresh_field_ble_checkpoints") as ble,
+              patch("direct_sync_worker.checkpoint_sensor_states") as state,
+              patch("direct_sync_worker.publish_temperature_basis") as basis,
+              redirect_stderr(io.StringIO()) as captured):
+            self.assertEqual(0, main())
+        cycle.assert_called_once()
+        basis.assert_called_once()
+        ble.assert_not_called()
+        state.assert_not_called()
+        self.assertIn("external_analysis", captured.getvalue())
+
     @patch("history_client.urlopen")
     def test_missing_database_prevents_collection_and_file_creation(self, request):
         with self.cli(), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:

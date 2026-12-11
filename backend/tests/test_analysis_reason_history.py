@@ -309,6 +309,28 @@ class ReasonHistoryTest(unittest.TestCase):
         self.assertEqual(stamp(at(8)),closed["recovery"]["source_recovered_at"])
         self.assertEqual(stamp(at(12)),closed["cleared_at"])
 
+    def test_repeated_recovers_before_different_negative_between_ticks(self):
+        self.negative("a", "x", 1)
+        self.negative("b", "y", 2)
+        self.refresh(3)
+        self.evaluate(3)
+        prior = self.active(3)["ble:BLE_NO_OBSERVATION_REPEATED"]
+        proof = prior["confirmed"]["evidence"]
+        self.assertEqual(["a", "b"], [entry["session_id"] for entry in proof["sessions"]])
+        self.assertEqual({"different_users": True, "actual_interval_ms": 60000}, proof["independence"])
+        self.observe("positive", at(4), at(4))
+        self.negative("c", "x", 6)
+        self.refresh(7)
+        self.evaluate(7)
+        self.evaluate(7)
+        self.assertEqual(["ble:BLE_NO_OBSERVATION_SINGLE"], list(self.active(7)))
+        closed, = self.history(7)["closed_episodes"]
+        self.assertEqual(prior["episode_id"], closed["episode_id"])
+        self.assertEqual("NEW_QUALIFIED_OBSERVATION", closed["recovery"]["cause"])
+        self.assertEqual("positive", closed["recovery"]["evidence"]["observation_ref"]["event_id"])
+        self.assertEqual(["ACTIVATED", "CLEARED"], self.actions(7, "BLE_NO_OBSERVATION_REPEATED"))
+        self.assertEqual(["ACTIVATED"], self.actions(7, "BLE_NO_OBSERVATION_SINGLE"))
+
     def test_negative_recovery_and_new_same_reason_between_ticks(self):
         self.negative("neg1","user1",1)
         self.refresh(2)

@@ -21,6 +21,7 @@ import game_economy as economy
 import game_temperature as temperature_basis
 import session_reporting as reporting
 from admin_sensor_view import create_admin_router
+from analysis_requests import enqueue_analysis_recheck
 from admin_auth import AdminError
 from admin_api import create_admin_api
 from admin_read_model import HOUR_MS, analysis_views
@@ -390,6 +391,7 @@ FIELD_GAP_POLICIES = {
     "field-gap-v1": (timedelta(hours=48), (0, 25_000_000, 50_000_000, 80_000_000)),
 }
 MONSTER_CAPACITY = economy.MONSTER_CAPACITY
+# Per user and sensor, anchored to the final reward commit. BLE independence is separate.
 COMPLETION_COOLDOWN_MS = 30 * 60 * 1000
 GHOST_SCAN_REQUIRED_MS = reporting.GHOST_SCAN_REQUIRED_MS
 OBSERVATION_RECONCILIATION_MS = 3_600_000
@@ -848,6 +850,11 @@ def submit_observations(sessionId: str, body: ObservationBatch, credentials=Depe
                     (*key, payload, qualification, reason),
                 )
                 result = "REJECTED" if reason else "STORED"
+                if qualification == "ACTIVE_QUALIFIED" and reason is None:
+                    # Event IDs are unique within the session and have no length limit.
+                    identity = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+                    enqueue_analysis_recheck(db, sensor_id=row["sensor_id"], kind="OBSERVATION",
+                                             event_key=identity, requested_at=received)
             elif prior["payload"] != payload:
                 result, qualification, reason = "CONFLICT", None, "IDEMPOTENCY_CONFLICT"
             else:
@@ -1165,6 +1172,9 @@ def queue_verified_reward(db, row, snapshot, verified_at):
     snapshot["completion"]["verifiedAt"] = verified_at
     db.execute("UPDATE attempts SET status='REWARD_PENDING', reason=NULL, snapshot=? WHERE session_id=?",
                (json.dumps(snapshot), row["session_id"]))
+    if snapshot["completion"]["submission"]["outcomeClaim"] == "NEGATIVE_COMPLETE":
+        enqueue_analysis_recheck(db, sensor_id=row["sensor_id"], kind="VERIFIED_NEGATIVE",
+                                 event_key=row["session_id"], requested_at=datetime.fromisoformat(verified_at))
     return session_view(db, find_attempt(db, row["user_id"], row["session_id"]), verified_at)
 
 
@@ -1303,6 +1313,8 @@ def finalize_completion(db, row, body, snapshot):
         "UPDATE attempts SET status='COMPLETED', reason=NULL, snapshot=? WHERE session_id=?",
         (json.dumps(snapshot), sessionId),
     )
+    enqueue_analysis_recheck(db, sensor_id=row["sensor_id"], kind="FINAL_COMPLETION",
+                             event_key=sessionId, requested_at=datetime.fromisoformat(completed))
     reevaluable_metrics = set()
     for _, _, measurement in measurements:
         reevaluable_metrics.add("TIMESTAMP")
@@ -1365,6 +1377,11 @@ def cancel_attempt(sessionId: str, body: CancelRequest, credentials=Depends(bear
         return session_view(db, find_attempt(db, user_id, sessionId), stamp)
 
 
+class TerminationFix(ObservationFix):
+    # The original device wall-clock time is optional. Offsets and age are monotonic.
+    sampledAt: AwareDatetime | None = None
+
+
 class TerminationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1378,7 +1395,7 @@ class TerminationRequest(BaseModel):
     phaseAnchorAt: AwareDatetime
     offsetMs: int = Field(ge=0, strict=True)
     deviceEvent: ObservationDeviceEvent
-    gpsFix: ObservationFix | None
+    gpsFix: TerminationFix | None
 
 
 def valid_termination(row, body, snapshot, received):
@@ -1413,8 +1430,8 @@ def valid_termination(row, body, snapshot, received):
     settings = snapshot["settings"]
     return is_active and fix is not None and (
         fix.sampledOffsetMs <= body.offsetMs
-        and abs((fix.sampledAt - body.phaseAnchorAt).total_seconds() * 1000 - fix.sampledOffsetMs) <= 1
-        and fix.sampledAt <= body.occurredAt
+        # Core applies a sample after acquisition. Its wall clock is not the application offset.
+        and (fix.sampledAt is None or fix.sampledAt <= body.occurredAt)
         and fix.fixAgeMs + body.offsetMs - fix.sampledOffsetMs <= settings["maxFixAgeMs"]
         and fix.accuracyMeters <= settings["startAccuracyMeters"]
         and fix.distanceMeters > settings["startRadiusMeters"]

@@ -15,6 +15,8 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from admin_auth import hash_password
+from analysis_recheck_worker import publish_analysis
+from analysis_reevaluation import run_analysis_cycle
 from game_temperature import prepare_temperature_basis
 from main import app, database_path, open_database, prepare_attempts
 from research_map import MapFetchError, sync_map
@@ -100,6 +102,155 @@ class SessionAndAdminApiTest(TestCase):
         game = self.client.get("/api/v1/me/game", headers=self.player).json()
         self.assertEqual((0, None), (game["reservedCount"], game["activeSessionId"]))
 
+    def activate_general_sensor(self):
+        session = self.start(sensor="sensor 02")
+        uri = f"/api/v1/attempts/{session['sessionId']}"
+        gps = self.client.post(uri + "/gps", headers=self.player, json={
+            "requestId": str(uuid4()), "latitude": 36.62, "longitude": 127.45,
+            "accuracyMeters": 5, "measuredAt": self.clock.isoformat(), "fixAgeMs": 0,
+        })
+        self.assertEqual(200, gps.status_code, gps.text)
+        return uri, gps.json()["activeAt"]
+
+    @staticmethod
+    def device(stamp, ms):
+        return {"offsetMs": ms, "observedAt": stamp, "foreground": True,
+                "missionScreenActive": True, "bluetoothEnabled": True, "permissionsGranted": True,
+                "locationServiceEnabled": True, "scanRunning": True}
+
+    def test_core_exit_uses_application_offset_and_original_fix_time_separately(self):
+        uri, anchor = self.activate_general_sensor()
+        self.clock += timedelta(seconds=2)
+        stamp = self.clock.isoformat()
+        fix = {"fixId": "f0", "sampledOffsetMs": 2000, "fixAgeMs": 200, "distanceMeters": 65,
+               "accuracyMeters": 5, "sampledAt": (self.clock - timedelta(milliseconds=200)).isoformat()}
+        payload = {"reasonCode": "OUT_OF_RANGE", "occurredAt": stamp, "phase": "ACTIVE",
+                   "phaseAnchorAt": anchor, "offsetMs": 2000, "deviceEvent": self.device(stamp, 2000),
+                   "gpsFix": fix, "requestId": str(uuid4())}
+
+        def send(**changes):
+            return self.client.post(uri + "/terminations", headers=self.player, json={**payload, **changes})
+
+        for changes in ({"sampledAt": (self.clock + timedelta(milliseconds=1)).isoformat()},
+                        {"sampledOffsetMs": 2001}, {"fixAgeMs": 30001},
+                        {"sampledOffsetMs": 1500, "fixAgeMs": 29501},
+                        {"accuracyMeters": 30.01}, {"distanceMeters": 50}):
+            with self.subTest(changes=changes):
+                denied = send(gpsFix={**fix, **changes}, requestId=str(uuid4()))
+                self.assertEqual(422, denied.status_code)
+                self.assertEqual("TERMINATION_EVIDENCE_INVALID", denied.json()["error"]["code"])
+        self.assertEqual(422, send(gpsFix=None, requestId=str(uuid4())).status_code)
+        self.assertEqual(422, send(offsetMs=3000, requestId=str(uuid4())).status_code)
+        result = send()
+        self.assertEqual(200, result.status_code, result.text)
+        self.assertEqual(("FAILED", "OUT_OF_RANGE"), (result.json()["status"], result.json()["reasonCode"]))
+        self.assertEqual(result.json(), send().json())
+        self.assertIsNone(self.client.get("/api/v1/me/game", headers=self.player).json()["activeSessionId"])
+
+    def test_exit_with_monotonic_evidence_at_age_limit_and_no_optional_wall_time(self):
+        uri, anchor = self.activate_general_sensor()
+        self.clock += timedelta(seconds=31)
+        stamp = self.clock.isoformat()
+        payload = {"requestId": str(uuid4()), "reasonCode": "OUT_OF_RANGE", "occurredAt": stamp,
+                   "phase": "ACTIVE", "phaseAnchorAt": anchor, "offsetMs": 31000,
+                   "deviceEvent": self.device(stamp, 31000),
+                   "gpsFix": {"fixId": "f0", "sampledOffsetMs": 31000, "fixAgeMs": 30000,
+                              "distanceMeters": 50.1, "accuracyMeters": 30}}
+        result = self.client.post(uri + "/terminations", headers=self.player, json=payload)
+        self.assertEqual(200, result.status_code, result.text)
+        self.assertEqual("OUT_OF_RANGE", result.json()["reasonCode"])
+
+    def test_qualified_observation_only_queues_once_and_rolls_back_with_storage(self):
+        uri, anchor = self.activate_general_sensor()
+        self.clock += timedelta(seconds=2)
+        stamp = self.clock.isoformat()
+        event = {"eventId": "obs", "sensorId": "sensor 02", "ruleVersion": "rule-1",
+                 "observedAt": stamp, "measuredAt": None, "phase": "ACTIVE", "offsetMs": 2000,
+                 "phaseAnchorAt": anchor, "targetObserved": True, "packetParsed": False,
+                 "distanceMeters": 5, "accuracyMeters": 5, "fixAgeMs": 0,
+                 "advertisement": {"bleName": "sensor 02"}, "deviceEvent": self.device(stamp, 2000),
+                 "gpsFix": {"fixId": "f", "sampledOffsetMs": 2000, "sampledAt": stamp,
+                            "distanceMeters": 5, "accuracyMeters": 5, "fixAgeMs": 0}}
+
+        def post(*events):
+            return self.client.post(uri + "/observations", headers=self.player, json={"events": events})
+
+        with patch("main.enqueue_analysis_recheck", side_effect=sqlite3.OperationalError("write error")):
+            with self.assertRaises(sqlite3.OperationalError):
+                post(event)
+        with closing(open_database()) as db:
+            self.assertEqual(0, db.execute("SELECT COUNT(*) FROM observations").fetchone()[0])
+        received = post(event, {**event, "eventId": "other", "gpsFix": None},
+                        {**event, "eventId": "invalid", "sensorId": "sensor 01"})
+        self.assertEqual(["ACTIVE_QUALIFIED", "SESSION_ONLY", None],
+                         [row["qualification"] for row in received.json()["results"]])
+        self.assertEqual("REPLAYED", post(event).json()["results"][0]["status"])
+        self.assertEqual("CONFLICT", post({**event, "distanceMeters": 6}).json()["results"][0]["status"])
+        self.assertEqual(["OBSERVATION"], self.request_kinds())
+        analysis = self.analyze()
+        self.assertEqual(1, analysis.processed)
+        self.assertIsNone(analysis.snapshot["sensors"]["sensor 02"]["field"]["last_completed_at"])
+
+    def request_kinds(self):
+        with closing(open_database()) as db:
+            return [row[0] for row in db.execute("SELECT kind FROM analysis_recheck_requests ORDER BY kind")]
+
+    def analyze(self):
+        return run_analysis_cycle(database_path(), clock=lambda: self.clock, publish=publish_analysis)
+
+    def test_verified_negative_before_reward_and_completion_recheck_exactly_once(self):
+        uri, anchor = self.activate_general_sensor()
+        session_id = uri.rsplit("/", 1)[1]
+        self.clock += timedelta(seconds=76)
+        offsets = (0, 25000, 50000)
+        payload = {
+            "settingsVersion": "cfg-1", "ruleVersion": "rule-1", "coreRuleVersion": "ghost-core-v2",
+            "outcomeClaim": "NEGATIVE_COMPLETE", "conditionMetOffsetMs": 75000,
+            "evidencePersistedOffsetMs": 75000, "activeAnchorAt": anchor,
+            "totalValidScanMs": 75000, "qualifiedNegativeScanMs": 75000, "miningActiveMs": 75000,
+            "finalHp": 0, "targetObserved": False, "observedEventIds": [],
+            "gpsIntervals": [{"startOffsetMs": ms, "endOffsetMs": ms+25000, "fixId": str(ms)}
+                             for ms in offsets],
+            "gpsFixes": [{"fixId": str(ms), "sampledOffsetMs": ms, "distanceMeters": 1,
+                          "accuracyMeters": 5, "fixAgeMs": 0} for ms in offsets],
+            "deviceEvents": [self.device(anchor, 0)], "observationManifest": {
+                "complete": True, "targetEventCount": 0, "eventIds": [], "sealedAtOffsetMs": 75000},
+            "preActiveTargetObserved": False, "activeQualifiedTargetObserved": False,
+        }
+        db_full = sqlite3.OperationalError("fixture: reward interrupted")
+        db_full.sqlite_errorcode = sqlite3.SQLITE_FULL
+        with patch("main.field_gap_amount_units", side_effect=db_full):
+            pending = self.client.post(uri + "/submissions", headers=self.player, json=payload)
+        self.assertEqual(202, pending.status_code, pending.text)
+        self.assertEqual(["VERIFIED_NEGATIVE"], self.request_kinds())
+        first = self.analyze()
+        self.assertEqual(1, first.processed)
+        row = first.snapshot["sensors"]["sensor 02"]
+        self.assertIsNone(row["field"]["last_completed_at"])
+        self.assertIn("BLE_NO_OBSERVATION_SINGLE", [r["code"] for r in row["active_reasons"]])
+        with closing(open_database()) as db:
+            evidence = db.execute("SELECT confirmed_json FROM analysis_reason_episodes WHERE sensor_id=?",
+                                  ("sensor 02",)).fetchone()[0]
+            proof = json.loads(evidence)["evidence"]["sessions"][0]
+            self.assertEqual((session_id, 70000), (proof["session_id"], proof["required_scan_ms"]))
+            self.assertNotIn("user_id", evidence)
+        self.clock += timedelta(seconds=1)
+        completed = self.client.get(uri, headers=self.player).json()
+        self.assertEqual("COMPLETED", completed["status"])
+        self.assertEqual(timedelta(minutes=30), datetime.fromisoformat(completed["reward"]["cooldownUntil"])
+                         - datetime.fromisoformat(completed["completedAt"]))
+        again = self.client.post(uri + "/submissions", headers=self.player, json=payload)
+        self.assertEqual(completed["reward"], again.json()["reward"])
+        self.assertEqual(["FINAL_COMPLETION", "VERIFIED_NEGATIVE"], self.request_kinds())
+        second = self.analyze()
+        self.assertEqual((False, 1, 1), (second.full, second.processed, second.sensors))
+        self.assertEqual(0, second.snapshot["sensors"]["sensor 02"]["field"]["field_gap_ms"])
+        self.assertEqual("IDLE", self.analyze().status)
+        with closing(open_database()) as db:
+            saved = db.execute("SELECT payload FROM sensor_state_checkpoints WHERE sensor_id='sensor 02'").fetchone()
+            self.assertEqual("NONE", json.loads(saved[0])["gapClass"])
+            self.assertEqual(1, db.execute("SELECT count(*) FROM analysis_reason_episodes").fetchone()[0])
+
     def test_research_status_revisions_and_session_ownership(self):
         session = self.start()
         uri = f"/api/v1/attempts/{session['sessionId']}"
@@ -180,15 +331,15 @@ class SessionAndAdminApiTest(TestCase):
             prepare_attempts(db)
             row = db.execute("SELECT snapshot FROM attempts WHERE session_id=?", (sid,)).fetchone()
             snapshot = json.loads(row["snapshot"])
+            completed = self.clock + timedelta(seconds=70)
+            stamp = completed.isoformat(timespec="microseconds")
             snapshot["completion"] = {
-                "storedAt": session["startedAt"],
-                "verifiedAt": session["startedAt"],
-                "completedAt": session["startedAt"],
+                "storedAt": stamp,
+                "verifiedAt": stamp,
+                "completedAt": stamp,
                 "submission": {"outcomeClaim": "NEGATIVE_COMPLETE", "activeAnchorAt": session["startedAt"],
                                "conditionMetOffsetMs": 70_000, "qualifiedNegativeScanMs": 70_000},
             }
-            completed = self.clock + timedelta(seconds=70)
-            snapshot["completion"]["completedAt"] = completed.isoformat(timespec="microseconds")
             db.execute("UPDATE attempts SET status='COMPLETED', snapshot=? WHERE session_id=?",
                        (json.dumps(snapshot), sid))
         csrf, _ = self.login()

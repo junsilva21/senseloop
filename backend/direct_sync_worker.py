@@ -169,6 +169,41 @@ def require_existing_database(path: Path) -> ExistingHistoryDatabase:
     return target
 
 
+def refresh_collector_ble(db_path, metrics):
+    ble_token = metrics.start_span()
+    ble = None
+    ble_error = "error"
+    try:
+        ble = refresh_field_ble_checkpoints(db_path)
+        ble_error = None
+        if ble.refreshed_at is not None:
+            print(f"Field BLE checkpoint: imported={ble.imported_observations} "
+                  f"rebuilt={ble.rebuilt_sensors} as_of={ble.refreshed_at.isoformat()}"
+                  + (" concurrent refresh skipped" if ble.concurrent_refresh else ""),
+                  file=sys.stderr, flush=True)
+    except BleCheckpointIncompatible as exc:
+        # BLE incompatibility is not a Research collection failure.
+        # Preserve the previous ledger and retry only the next scheduled cycle.
+        ble_error = exc.code
+        print(f"Field BLE checkpoint unavailable [{exc.code}]: {exc} "
+              "· Research collection continues", file=sys.stderr, flush=True)
+    except sqlite3.Error as exc:
+        # Defer only checkpoint-local errors. Shared DB failures must
+        # still surface; the Research collection itself is not caught here.
+        if (getattr(exc, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            ble_error = "database_busy"
+            print("Field BLE checkpoint deferred: database busy", file=sys.stderr, flush=True)
+        elif is_checkpoint_storage_error(exc):
+            ble_error = "STORAGE_ERROR"
+            print("Field BLE checkpoint unavailable [STORAGE_ERROR]: "
+                  "checkpoint schema/write failure · Research collection continues",
+                  file=sys.stderr, flush=True)
+        else:
+            raise
+    finally:
+        metrics.finish_ble(ble_token, result=ble, error=ble_error)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, required=True)
@@ -181,6 +216,10 @@ def main() -> int:
     parser.add_argument(
         "--include-mobile", action="store_true",
         help="Collect Direct and Mobile sequentially using one worker and API key.",
+    )
+    parser.add_argument(
+        "--external-analysis", action="store_true",
+        help="Delegate BLE checkpoints and sensor state history to analysis_recheck_worker.",
     )
     args = parser.parse_args()
     if not 1 <= args.interval_seconds <= 86_400:
@@ -216,43 +255,16 @@ def main() -> int:
         previous_tick = started
         cycle_status = "error"
         try:
-            ble_token = metrics.start_span()
-            ble = None
-            ble_error = "error"
-            try:
-                ble = refresh_field_ble_checkpoints(db_path)
-                ble_error = None
-                if ble.refreshed_at is not None:
-                    print(f"Field BLE checkpoint: imported={ble.imported_observations} "
-                          f"rebuilt={ble.rebuilt_sensors} as_of={ble.refreshed_at.isoformat()}"
-                          + (" concurrent refresh skipped" if ble.concurrent_refresh else ""),
-                          file=sys.stderr, flush=True)
-            except BleCheckpointIncompatible as exc:
-                # BLE incompatibility is not a Research collection failure.
-                # Preserve the previous ledger and retry only the next scheduled cycle.
-                ble_error = exc.code
-                print(f"Field BLE checkpoint unavailable [{exc.code}]: {exc} "
-                      "· Research collection continues", file=sys.stderr, flush=True)
-            except sqlite3.Error as exc:
-                # Defer only checkpoint-local errors. Shared DB failures must
-                # still surface; the Research collection itself is not caught here.
-                if (getattr(exc, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                    ble_error = "database_busy"
-                    print("Field BLE checkpoint deferred: database busy", file=sys.stderr, flush=True)
-                elif is_checkpoint_storage_error(exc):
-                    ble_error = "STORAGE_ERROR"
-                    print("Field BLE checkpoint unavailable [STORAGE_ERROR]: "
-                          "checkpoint schema/write failure · Research collection continues",
-                          file=sys.stderr, flush=True)
-                else:
-                    raise
-            finally:
-                metrics.finish_ble(ble_token, result=ble, error=ble_error)
+            if args.external_analysis:
+                metrics.data["ble"]["status"] = "external_analysis"
+            else:
+                refresh_collector_ble(db_path, metrics)
             summaries = cycle(db_path, client, interval, telemetry=metrics)
             stamp = datetime.now(UTC)
             try:
                 publish_temperature_basis(db_path, stamp)
-                checkpoint_sensor_states(db_path, stamp)
+                if not args.external_analysis:
+                    checkpoint_sensor_states(db_path, stamp)
             except sqlite3.OperationalError as exc:
                 if (getattr(exc, "sqlite_errorcode", 0) & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                     raise
