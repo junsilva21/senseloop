@@ -19,7 +19,7 @@ from measurement_quality_store import _evidence_list
 from sensor_analysis.history import SENSORS, RULE_VERSION as INPUT_VERSION
 from sensor_analysis.ble_quality import BLE_INPUT_RULE_VERSION
 from sensor_analysis.ble_timestamp import BLE_STALE_AFTER
-from sensor_analysis.negative_evidence import read_negative_retractions
+from sensor_analysis.negative_evidence import match_legacy_negative_sources, read_negative_retractions
 from sensor_analysis.quality import ERROR_WINDOW, REQUIRED_SAMPLES, QualityScope
 
 class ReasonHistorySnapshotChanged(RuntimeError):
@@ -31,6 +31,7 @@ _CONFIGURED_LAG = object()
 DIRECT_CODES = {"DIRECT_DELAYED", "DIRECT_STALE"}
 NEGATIVE_CODES = {"BLE_NO_OBSERVATION_SINGLE", "BLE_NO_OBSERVATION_REPEATED"}
 QUALITY_CODES = {"MEASUREMENT_ERROR", "PERSISTENT_MEASUREMENT_ERROR", "TIMESTAMP_ERROR"}
+LEGACY_SOURCE_UNIDENTIFIED = "LEGACY_NEGATIVE_SOURCE_UNIDENTIFIED"
 
 
 def _json(value):
@@ -348,6 +349,8 @@ def _record_sensor(db, sensor, now, row, direct, field, quality, ble_ok, config)
                 _stamp(current["confirmed_at"]) >= _stamp(old["confirmed_at"])
                 or old["evidence"].get("last_verified_session_id") in retracted)
         recovery = None
+        hold_reason = None
+        block_fallback = False
         # A recovery and second activation may occur between two ticks. Use
         # the source lifecycle or a new positive observation boundary, not
         # only equality of the final reason code.
@@ -363,6 +366,31 @@ def _record_sensor(db, sensor, now, row, direct, field, quality, ble_ok, config)
             prior = old["evidence"]
             withdrawn = next((retracted[s["session_id"]] for s in prior.get("sessions", ())
                               if s["session_id"] in retracted), None)
+            legacy = prior.get("source_refs") == "SUMMARY_ONLY" and not prior.get("sessions")
+            matched = None
+            if legacy and retracted:
+                matched = match_legacy_negative_sources(
+                    db, sensor=sensor, code=old["code"], summary=prior,
+                    evaluated_at=_stamp(episode["last_confirmed_at"]), retractions=retracted)
+                if matched:
+                    conflict = next((retracted[e.session_id] for e in matched if e.session_id in retracted), None)
+                    if conflict:
+                        withdrawn = {**conflict, "source_refs": "RECONSTRUCTED_LEGACY_SUMMARY",
+                                     "sessions": [{"session_id": e.session_id,
+                                                   "performed_at": iso(e.performed_at),
+                                                   "stored_at": iso(e.stored_at),
+                                                   "verified_at": iso(e.verified_at),
+                                                   "qualified_scan_ms": e.qualified_scan_ms,
+                                                   "required_scan_ms": e.required_scan_ms} for e in matched]}
+                else:
+                    # With a possible contradiction and no uniquely evidenced
+                    # original session, do not replace the former proof with an
+                    # unrelated currently active reason of the same code.
+                    hold_reason = LEGACY_SOURCE_UNIDENTIFIED
+                    block_fallback = True
+                    trusted = False
+            elif legacy and not trusted:
+                hold_reason = LEGACY_SOURCE_UNIDENTIFIED
             if withdrawn:
                 # Close only the episode supported by the withdrawn proof.
                 # A remaining single or independent pair opens on its own proof.
@@ -372,7 +400,7 @@ def _record_sensor(db, sensor, now, row, direct, field, quality, ble_ok, config)
                     and _later(proof["observed_at"], prior["observed_at"])):
                 recovery = {"cause": "NEW_QUALIFIED_OBSERVATION",
                             "source_recovered_at": proof["observed_at"], "evidence": proof}
-        if recovery is None and current is None:
+        if recovery is None and current is None and not block_fallback:
             recovery = _recovery(old, all_reasons, direct, proof, quality, sensor, ble_ok,
                                  field.ble_quality.references if field.ble_quality else {})
         if recovery is not None:
@@ -389,10 +417,22 @@ def _record_sensor(db, sensor, now, row, direct, field, quality, ble_ok, config)
             db.execute("""UPDATE analysis_reason_episodes SET last_evaluated_at=?,last_confirmed_at=?,
                 certainty=?,confirmed_json=? WHERE episode_id=?""",
                 (now, now if trusted else episode["last_confirmed_at"], certainty, _json(confirmed), episode["episode_id"]))
-            if certainty != episode["certainty"] or (trusted and current != old):
+            last_hold = None
+            if not trusted and episode["certainty"] == "UNCONFIRMED":
+                last = db.execute("""SELECT after_json FROM analysis_reason_events WHERE episode_id=? AND sensor_id=?
+                    ORDER BY evaluated_at DESC,event_id DESC LIMIT 1""", (episode["episode_id"],sensor)).fetchone()
+                if last and last[0]:
+                    last_hold = json.loads(last[0]).get("unconfirmed_reason")
+                if not ble_ok and last_hold == LEGACY_SOURCE_UNIDENTIFIED:
+                    hold_reason = last_hold
+            if (certainty != episode["certainty"] or (trusted and current != old)
+                    or (not trusted and hold_reason != last_hold)):
+                unconfirmed = {"certainty": certainty}
+                if hold_reason is not None:
+                    unconfirmed["unconfirmed_reason"] = hold_reason
                 _event(db, episode["episode_id"], sensor, now,
                        "RECONFIRMED" if trusted else "UNCONFIRMED", old,
-                       confirmed if trusted else {"certainty": certainty}, assessment)
+                       confirmed if trusted else unconfirmed, assessment)
     for key, reason in reasons.items():
         trusted = _trusted(reason, direct, proof, quality, sensor, ble_ok)
         # During a failed refresh a source may expose a stale/fallback reason.

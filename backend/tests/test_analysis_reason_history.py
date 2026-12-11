@@ -552,3 +552,150 @@ class ReasonHistoryTest(unittest.TestCase):
         result = subprocess.run([sys.executable,"-c",script,str(path)], cwd=Path(__file__).resolve().parents[1],
                                 env=env,encoding="utf-8",errors="replace",capture_output=True,timeout=20)
         self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+
+    def legacy_summary(self, minute, code):
+        """Fixture for the old #44 storage format (no source IDs)."""
+        episode = self.active(minute)["ble:"+code]
+        with closing(sqlite3.connect(self.path)) as db, db:
+            for column in ("initial_json", "confirmed_json"):
+                data=json.loads(db.execute(f"SELECT {column} FROM analysis_reason_episodes WHERE episode_id=?",
+                                           (episode["episode_id"],)).fetchone()[0])
+                data["evidence"]["source_refs"]="SUMMARY_ONLY"
+                for key in ("sessions","last_verified_session_id","independence"):
+                    data["evidence"].pop(key,None)
+                db.execute(f"UPDATE analysis_reason_episodes SET {column}=? WHERE episode_id=?",
+                           (json.dumps(data),episode["episode_id"]))
+        return self.active(minute)["ble:"+code]
+
+    def test_legacy_single_exact_retraction_preserves_old_summary_and_is_idempotent(self):
+        self.negative("legacy","private",1)
+        self.refresh(2)
+        self.evaluate(2)
+        prior=self.legacy_summary(2,"BLE_NO_OBSERVATION_SINGLE")
+        self.withdraw("legacy",3)
+        self.refresh(4)
+        self.evaluate(4)
+        self.evaluate(5)
+        self.evaluate(5)
+        history=self.history(5)
+        self.assertEqual([],history["open_episodes"])
+        closed,=history["closed_episodes"]
+        self.assertEqual(prior["episode_id"],closed["episode_id"])
+        self.assertEqual(prior["confirmed"],closed["confirmed"])
+        proof=closed["recovery"]["evidence"]
+        self.assertEqual("NEGATIVE_RETRACTED",closed["recovery"]["cause"])
+        self.assertEqual("RECONSTRUCTED_LEGACY_SUMMARY",proof["source_refs"])
+        self.assertEqual(["legacy"],[x["session_id"] for x in proof["sessions"]])
+        self.assertNotIn("private",json.dumps(proof))
+        self.assertEqual(["ACTIVATED","CLEARED"],self.actions(5,"BLE_NO_OBSERVATION_SINGLE"))
+
+    def test_legacy_pair_exact_retraction_keeps_other_independent_session(self):
+        self.negative("a","x",1)
+        self.negative("b","y",2)
+        self.refresh(3)
+        self.evaluate(3)
+        self.legacy_summary(3,"BLE_NO_OBSERVATION_REPEATED")
+        self.withdraw("b",4)
+        self.refresh(5)
+        self.evaluate(5)
+        history=self.history(5)
+        closed,=history["closed_episodes"]
+        active,=history["open_episodes"]
+        self.assertEqual("NEGATIVE_RETRACTED",closed["recovery"]["cause"])
+        self.assertEqual(["a","b"],[x["session_id"] for x in closed["recovery"]["evidence"]["sessions"]])
+        self.assertEqual("BLE_NO_OBSERVATION_SINGLE",active["code"])
+        self.assertEqual(["a"],[x["session_id"] for x in active["confirmed"]["evidence"]["sessions"]])
+
+    def test_legacy_failed_pending_session_exact_after_verified_retraction(self):
+        self.negative("legacy","u",1)
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute("UPDATE attempts SET status='REWARD_PENDING' WHERE session_id='legacy'")
+        self.refresh(2)
+        self.evaluate(2)
+        self.legacy_summary(2,"BLE_NO_OBSERVATION_SINGLE")
+        self.withdraw("legacy",3)
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute("UPDATE observation_audit SET ghost_conflict='BEFORE_REWARD'")
+            db.execute("UPDATE attempts SET status='FAILED',reason='COMPLETION_EVIDENCE_INVALID' WHERE session_id='legacy'")
+        self.refresh(4)
+        self.evaluate(4)
+        closed,=self.history(4)["closed_episodes"]
+        self.assertEqual("BEFORE_REWARD",closed["recovery"]["evidence"]["ghost_conflict"])
+        self.assertEqual("NEGATIVE_RETRACTED",closed["recovery"]["cause"])
+
+    def test_legacy_ambiguous_or_missing_source_is_not_cleared_or_overwritten(self):
+        from admin_reason_history import read_admin_reason_history, render_admin_reason_history
+        self.negative("legacy","u",1)
+        self.refresh(2)
+        self.evaluate(2)
+        prior=self.legacy_summary(2,"BLE_NO_OBSERVATION_SINGLE")
+        # Another valid candidate at exactly the same source times. The prior
+        # summary cannot prove which session originally supported it.
+        self.negative("ambiguous","v",1)
+        self.withdraw("legacy",3)
+        self.refresh(4)
+        self.evaluate(4)
+        self.evaluate(5)
+        current=self.active(5)["ble:BLE_NO_OBSERVATION_SINGLE"]
+        self.assertEqual("UNCONFIRMED",current["certainty"])
+        self.assertEqual(prior["confirmed"],current["confirmed"])
+        self.assertEqual([],self.history(5)["closed_episodes"])
+        self.assertEqual(["ACTIVATED","UNCONFIRMED"],self.actions(5,"BLE_NO_OBSERVATION_SINGLE"))
+        with closing(sqlite3.connect(self.path.resolve().as_uri()+"?mode=ro",uri=True)) as db:
+            before=self.path.read_bytes()
+            admin=read_admin_reason_history(db,SENSOR,as_of=at(5))
+            row,=admin["active"]
+            self.assertEqual("LEGACY_NEGATIVE_SOURCE_UNIDENTIFIED",row["unconfirmed_reason"])
+            html=render_admin_reason_history(db,SENSOR,as_of=at(5))
+            self.assertIn("기존 미수신 요약 이력 · 원세션 식별 불가",html)
+            self.assertEqual(before,self.path.read_bytes())
+        self.evaluate(6,ble_ok=False)
+        self.assertEqual(["ACTIVATED","UNCONFIRMED"],self.actions(6,"BLE_NO_OBSERVATION_SINGLE"))
+        # No automatic normal recovery from contradiction; a separately
+        # verified positive observation still recovers the sensor.
+        self.observe("positive",at(7),at(7))
+        self.refresh(8)
+        self.evaluate(8)
+        closed,=self.history(8)["closed_episodes"]
+        self.assertEqual("NEW_QUALIFIED_OBSERVATION",closed["recovery"]["cause"])
+
+    def test_legacy_unknown_audit_timestamp_does_not_guess_retraction(self):
+        self.negative("legacy","u",1)
+        self.refresh(2)
+        self.evaluate(2)
+        self.legacy_summary(2,"BLE_NO_OBSERVATION_SINGLE")
+        self.withdraw("legacy",3)
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute("UPDATE observation_audit SET stored_at=NULL,verified_at=NULL")
+        self.refresh(4)
+        self.evaluate(4)
+        self.assertEqual([],self.history(4)["closed_episodes"])
+        self.assertEqual("UNCONFIRMED",self.active(4)["ble:BLE_NO_OBSERVATION_SINGLE"]["certainty"])
+
+    def test_legacy_missing_original_snapshot_preserves_unconfirmed(self):
+        self.negative("legacy","u",1)
+        self.refresh(2)
+        self.evaluate(2)
+        self.legacy_summary(2,"BLE_NO_OBSERVATION_SINGLE")
+        self.withdraw("legacy",3)
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute("UPDATE attempts SET snapshot='{}' WHERE session_id='legacy'")
+        self.refresh(4)
+        self.evaluate(4)
+        self.assertEqual([],self.history(4)["closed_episodes"])
+        event=self.history(4)["events"][0]
+        self.assertEqual("LEGACY_NEGATIVE_SOURCE_UNIDENTIFIED",event["after"]["unconfirmed_reason"])
+
+    def test_legacy_single_can_promote_without_retraction(self):
+        self.negative("a","u",1)
+        self.refresh(2)
+        self.evaluate(2)
+        self.legacy_summary(2,"BLE_NO_OBSERVATION_SINGLE")
+        self.negative("b","v",3)
+        self.refresh(4)
+        self.evaluate(4)
+        history=self.history(4)
+        closed,=history["closed_episodes"]
+        active,=history["open_episodes"]
+        self.assertEqual("PROMOTED_TO_REPEATED",closed["recovery"]["cause"])
+        self.assertEqual("BLE_NO_OBSERVATION_REPEATED",active["code"])
