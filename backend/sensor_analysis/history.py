@@ -16,6 +16,7 @@ SENSORS = tuple(f"sensor {number:02d}" for number in range(1, 35))
 OPENSRC = dict(zip(("opensrc1", "opensrc2", "opensrc3", "opensrc4", "opensrc5"),
                    ("sensor 07", "sensor 15", "sensor 31", "sensor 32", "sensor 33")))
 RULE_VERSION = "history-input-2026-12-10"
+KNOWN_ZERO_HISTORY_PATHS = frozenset({("sensor 31", "mobile"), ("sensor 32", "mobile")})
 UTC = timezone.utc
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -116,9 +117,7 @@ class HistoryRow:
 
 def assess_history(row: Mapping, evaluated_at: datetime, *,
                    gas_kind: str | None = None,
-                   known_zero_paths: frozenset[tuple[str, str]] = frozenset({
-                       ("sensor 31", "mobile"), ("sensor 32", "mobile")
-                   })) -> HistoryRow:
+                   known_zero_paths: frozenset[tuple[str, str]] = KNOWN_ZERO_HISTORY_PATHS) -> HistoryRow:
     """최초 판정 시각과 원본을 함께 보관한다. 재전송 시 저장된 판정을 재사용한다.
 
     gas_kind는 센서·경로 등록 정보에서 제공한다. 공용 co2 열 이름만으로 추정하지 않는다.

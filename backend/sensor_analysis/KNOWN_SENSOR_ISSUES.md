@@ -1,0 +1,83 @@
+# 알려진 센서 문제 등록·해제 이력 (FR-19 1단계)
+
+## 목적과 적용 범위
+
+센서별 알려진 문제를 단순 측정 오류 이력과 구별하기 위한 독립적인 내부 등록부다.
+`known_sensor_issues` 테이블에 센서 ID, 수집 경로, 측정 항목, 문제 코드, 확인 근거,
+등록 주체·시각·규칙 버전과 해제 근거·주체·시각·규칙 버전을 보관한다.
+
+이번 PR은 **등록부와 조회 계약**을 구현한다. 기존 판단을 바꾸는 설정 편집기가
+아니며 전처리·품질 체크포인트·이상 사유·공백 해소·게임 보상·운영 Gate는 변경하지
+않는다. 등록부가 생겼어도 기존 공통 판정의
+`KNOWN_PROBLEM_SETTINGS_NOT_INTEGRATED`는 아직 해제하지 않는다. 등록한 기록에는
+`effect=REGISTER_ONLY`가 표시된다. 등록부 해제만으로 기존 오류를 정상화하지 않는다.
+실제 분석 규칙 연동, 권한이 검증된 관리자 쓰기 API와 UI는 별도 팀 합의가 필요하다.
+
+## 현재 코드에 이미 적용된 0값 제외
+
+| 범위 | 적용 사항 |
+|---|---|
+| sensor 31/32의 Mobile TEMP | history 전처리에서 0℃만 KNOWN_ZERO |
+| sensor 31/32의 현장 BLE TEMP | 해당 opensrc3/4 명칭·OPENSRC 패킷의 0℃만 KNOWN_ZERO |
+| sensor 31/32의 Direct TEMP | 전날 게임용 온도 데이터셋에서만 0℃ 제외, Direct 전체 전처리로 확대하지 않음 |
+
+`builtin_policy_references`는 현재 코드의 제외 조건·적용 모듈·규칙 버전을 표시하는
+읽기 전용 참조 정보다. 실제 운영자가 등록한 문제나 등록 일시를 추정해서 DB에 넣지
+않는다. 등록부의 수동 해제로 위 기존 제외 규칙이 해제되지 않으며,
+`can_resolve_in_register=false`로 구별한다. 다른 센서의 실제 0℃, 정상 가스값,
+광고 관측 및 미션 완료 근거는 그대로 유지한다. 습도 수집 경로가 확인되지 않은
+문제는 경로를 임의 확장하지 않고 `unconfirmed`로 기록할 수 있다.
+
+## 내부 호출 계약
+
+Backend의 권한 검증을 거친 서버 코드가 호출자 소유의 `BEGIN IMMEDIATE` 트랜잭션에서
+호출한다. 신뢰된 서버가 실제 주체 식별자, 시각 및 근거를 설정해야 한다.
+임의 플레이어 제출로 호출하지 않으며 비밀번호/토큰/API 키/원시 개인정보를 근거 필드에
+넣지 않는다. 내부 함수는 스키마와 기록만 저장하고 커밋하지 않는다.
+
+향후 관리자 쓰기 API 연동 시 같은 등록·해제 요청의 재시도에는 서버가 새 `at`을
+생성하지 않고 최초 저장된 작업별 `registered_at` / `resolved_at`과 당시 규칙 버전을
+재사용해야 한다. 인증된 주체·멱등 키·요청 내용의 동일성을 먼저 확인하고, 첫 저장 후
+응답 유실 시 기존 결과를 반환할 수 있도록 최초 요청 식별/시각/결과를 저장하는
+계약을 Backend와 정한다. 다른 내용의 재시도는 충돌로 유지한다. 현재 내부 함수는
+동일 시각을 포함한 동일 입력의 재전송만 보장하며 API 멱등 저장은 아직 미연동이다.
+
+- `register_known_issue(db, issue_id=..., sensor_id=..., mode=..., metric=...,
+  issue_code=..., evidence=..., actor=..., at=..., rule_version=...)`
+  - exact sensor + mode + metric + code별 하나의 미해제 기록을 유지한다.
+  - mode는 direct/mobile/ble/unconfirmed 중 하나이며, unconfirmed는 wildcard가 아니다.
+  - 동일 issue_id 및 동일 등록 내용 재전송은 기존 기록을 반환한다.
+    서로 다른 내용/중복 활성 범위/과거 이력과 겹치는 등록은 거부한다.
+- `resolve_known_issue(db, issue_id=..., evidence=..., actor=..., at=..., rule_version=...)`
+  - 확인된 수정 근거를 명시하여 해당 기록만 해제한다.
+  - 단순 새 정상 측정이나 다른 경로의 회복으로 자동 해제하지 않는다.
+  - 해제 이전 시각 입력과 이미 기록된 해제의 덮어쓰기를 거부한다.
+  - 재발은 새로운 issue_id로 등록하고 이전 등록·해제 이력을 유지한다.
+- `read_known_issues(db, as_of=..., sensor_id=..., mode=..., metric=..., active_only=...)`
+  - 센서/경로/항목별 정확한 조회와 시점별 미해제/해제 조회를 제공한다.
+  - 시점 이전에 해제되지 않은 기록은 열린 상태로 표시하며 이후 해제 근거는 노출하지 않는다.
+  - 테이블이 없으면 NOT_INITIALIZED로 표시한다. 등록된 문제가 없다는 확인 또는
+    센서 정상 판단과 동일하지 않다.
+  - 코드 수준 정책 참조는 과거 운영 설정 복원이 아니라 현재 실행 코드의 기준이다.
+
+경로를 처음에는 확인하지 못한 경우 unconfirmed로 기록한다. 이후 실제 확인 근거를
+확보하면 기존 기록을 해제하고 해당 경로의 새 기록을 별도 ID로 등록할 수 있다.
+불확실한 경로를 전체 센서나 전체 측정 항목에 적용하지 않는다.
+
+## 읽기 전용 확인과 검증
+
+```powershell
+cd backend
+py -m known_sensor_issues --db "C:\path\to\backup.sqlite3" --sensor "sensor 31"
+py -m known_sensor_issues --db "C:\path\to\backup.sqlite3" --mode mobile --metric TEMP --active-only
+py -m unittest discover -s tests -p test_known_sensor_issues.py -v
+py -m unittest discover -s tests -v
+```
+
+CLI는 기존 DB만 mode=ro로 열며 등록·해제 명령을 제공하지 않는다. 조회는 하나의
+SQLite 스냅샷 안에서 수행한다. 쓰기 트랜잭션을 이미 소유한 호출자의 작업은 보존한다.
+등록·해제 주체와 증거는 보호된 서버 내부 자료이므로 공개 게임 응답에 넣지 않는다.
+
+테스트는 임시 SQLite와 모의 측정·관측을 사용한다. 실측·관리자 로그인 또는 OCI 검증은
+아직 진행하지 않는다. 이 등록부는 프로젝트 기간 동안 보존할 감사 이력이며 Raw 측정
+원본 7일 정리 후보가 아니다.
