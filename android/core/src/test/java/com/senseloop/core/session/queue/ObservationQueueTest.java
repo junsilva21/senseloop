@@ -36,13 +36,18 @@ public class ObservationQueueTest {
     }
 
     FakeClock clock;
-    InMemoryObservationQueueStore store;
+    ObservationQueueStore store;
     ObservationQueue q;
+
+    /** 시험에 쓸 저장소. Android SQLite 구현을 같은 시험으로 확인할 때 하위 클래스가 바꾼다. */
+    protected ObservationQueueStore newStore() {
+        return new InMemoryObservationQueueStore();
+    }
 
     @Before
     public void setUp() {
         clock = new FakeClock();
-        store = new InMemoryObservationQueueStore();
+        store = newStore();
         q = new ObservationQueue(store, clock);
     }
 

@@ -18,7 +18,9 @@ import com.senseloop.core.session.LocationSample;
 import com.senseloop.core.session.queue.EventResult;
 import com.senseloop.core.session.queue.InMemoryObservationQueueStore;
 import com.senseloop.core.session.queue.ObservationQueue;
+import com.senseloop.core.session.queue.ObservationQueueStore;
 import com.senseloop.core.session.queue.QueuedObservation;
+import com.senseloop.core.session.store.CompletionEvidenceStore;
 import com.senseloop.core.session.store.InMemoryCompletionEvidenceStore;
 
 import org.junit.Before;
@@ -101,7 +103,7 @@ public class CoreSessionControllerTest {
     FieldSessionEngineTest.FakeClock clock;
     FakeServer server;
     InMemoryKeyValueStore kv;
-    InMemoryCompletionEvidenceStore evidence;
+    CompletionEvidenceStore evidence;
     ObservationQueue queue;
     final List<Recorded> sessions = new ArrayList<Recorded>();
     final List<String> startErrors = new ArrayList<String>();
@@ -111,13 +113,23 @@ public class CoreSessionControllerTest {
     CoreSessionController controller;
     ServerTimeTracker tracker;
 
+    /** 시험에 쓸 완료 근거 저장소. Android SQLite 구현을 같은 시험으로 확인할 때 하위 클래스가 바꾼다. */
+    protected CompletionEvidenceStore newEvidenceStore() {
+        return new InMemoryCompletionEvidenceStore();
+    }
+
+    /** 시험에 쓸 관측 큐 저장소. 바꾸는 이유는 newEvidenceStore와 같다. */
+    protected ObservationQueueStore newQueueStore() {
+        return new InMemoryObservationQueueStore();
+    }
+
     @Before
     public void setUp() {
         clock = new FieldSessionEngineTest.FakeClock();
         server = new FakeServer();
         kv = new InMemoryKeyValueStore();
-        evidence = new InMemoryCompletionEvidenceStore();
-        queue = new ObservationQueue(new InMemoryObservationQueueStore(), new ObservationQueue.Clock() {
+        evidence = newEvidenceStore();
+        queue = new ObservationQueue(newQueueStore(), new ObservationQueue.Clock() {
             @Override public long nowElapsedMs() { return clock.nanos / 1_000_000L; }
             @Override public Long nowTrustedEpochMs() { return 1_795_327_200_000L; }
         });
