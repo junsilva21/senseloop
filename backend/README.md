@@ -40,7 +40,7 @@ map은 별도 단일 운영 워커가 60초 이상 간격으로 수집하며 같
 
 현재 중복 실행 방지는 단일 워커의 순차 처리와 배포 운영 조건을 전제로 합니다.
 
-Direct와 Mobile을 모두 수집할 때는 기존 워커에 `--include-mobile` 옵션을 추가합니다. 두 경로는 하나의 HTTP 클라이언트와 SQLite DB를 공유하여 호출 간격 및 429·503 재시도 대기를 적용합니다. Mobile은 기존 Direct 완료 구간과 별도로 최근 24시간을 초기 수집합니다.
+Direct와 Mobile을 모두 수집할 때는 기존 워커에 `--include-mobile` 옵션을 추가합니다. 두 경로는 하나의 HTTP 클라이언트와 SQLite DB를 공유하여 호출 간격 및 429·503 재시도 대기를 적용합니다. Mobile은 기존 Direct 완료 구간과 별도로 최초 실행 시 최근 7일을 수집하고 이후 매시간 새 구간만 수집합니다.
 
 ```powershell
 # backend 폴더, Research 환경변수 및 팀 DB 경로 설정 후

@@ -76,6 +76,8 @@ class CyclePerformance:
         try:
             reports = collect()
             status = ("no_jobs" if not reports else "complete" if all(r["complete"] for r in reports)
+                      else "connection_failed" if any("HISTORY_CONNECTION_FAILED" in r["failureReasons"].values()
+                                                      for r in reports)
                       else "rate_limited" if any(r["retryAt"] is not None for r in reports)
                       else "incomplete")
             return reports
@@ -88,7 +90,9 @@ class CyclePerformance:
         try:
             result = collect()
             report.update(
-                status="complete" if result.complete else "rate_limited" if result.retry_at else "incomplete",
+                status=("complete" if result.complete else "connection_failed"
+                        if any(r.error == "HISTORY_CONNECTION_FAILED" for r in result.results)
+                        else "rate_limited" if result.retry_at else "incomplete"),
                 resultSensors=len(result.results),
                 failedSensors=sum(not item.complete for item in result.results),
                 deferredSensors=len(result.deferred_sensors),

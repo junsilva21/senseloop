@@ -22,6 +22,9 @@ class CollectedWindow(Protocol):
     @property
     def retry_after_seconds(self) -> float | None: ...
 
+    @property
+    def error(self) -> str | None: ...
+
 
 WindowResult = TypeVar("WindowResult", bound=CollectedWindow)
 
@@ -94,8 +97,10 @@ def collect_history_batch(
                 db_path, client, sensor=sensor, start=start, end=end, clock=clock,
             )
             results.append(result)
-            if result.retry_after_seconds is not None:
-                retry_at = utc(clock()) + timedelta(seconds=result.retry_after_seconds)
+            # A transport outage affects the host, not just this sensor.
+            delay = 3600 if result.error == "HISTORY_CONNECTION_FAILED" else result.retry_after_seconds
+            if delay is not None:
+                retry_at = utc(clock()) + timedelta(seconds=delay)
                 with db:
                     db.execute(
                         "INSERT INTO direct_history_batch_cooldown (id, retry_at) VALUES (1, ?) "

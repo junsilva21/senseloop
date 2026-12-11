@@ -116,7 +116,7 @@ class FieldBleIsolationTest(unittest.TestCase):
         self.assertEqual(34, len({sensor for _, sensor, _ in self.requests}))
         self.assertEqual(before, self.ledger())
 
-        self.clock = at(25)
+        self.clock = at(60)
         self.requests.clear()
         code, reports, logs = self.cli(mobile=True)
         self.assertEqual(0, code)
@@ -131,8 +131,8 @@ class FieldBleIsolationTest(unittest.TestCase):
             "SELECT count(DISTINCT sensor) FROM direct_history_assessments WHERE mode='direct'"))
         with patch("sensor_read_model.observation_rows", side_effect=AssertionError("raw replay")), \
              patch("sensor_read_model.replay_ble_quality", side_effect=AssertionError("raw replay")):
-            listing = self.admin(now=at(26))
-            detail = self.admin(SENSOR, now=at(26))
+            listing = self.admin(now=at(61))
+            detail = self.admin(SENSOR, now=at(61))
         for response in (listing, detail):
             self.assertEqual(200, response.status_code)
             html = response.body.decode()
@@ -140,7 +140,7 @@ class FieldBleIsolationTest(unittest.TestCase):
             self.assertIn("규칙 버전 불일치", html)
             self.assertIn("현장 BLE 판정 보류", html)
             self.assertIn("유효 측정 확인", html)
-            self.assertIn(display_time(at(24)), html)
+            self.assertIn(display_time(at(59)), html)
             self.assertNotIn("현장 BLE 체크포인트 생성 전", html)
             self.assertNotIn("현장 BLE · 온도 · 지속 측정 오류", html)
         self.assertIn("Direct 마지막 완료창 판정", detail.body.decode())
@@ -155,14 +155,14 @@ class FieldBleIsolationTest(unittest.TestCase):
             sleeps.append(delay)
             if len(sleeps) == 2:
                 raise KeyboardInterrupt()
-            self.clock += timedelta(minutes=5)
+            self.clock += timedelta(hours=1)
         _, reports, logs = self.cli(mobile=True, once=False, on_sleep=after_cycle)
         self.assertEqual(2, logs.count("[VERSION_MISMATCH]"))
         self.assertTrue(all(report["complete"] for report in reports))
         self.assertEqual(2, len(sleeps))
         for mode in ("direct", "mobile"):
             latest = self.rows(f"SELECT max(end_at) FROM {mode}_sync_jobs WHERE completed=1")[0][0]
-            self.assertEqual(at(25), datetime.fromisoformat(latest))
+            self.assertEqual(at(60), datetime.fromisoformat(latest))
         self.assertEqual(before, self.ledger())
 
     def test_no_false_negative_or_recovery_and_mission_completion_is_independent(self):

@@ -7,7 +7,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
-MIN_HISTORY_REQUEST_INTERVAL_SECONDS = 2.5
+MIN_HISTORY_REQUEST_INTERVAL_SECONDS = 5.0
 
 
 class HistoryRetryLater(RuntimeError):
@@ -49,7 +49,7 @@ class HistoryClient:
         end: str,
         mode: str,
         cursor: str | None = None,
-        limit: int = 1000,
+        limit: int = 5000,
     ) -> dict:
         if not 1 <= limit <= 5000:
             raise ValueError("limit은 1~5000이어야 합니다.")

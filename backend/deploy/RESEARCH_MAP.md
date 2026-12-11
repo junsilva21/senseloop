@@ -2,7 +2,7 @@
 
 ## 범위 및 운영 경계
 
-- 연구실 API v4 API1의 `GET /sensor/api/map`은 JSON 배열이며 query/API 키가 없다.
+- 연구실 API v4 API1의 `GET /sensor/api/map/`은 JSON 배열이며 query/API 키가 없다.
   기존 `RESEARCH_BASE_URL`에 경로를 붙인다. 자동 리다이렉트와 요청 내부 재시도는 하지 않는다.
 - map은 **팀 전체 60초에 최대 한 번**이다. OCI에서 전용 워커 하나만 시작하며
   기존 Direct/Mobile history 워커와는 별개다. Android, 관리자 요청, 다른 서버/개발 PC에서는

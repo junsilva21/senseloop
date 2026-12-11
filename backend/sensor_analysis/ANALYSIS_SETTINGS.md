@@ -17,7 +17,7 @@
 | negative_independent_seconds | 21600 | 같은 사용자 독립 수행 간격 |
 | comparison_tolerance_seconds | 60 | Direct/Mobile 최근접 비교 허용폭 |
 | direct_max_sync_lag_seconds | null | 최신 조회 지연 경계(기존 환경변수 우선) |
-| history_interval_seconds | 300 | Direct/Mobile 수집 워커 기본 주기 |
+| history_interval_seconds | 3600 | Direct/Mobile 수집 주기(초). 이전 설정이 더 짧아도 최소 1시간을 적용한다. |
 | map_interval_seconds | 60 | map 수집 워커 기본 주기 |
 | reevaluation_interval_seconds | 60 | 재평가 워커 연동 후 사용 |
 | raw_retention_days | 7 | Raw 보존 후보 검사 연동 후 사용 |

@@ -70,7 +70,7 @@ class MapClient:
                 or parsed.username is not None or parsed.password is not None
                 or parsed.query or parsed.fragment or timeout <= 0):
             raise ValueError("Set a valid Research base URL and positive timeout.")
-        self.url = base_url.rstrip("/") + "/sensor/api/map"
+        self.url = base_url.rstrip("/") + "/sensor/api/map/"
         self.timeout = timeout
         self.opener = opener if opener is not None else build_opener(NoRedirect()).open
 
