@@ -29,6 +29,7 @@ from sensor_read_model import (
     ANALYSIS_RULE_VERSION, DirectSnapshot, has_table,
 )
 
+from admin_reason_history import parse_history_query, render_admin_reason_history
 
 basic = HTTPBasic(auto_error=False, realm="SenseLoop Admin")
 template = Template(Path(__file__).with_name("admin_sensors.html").read_text(encoding="utf-8"))
@@ -221,10 +222,18 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
         direct_sync: Literal["ALL", "VALID", "EMPTY", "UNAVAILABLE", "NOT_CHECKED"] = "ALL",
         gap: Literal["ALL", "UNDER_48H", "AT_LEAST_48H", "NO_HISTORY"] = "ALL",
         sort: Literal["sensor", "need", "direct_oldest", "direct_newest", "gap_longest"] = "sensor",
+        rh_days: Literal["7", "30", "90", "ALL"] = "7",
+        rh_before_at: str | None = None,
+        rh_before_id: int | None = None,
     ) -> HTMLResponse:
         selected = canonical_sensor(sensor)
         if sensor is not None and selected is None:
             raise HTTPException(404, "관리 대상 센서가 아닙니다.")
+
+        try:
+            reason_cursor = parse_history_query(rh_days, rh_before_at, rh_before_id)
+        except ValueError:
+            raise HTTPException(422, "이상 사유 이력 조회 조건을 확인해 주세요.") from None
 
         query = dict(need=need, state=state, reason=reason, direct_sync=direct_sync, gap=gap, sort=sort)
         filters = {key: value for key, value in query.items() if key != "sort"}
@@ -260,6 +269,9 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
             mobile_history = (
                 read_measurement_history(db, selected, mode="mobile", as_of=now) if selected else None
             )
+            reason_history = render_admin_reason_history(
+                db, selected, as_of=now, days=rh_days, cursor=reason_cursor, query=query,
+            ) if selected else ""
 
         field_summary = next(iter(fields.values()))
         checkpoint_at = field_summary.ble_checkpoint_at
@@ -318,6 +330,9 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                 selected_detail = (
                     f'<section class="detail" aria-labelledby="detail-title">'
                     f'<h2 id="detail-title">{sensor_id} 판정 근거</h2><dl>'
+                    f"<dt>현재 센서 상태</dt><dd>{STATE_NAMES[state]}</dd>"
+                    f"<dt>현재 재확인 필요도</dt><dd>{LEVEL_NAMES[level]}</dd>"
+                    f"<dt>운영 Gate</dt><dd>Backend 운영 정보 미연결 · 참여 가능 판단 아님</dd>"
                     f"<dt>활성 사유</dt><dd>{reasons}</dd>"
                     f"<dt>정보 부족</dt><dd>{escape(', '.join(missing))}</dd>"
                     f"<dt>마지막 Direct 수집 완료</dt><dd>{display_time(status.checked_at)}</dd>"
@@ -366,7 +381,7 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                 direct_sync_options=options_html(DIRECT_SYNC_OPTIONS, query["direct_sync"]),
                 gap_options=options_html(GAP_OPTIONS, query["gap"]),
                 sort_options=options_html(SORT_OPTIONS, sort), selection_controls=selection_controls,
-                result_count=str(len(listed)), total_count=str(len(direct)), detail=selected_detail, missions=missions,
+                result_count=str(len(listed)), total_count=str(len(direct)), detail=selected_detail + reason_history, missions=missions,
                 history=render_measurement_history(history, mobile_history) if history else "",
             ),
             headers={
