@@ -27,6 +27,7 @@ from history_database import (
 )
 from mobile_history_pipeline import collect_mobile_batch
 from sensor_analysis.history import SENSORS
+from worker_lock import HistoryOwnerUnavailable, history_owner
 from worker_performance import CyclePerformance
 
 UTC = timezone.utc
@@ -257,14 +258,17 @@ def main() -> int:
     if not base_url or not api_key:
         parser.error("Set RESEARCH_BASE_URL and RESEARCH_API_KEY before collecting history.")
 
-    db_path: HistoryDatabase = args.db
-    if args.require_existing_db:
-        try:
-            db_path = require_existing_database(args.db)
-        except HistoryDatabaseUnavailable as exc:
-            parser.error(str(exc))
+    path = args.db.resolve()
+    try:
+        db_path = require_existing_database(path) if args.require_existing_db else path
+        # Hold ownership over sleep/backoff as well as all Direct and Mobile pages.
+        with history_owner(path):
+            return run_worker(args, db_path, HistoryClient(base_url, api_key))
+    except (HistoryOwnerUnavailable, HistoryDatabaseUnavailable, AnalysisPolicyMismatch) as exc:
+        parser.error(str(exc))
 
-    client = HistoryClient(base_url, api_key)
+
+def run_worker(args, db_path: HistoryDatabase, client: HistoryClient) -> int:
     interval = timedelta(seconds=args.interval_seconds)
     cycle = run_sync_cycle if args.include_mobile else run_cycle
     run_id = uuid4().hex
@@ -301,8 +305,6 @@ def main() -> int:
                 print(json.dumps(report, ensure_ascii=False), flush=True)
             cycle_status = ("no_jobs" if not summaries else
                             "complete" if all(row["complete"] for row in summaries) else "incomplete")
-        except (HistoryDatabaseUnavailable, AnalysisPolicyMismatch) as exc:
-            parser.error(str(exc))
         finally:
             metrics.finish(cycle_status)
         if args.once:

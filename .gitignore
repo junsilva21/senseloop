@@ -31,3 +31,6 @@ Thumbs.db
 
 # Analysis worker runtime lock
 *.analysis-worker.lock
+
+# Direct and Mobile history worker runtime lock
+*.history-worker.lock

@@ -3,7 +3,7 @@ import argparse
 import json
 import os
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from time import sleep
@@ -11,41 +11,15 @@ from time import sleep
 from analysis_policy import SETTINGS
 from history_database import ExistingHistoryDatabase, HistoryDatabaseUnavailable
 from research_map import MapClient, read_map_snapshot, sync_map
+from worker_lock import worker_owner
 
 
 class MapOwnerUnavailable(RuntimeError):
     pass
 
 
-@contextmanager
 def map_owner(db_path: Path):
-    """Exclusive per-DB worker owner; inspect readers do not acquire it.
-
-    Never unlink the lock file: competing processes must keep the same inode.
-    The operating system releases the lock when a process exits or crashes.
-    """
-    target = db_path.resolve()
-    lock_path = target.with_name(target.name + ".map-worker.lock")
-    try:
-        file = lock_path.open("a+b")
-    except OSError:
-        raise MapOwnerUnavailable("Cannot open the map worker lock; check directory permissions.") from None
-    with file:
-        try:
-            if os.name == "nt":
-                import msvcrt
-                if file.seek(0, os.SEEK_END) == 0:
-                    file.write(b"0")
-                    file.flush()
-                file.seek(0)
-                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise MapOwnerUnavailable("Map worker already running or lock unavailable.") from None
-        # Closing the descriptor releases the OS lock, even on errors.
-        yield
+    return worker_owner(db_path, "map", MapOwnerUnavailable)
 
 
 def run_worker(target, client, *, interval_seconds, once):

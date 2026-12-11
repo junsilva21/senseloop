@@ -4,10 +4,9 @@ The API/collector enqueue an event in the source transaction. One analysis
 worker refreshes BLE and evaluates using the existing shared analysis contract.
 No game, session, operation Gate or reward mutation belongs here.
 """
-import os
 import sqlite3
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,6 +18,7 @@ from field_ble_quality_store import (
 )
 from history_database import ExistingHistoryDatabase, HistoryDatabaseUnavailable, connect_history_database
 from sensor_analysis.history import SENSORS
+from worker_lock import worker_owner
 from analysis_policy import SETTINGS
 from analysis_requests import (
     AnalysisRequestConflict, enqueue_analysis_recheck, prepare_analysis_queue, stamp, utc,
@@ -74,31 +74,8 @@ class CycleResult:
                 "stateCounts":dict(counts)}
 
 
-@contextmanager
 def analysis_owner(path: Path):
-    """Per-database process lock during a cycle, automatically released on crash."""
-    target=path.resolve()
-    # Different lock from the map worker; both have independent duties.
-    lock_path=target.with_name(target.name+".analysis-worker.lock")
-    try:
-        file=lock_path.open("a+b")
-    except OSError:
-        raise AnalysisOwnerUnavailable("Cannot open analysis worker lock.") from None
-    with file:
-        try:
-            if os.name=="nt":
-                import msvcrt
-                if file.seek(0,os.SEEK_END)==0:
-                    file.write(b"0")
-                    file.flush()
-                file.seek(0)
-                msvcrt.locking(file.fileno(),msvcrt.LK_NBLCK,1)
-            else:
-                import fcntl
-                fcntl.flock(file.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except OSError:
-            raise AnalysisOwnerUnavailable("Another analysis cycle owns the database lock.") from None
-        yield
+    return worker_owner(path, "analysis", AnalysisOwnerUnavailable)
 
 
 def plan_cycle(target, interval_seconds, clock):

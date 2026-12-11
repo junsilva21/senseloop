@@ -13,6 +13,7 @@ from direct_history_pipeline import DirectHistoryResult, collect_direct_window, 
 from history_database import HistoryDatabase, connect_history_database
 from history_client import HistoryClient, shared_retry_delay
 from sensor_analysis.history import SENSORS, canonical_sensor
+from worker_lock import HistoryOwnerUnavailable, history_owner
 
 
 class CollectedWindow(Protocol):
@@ -162,11 +163,13 @@ def main() -> int:
         parser.error("Set RESEARCH_BASE_URL and RESEARCH_API_KEY before collecting history.")
 
     try:
-        batch = collect_direct_batch(
-            args.db, HistoryClient(base_url, api_key),
-            start=args.start, end=args.end, sensors=args.sensor or SENSORS,
-        )
-    except ValueError as exc:
+        path = args.db.resolve()
+        with history_owner(path):
+            batch = collect_direct_batch(
+                path, HistoryClient(base_url, api_key),
+                start=args.start, end=args.end, sensors=args.sensor or SENSORS,
+            )
+    except (ValueError, HistoryOwnerUnavailable) as exc:
         parser.error(str(exc))
 
     print(json.dumps({
