@@ -19,6 +19,8 @@ import com.senseloop.core.session.MiningEvaluation;
 import com.senseloop.core.session.Phase;
 import com.senseloop.core.session.queue.EventResult;
 import com.senseloop.core.session.queue.ObservationBatch;
+import com.senseloop.core.research.ResearchUploader;
+import com.senseloop.core.session.ResearchUploadState;
 import com.senseloop.core.session.queue.ObservationQueue;
 import com.senseloop.core.session.store.CompletionEvidenceStore;
 import com.senseloop.core.session.store.FreezeResult;
@@ -51,7 +53,9 @@ import java.util.concurrent.RejectedExecutionException;
  * 처리 중 자동 조회: 서버가 RECEIVING·COMPLETION_PENDING·관측 대조·REWARD_PENDING이라고 답하면 tick에서 원세션을
  *   2·3·5·10·30·60초 간격으로 다시 조회한다(PENDING_REFRESH_DELAYS_MS). 최종 상태를 받으면 멈춘다.
  *
- * 하지 않는 일(남은 작업): Research 큐(7단계), 진행 중 세션의 자동 채굴 재개(금지, FR-68).
+ * Research 업로드: setResearchUploader로 켠 빌드에서만 현장 세션의 대상 측정을 연구실 큐에 넣고 tick마다 보낸다.
+ *   항목 상태를 SenseLoop 서버에 따로 보고하는 /research-upload-status는 아직 하지 않는다.
+ * 하지 않는 일: 진행 중 세션의 자동 채굴 재개(금지, FR-68).
  */
 public final class CoreSessionController {
 
@@ -138,6 +142,8 @@ public final class CoreSessionController {
     private final Map<String, CancelRequest> cancels = new HashMap<String, CancelRequest>();
     /** 결과를 아직 모르는 종료 보고. 값의 json은 처음 만든 본문이고 재전송 때 바꾸지 않는다 */
     private final Map<String, Retry> terminations = new HashMap<String, Retry>();
+    /** 연구실 Mobile 업로드. 설정하지 않으면(null) Research 큐를 쓰지 않는다 */
+    private ResearchUploader research;
     /** 서버가 처리 중이라고 답해서 다음 단계를 기다리며 다시 조회할 세션 */
     private final Map<String, PendingRefresh> pendingRefreshes = new HashMap<String, PendingRefresh>();
 
@@ -280,6 +286,25 @@ public final class CoreSessionController {
      * GET /me/game 뒤 로컬 미확인 ID와 activeSessionId를 중복 없이 각각 원세션 조회한다(§4).
      * 진행 중 세션이어도 현장 입력을 다시 켜지 않는다(완료 조건 전 종료 뒤 자동 채굴 재개 금지, FR-68).
      */
+    /**
+     * Research 업로드를 켠다(연구실 주소를 설정한 빌드에서만). 켜면 현장 세션의 대상 측정을 Research 큐에 넣고,
+     * tick마다 한 건씩 보내며, 완료 근거 researchUploads[]에 이 세션 항목 상태를 넣는다.
+     */
+    public void setResearchUploader(ResearchUploader uploader) {
+        this.research = uploader;
+        if (engine != null) engine.setResearchStates(researchStates());
+    }
+
+    private FieldSessionEngine.ResearchStates researchStates() {
+        final ResearchUploader r = research;
+        if (r == null) return null;
+        return new FieldSessionEngine.ResearchStates() {
+            @Override public List<ResearchUploadState> forSession(String sessionId) {
+                return r.statesForSession(sessionId);
+            }
+        };
+    }
+
     public void restore() {
         ApiResult<GameStateDto> game = api.getGame();
         if (!game.isSuccess() || game.getBody() == null) return; // 인증·통신 문제: 로컬 ID는 지우지 않는다
@@ -309,7 +334,13 @@ public final class CoreSessionController {
     }
 
     public FieldSessionEngine.AdResult onAdvertisement(AdvertisementInput input) {
-        return engine == null ? null : engine.onAdvertisement(input);
+        if (engine == null) return null;
+        FieldSessionEngine.AdResult r = engine.onAdvertisement(input);
+        if (r != null && r.measurement != null && research != null) {
+            // 반복 광고·충돌·무효 측정은 큐가 거른다. 결과는 게임 진행과 상관없다(FR-83).
+            research.offer(r.measurement, input.getMac(), input.getRssiDbm(), engine.getSessionId());
+        }
+        return r;
     }
 
     public void onDeviceState(DeviceState state) {
@@ -357,6 +388,7 @@ public final class CoreSessionController {
         }
         refreshPendingSessions(now);
         pumpObservations();
+        if (research != null) research.pump();
     }
 
     /**
@@ -415,6 +447,7 @@ public final class CoreSessionController {
                     new FieldSessionEngine.EventIds() {
                         @Override public String next() { return ids.newUuid(); }
                     });
+            engine.setResearchStates(researchStates());
         } catch (FieldSessionEngine.UnsupportedCoreRuleVersionException e) {
             engine = null; // 원세션 조회만 한다(§4)
         } catch (IllegalArgumentException e) {

@@ -12,6 +12,11 @@ android {
         def serverUrl = project.findProperty('senseloopServerUrl')?.toString()?.trim()
         buildConfigField 'boolean', 'SENSELOOP_LIVE_BACKEND', serverUrl ? 'true' : 'false'
         buildConfigField 'String', 'SENSELOOP_SERVER_URL', '"' + (serverUrl ?: 'http://127.0.0.1:8000') + '"'
+        // 연구실 Mobile 업로드(API2) 주소. 주소를 준 빌드에서만 Research 업로드를 켠다. 기본은 꺼짐.
+        // 예: -PsenseloopResearchUrl=http://127.0.0.1:10021 (PC의 Mock 서버, adb reverse)
+        //     -PsenseloopResearchUrl=http://203.255.81.72:10021 (실서버. UUID·시험일을 조교에게 먼저 알린 뒤에만)
+        def researchUrl = project.findProperty('senseloopResearchUrl')?.toString()?.trim()
+        buildConfigField 'String', 'SENSELOOP_RESEARCH_URL', '"' + (researchUrl ?: '') + '"'
     }
     buildFeatures {
         buildConfig true

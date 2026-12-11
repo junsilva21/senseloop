@@ -3,6 +3,7 @@ package com.senseloop.core.integration;
 import com.senseloop.core.ble.AdvertisementInput;
 import com.senseloop.core.ble.AdvertisementProcessor;
 import com.senseloop.core.ble.BleObservation;
+import com.senseloop.core.ble.Measurement;
 import com.senseloop.core.ble.PacketType;
 import com.senseloop.core.ble.SensorTarget;
 import com.senseloop.core.ble.ServerTimeReference;
@@ -37,6 +38,7 @@ import com.senseloop.core.session.store.CompletionFreezer;
 import com.senseloop.core.session.store.FreezeResult;
 
 import java.util.Collections;
+import java.util.List;
 
 /**
  * 현장 세션 하나를 3~6단계 Core 코드로 진행하는 객체.
@@ -58,7 +60,7 @@ import java.util.Collections;
  *      동결한 뒤로는 광고·위치를 받지 않는다(새 활동은 조건 성립 시각에서 끝난다, FR-30).
  *
  * 하지 않는 일: 서버 호출, 스레드, 재실행 복원(완료 조건 전 종료 뒤에는 자동 채굴을 재개하지 않으므로 이 객체를 다시 만들지 않는다, F3 FR-68).
- *   Research 큐는 7단계라 아직 빈 목록을 넘긴다. 종료 보고는 본문(terminationJson)만 만들고, 전송은 CoreSessionController가 한다.
+ *   Research 업로드를 켰으면 동결 순간의 이 세션 Research 항목 상태를 넘기고, 꺼져 있으면 빈 목록을 넘긴다. 종료 보고는 본문(terminationJson)만 만들고, 전송은 CoreSessionController가 한다.
  * 스레드: 한 스레드에서만 부른다(ObservationQueue와 같은 스레드).
  */
 public final class FieldSessionEngine {
@@ -104,6 +106,18 @@ public final class FieldSessionEngine {
     }
 
     /** 광고 한 건의 처리 결과. 대상 광고가 아니면 onAdvertisement()가 null을 돌려준다. */
+    /** 완료 근거를 동결할 때 넣을 Research 항목 상태를 주는 곳(ResearchUploader). 없으면 빈 목록을 넣는다. */
+    public interface ResearchStates {
+        List<ResearchUploadState> forSession(String sessionId);
+    }
+
+    private ResearchStates researchStates;
+
+    /** Research 업로드를 켰을 때 CoreSessionController가 넘긴다. 동결 순간의 이 세션 항목 상태가 researchUploads[]가 된다. */
+    public void setResearchStates(ResearchStates states) {
+        this.researchStates = states;
+    }
+
     public static final class AdResult {
         public final String eventId;
         public final Phase phase;
@@ -111,12 +125,16 @@ public final class FieldSessionEngine {
         public final ObservationOutcome.HitDecision hitDecision;
         /** 재생할 타격 연출. 피해는 없다. 없으면 null */
         public final StrikeCue strikeCue;
+        /** 구조 파싱에 성공한 측정 기록(Research 큐에 넘긴다). 파싱에 실패했으면 null */
+        public final Measurement measurement;
 
-        AdResult(String eventId, Phase phase, ObservationOutcome.HitDecision hitDecision, StrikeCue strikeCue) {
+        AdResult(String eventId, Phase phase, ObservationOutcome.HitDecision hitDecision, StrikeCue strikeCue,
+                 Measurement measurement) {
             this.eventId = eventId;
             this.phase = phase;
             this.hitDecision = hitDecision;
             this.strikeCue = strikeCue;
+            this.measurement = measurement;
         }
     }
 
@@ -366,7 +384,7 @@ public final class FieldSessionEngine {
             if (ctx == null) return null;
             lastTargetObservation = obs;
             enqueue(eventId, obs, ctx);
-            return new AdResult(eventId, Phase.GPS_PENDING, null, null);
+            return new AdResult(eventId, Phase.GPS_PENDING, null, null, obs.getMeasurement());
         }
         ObservationOutcome out = mining.onAdvertisement(eventId, obs, input.getElapsedRealtimeNanos(), boot);
         if (out == null || out.getContext() == null) return null;
@@ -375,7 +393,7 @@ public final class FieldSessionEngine {
         // 조건 성립 시각까지의 관측을 반영했으니 다시 판정한다. GHOST였다면 이 관측 때문에 제외될 수 있다.
         // 대기 시간이 끝났으면 여기서 동결하고, 아니면 다음 입력이나 tick()에서 동결한다.
         if (reflectAtOffset != null) evaluateAndMaybeFreeze(reflectAtOffset);
-        return new AdResult(eventId, Phase.ACTIVE, out.getHitDecision(), out.getStrikeCue());
+        return new AdResult(eventId, Phase.ACTIVE, out.getHitDecision(), out.getStrikeCue(), obs.getMeasurement());
     }
 
     // ---------------------------------------------------------------- 판단
@@ -521,7 +539,8 @@ public final class FieldSessionEngine {
                 if (offset < freezeDeadlineOffset(ev.getConditionMetOffsetMs())) break;
                 activityEnded = true;
                 freezeResult = freezer.freeze(mining, queue.pendingPhaseEventIds(context.getSessionId()),
-                        Collections.<ResearchUploadState>emptyList());
+                        researchStates == null ? Collections.<ResearchUploadState>emptyList()
+                                : researchStates.forSession(context.getSessionId()));
                 break;
             case STOPPED:
             case TIME_LIMIT_REACHED:

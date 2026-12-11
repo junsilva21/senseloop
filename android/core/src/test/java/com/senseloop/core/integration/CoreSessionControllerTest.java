@@ -15,6 +15,12 @@ import com.senseloop.core.integration.api.StartAttemptRequest;
 import com.senseloop.core.session.CoreRules;
 import com.senseloop.core.session.DeviceState;
 import com.senseloop.core.session.LocationSample;
+import com.senseloop.core.research.InMemoryResearchUploadStore;
+import com.senseloop.core.research.ResearchApi;
+import com.senseloop.core.research.ResearchResult;
+import com.senseloop.core.research.ResearchUpload;
+import com.senseloop.core.research.ResearchUploadQueue;
+import com.senseloop.core.research.ResearchUploader;
 import com.senseloop.core.session.queue.EventResult;
 import com.senseloop.core.session.queue.InMemoryObservationQueueStore;
 import com.senseloop.core.session.queue.ObservationQueue;
@@ -536,6 +542,71 @@ public class CoreSessionControllerTest {
         assertEquals("자동 채굴 재개 금지", 0, fieldStarts);
         assertEquals("최종 결과 전에는 원 ID를 지우지 않는다", Collections.singletonList("s9"),
                 new OriginalSessionRegistry(kv).list());
+    }
+
+    // ---------------------------------------------------------------- Research 업로드
+
+    /** 현장 대상 측정이 Research 큐에 들어가고, tick에서 보내지고, 동결한 완료 근거 researchUploads[]에 들어간다. */
+    @Test
+    public void research_measurementIsQueuedSentAndFrozenIntoEvidence() {
+        final List<String> labRequests = new ArrayList<String>();
+        ResearchUploadQueue rq = new ResearchUploadQueue(new InMemoryResearchUploadStore(),
+                new ResearchUploadQueue.Clock() {
+                    @Override public long nowElapsedMs() { return clock.nanos / 1_000_000L; }
+                    @Override public Long nowTrustedEpochMs() { return 1_795_327_230_000L; }
+                });
+        ResearchUploader uploader = new ResearchUploader(rq, new ResearchApi() {
+            @Override public ResearchResult send(ResearchUpload e, String sender) {
+                labRequests.add(e.getMeasurementId() + " " + sender);
+                return ResearchResult.stored("42");
+            }
+        }, "sender-1", new java.util.concurrent.Executor() {
+            @Override public void execute(Runnable r) { r.run(); }
+        });
+        controller.setResearchUploader(uploader);
+        startAndActivate();
+        for (int t = 15; t <= 60; t += 15) {
+            clock.advanceMs(15_000);
+            controller.onLocation(fix(35));
+            if (t == 30) {
+                controller.onAdvertisement(ad());
+                controller.onAdvertisement(ad()); // 같은 측정의 반복 광고
+            }
+            controller.tick();
+        }
+        assertEquals("반복 광고는 한 번만 보낸다", 1, labRequests.size());
+        assertTrue(labRequests.get(0), labRequests.get(0).endsWith("@1795327229 sender-1"));
+        ResearchUpload stored = rq.all().get(0);
+        assertEquals(ResearchUpload.State.SUCCEEDED, stored.getState());
+        assertEquals("s1", stored.getSessionId());
+
+        server.submit.add(ApiResult.success(202, view("COMPLETION_PENDING")));
+        clock.advanceMs(15_000);
+        controller.tick();
+        clock.advanceMs(FieldSessionEngine.BLE_CALLBACK_SETTLE_MS);
+        controller.tick();
+        assertEquals(1, server.submitCalls.size());
+        String json = server.submitCalls.get(0);
+        assertTrue(json, json.contains("\"researchUploads\":[{\"clientUploadId\":\"" + stored.getClientUploadId() + "\""));
+        assertTrue(json, json.contains("\"status\":\"SUCCEEDED\""));
+        assertTrue(json, json.contains("\"recordId\":\"42\""));
+    }
+
+    @Test
+    public void researchOff_evidenceHasEmptyResearchUploads() {
+        startAndActivate();
+        for (int t = 15; t <= 60; t += 15) {
+            clock.advanceMs(15_000);
+            controller.onLocation(fix(35));
+            if (t == 30) controller.onAdvertisement(ad());
+            controller.tick();
+        }
+        server.submit.add(ApiResult.success(202, view("COMPLETION_PENDING")));
+        clock.advanceMs(15_000);
+        controller.tick();
+        clock.advanceMs(FieldSessionEngine.BLE_CALLBACK_SETTLE_MS);
+        controller.tick();
+        assertTrue(server.submitCalls.get(0), server.submitCalls.get(0).contains("\"researchUploads\":[]"));
     }
 
     // ---------------------------------------------------------------- 처리 중 자동 조회

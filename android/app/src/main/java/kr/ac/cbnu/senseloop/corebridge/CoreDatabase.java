@@ -17,10 +17,12 @@ import android.database.sqlite.SQLiteOpenHelper;
  */
 public final class CoreDatabase extends SQLiteOpenHelper {
     static final String NAME = "senseloop_core.db";
-    static final int VERSION = 1;
+    /** 1: 관측 큐·완료 근거. 2: Research 업로드 큐 추가 */
+    static final int VERSION = 2;
 
     static final String OBSERVATIONS = "observation_queue";
     static final String COMPLETIONS = "completion_evidence";
+    static final String RESEARCH = "research_upload";
 
     private static CoreDatabase instance;
 
@@ -56,10 +58,33 @@ public final class CoreDatabase extends SQLiteOpenHelper {
                 + "sealed_json TEXT NOT NULL,"
                 + "submission_json TEXT,"
                 + "evidence_persisted_offset_ms INTEGER)");
+        createResearch(db);
     }
 
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        // 버전 1뿐이다. 버전을 올리면 기존 행을 보존하는 ALTER/복사를 여기에 넣는다.
+        // 기존 테이블의 행은 그대로 두고, 없는 테이블만 만든다.
+        if (oldVersion < 2) createResearch(db);
+    }
+
+    private static void createResearch(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE " + RESEARCH + " ("
+                + "measurement_id TEXT PRIMARY KEY NOT NULL,"
+                + "client_upload_id TEXT NOT NULL,"
+                + "seq INTEGER NOT NULL,"
+                + "session_id TEXT,"
+                + "sensor TEXT NOT NULL,"
+                + "mac TEXT NOT NULL,"
+                + "temp TEXT NOT NULL,"
+                + "co2 INTEGER NOT NULL,"
+                + "time_unix INTEGER NOT NULL,"
+                + "rssi INTEGER,"
+                + "measured_at_epoch_ms INTEGER NOT NULL,"
+                + "state TEXT NOT NULL,"
+                + "failed_attempts INTEGER NOT NULL,"
+                + "status_revision INTEGER NOT NULL,"
+                + "status_at_epoch_ms INTEGER,"
+                + "record_id TEXT,"
+                + "error_detail TEXT)");
     }
 }
