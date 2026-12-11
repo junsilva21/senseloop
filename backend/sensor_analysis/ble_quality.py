@@ -8,6 +8,7 @@ timestamp-invalid packet can warn, but cannot contribute independent samples.
 from dataclasses import dataclass
 from decimal import Decimal
 
+from known_sensor_issues import apply_registered_temperature_rule
 from sensor_analysis.ble_timestamp import aware_timestamp, measurement_time_evidence, service_data
 from sensor_analysis.history import Field, HistoryRow, SENSORS, check_value, history_row_fingerprint
 from sensor_analysis.quality import QualityReport, evaluate_measurement_quality
@@ -16,7 +17,7 @@ BLE_INPUT_RULE_VERSION = "field-ble-input-2026-11-24"
 KNOWN_ZERO_BLE = {"opensrc3": "sensor 31", "opensrc4": "sensor 32"}
 
 
-def assess_ble_quality(event, binding, session_id):
+def assess_ble_quality(event, binding, session_id, *, temperature_rules=None):
     """Decode fields from original bytes, not untrusted extra numeric claims.
 
     Unparsed/malformed packets retain advertising evidence elsewhere, but do
@@ -70,8 +71,9 @@ def assess_ble_quality(event, binding, session_id):
            "observedAt": observed.isoformat(),
            "measuredAt": event.get("measuredAt") if isinstance(event.get("measuredAt"), str) else None,
            "serviceData": raw_bytes.hex()}
-    return HistoryRow(raw, sensor, "ble", measured, observed, errors,
-                      temperature, gas_field, kind, BLE_INPUT_RULE_VERSION)
+    row = HistoryRow(raw, sensor, "ble", measured, observed, errors,
+                     temperature, gas_field, kind, BLE_INPUT_RULE_VERSION)
+    return apply_registered_temperature_rule(row, temperature_rules) if temperature_rules else row
 
 
 @dataclass(frozen=True)

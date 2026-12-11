@@ -1,19 +1,17 @@
 """FR-19: audited, explicitly scoped known-problem register.
 
-This is a server-internal evidence register, not a dynamically editable
-preprocessing rule or mission Gate. A register/resolve action does not change
-stored measurements, quality checkpoints, game rules, or builtin exclusions.
+Registration is auditable. Explicit TEMP/KNOWN_ZERO scopes apply to
+new assessments while open.
 """
 import argparse
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
 import sqlite3
 
-from direct_temperature_dataset import DATASET_RULE_VERSION
-from sensor_analysis.ble_quality import BLE_INPUT_RULE_VERSION, KNOWN_ZERO_BLE
 from sensor_analysis.history import KNOWN_ZERO_HISTORY_PATHS, OPENSRC, RULE_VERSION, canonical_sensor
 
 REGISTER_VERSION = "known-sensor-issues-1"
@@ -92,7 +90,8 @@ def _export(record, at=None):
             result[field] = None
     result.update(status="RESOLVED" if result["resolved_at"] is not None else "OPEN",
                   scope_status="UNCONFIRMED" if result["mode"] == "unconfirmed" else "DECLARED",
-                  effect="REGISTER_ONLY", source="REGISTERED")
+                  effect=_effect(result["mode"], result["metric"], result["issue_code"]),
+                  source="REGISTERED")
     return result
 
 
@@ -161,8 +160,54 @@ def _exists(db):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)).fetchone() is not None
 
 
+def _effect(mode, metric, code):
+    if mode in ("direct", "mobile", "ble") and metric == "TEMP" and code == "KNOWN_ZERO":
+        return "TEMPERATURE_ZERO_EXCLUSION"
+    return "REGISTER_ONLY"
+
+
+def read_registered_temperature_rules(db, *modes):
+    """Snapshot the effective intervals for the selected collection paths."""
+    rules = {}
+    if _exists(db):
+        marks = ",".join("?" for _ in modes)
+        for sensor, mode, start, end in db.execute(f"""SELECT sensor_id,mode,registered_at,resolved_at
+            FROM known_sensor_issues WHERE mode IN ({marks}) AND metric='TEMP' AND issue_code='KNOWN_ZERO'""", modes):
+            rules.setdefault((sensor, mode), []).append((start, end))
+    return rules
+
+
+def apply_registered_temperature_rule(row, rules):
+    if row.temperature.error is None and row.temperature.value == 0:
+        intervals = rules.get((row.sensor, row.mode), ())
+        if intervals:
+            at = _stamp(row.evaluated_at)
+            if any(start <= at and (end is None or at < end) for start, end in intervals):
+                return replace(row, temperature=replace(row.temperature, error="KNOWN_ZERO"))
+    return row
+
+
+def active_issue_scopes(db, *, as_of):
+    """Return the active settings, omitting actor and free-text evidence."""
+    scopes = {}
+    if _exists(db):
+        at = _stamp(as_of)
+        for issue, sensor, mode, metric, code, version in db.execute("""SELECT
+            issue_id,sensor_id,mode,metric,issue_code,registration_rule_version
+            FROM known_sensor_issues WHERE registered_at<=? AND (resolved_at IS NULL OR resolved_at>?)
+            ORDER BY issue_id""", (at, at)):
+            scopes.setdefault(sensor, []).append({
+                "issue_id": issue, "mode": mode, "metric": metric, "issue_code": code,
+                "rule_version": version, "effect": _effect(mode, metric, code),
+            })
+    return scopes
+
+
 def builtin_issue_references():
     """Describe active code-level filters, not fabricated registration events."""
+    from direct_temperature_dataset import DATASET_RULE_VERSION
+    from sensor_analysis.ble_quality import BLE_INPUT_RULE_VERSION, KNOWN_ZERO_BLE
+
     def item(sensor, mode, application, version, **extra):
         return {"sensor_id": sensor, "mode": mode, "metric": "TEMP",
                 "issue_code": "KNOWN_ZERO", "condition": "VALUE_EQUALS_ZERO",
@@ -211,7 +256,10 @@ def read_known_issues(db, *, as_of, sensor_id=None, mode=None, metric=None, acti
                 registered.append(_export(dict(zip(COLUMNS, row)), at))
         return {"version": REGISTER_VERSION, "as_of": at,
                 "registry_status": "AVAILABLE" if initialized else "NOT_INITIALIZED",
-                "runtime_policy_changed": False, "builtin_policy_references": [
+                "runtime_policy_changed": any(
+                    item["status"] == "OPEN" and item["effect"] == "TEMPERATURE_ZERO_EXCLUSION"
+                    for item in registered
+                ), "builtin_policy_references": [
                     item for item in builtin_issue_references() if matches(item)],
                 "registered_issues": registered}
     finally:

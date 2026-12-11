@@ -14,6 +14,7 @@ from direct_status import DirectReason, DirectStatus, evaluate_direct
 from history_database import HistoryDatabase, connect_history_database
 from history_client import HistoryClient, HistoryRetryLater
 from history_sync import sync_next_page
+from known_sensor_issues import apply_registered_temperature_rule, read_registered_temperature_rules
 from measurement_quality_store import (
     initialize_quality_path, prepare_quality_storage, store_completed_quality_window,
 )
@@ -78,7 +79,7 @@ def prepare_storage(db):
     """)
 
 
-def first_assessment(db, row, window_key, page_number, row_index, evaluated_at):
+def first_assessment(db, row, window_key, page_number, row_index, evaluated_at, *, temperature_rules=None):
     """Retain the decision made when identical raw data was first ingested."""
     fingerprint = history_row_fingerprint(row)
     saved = db.execute(
@@ -90,6 +91,8 @@ def first_assessment(db, row, window_key, page_number, row_index, evaluated_at):
         return saved
 
     checked = assess_history(row, evaluated_at)
+    if temperature_rules:
+        checked = apply_registered_temperature_rule(checked, temperature_rules)
     measured_at = checked.measured_at.isoformat() if checked.measured_at is not None else None
     errors = json.dumps(checked.input_errors, ensure_ascii=False)
     db.execute(
@@ -215,6 +218,7 @@ def collect_direct_window(
     def store_assessments(db, page_number, rows):
         require_policy(db)
         evaluated_at = utc(clock())
+        temperature_rules = read_registered_temperature_rules(db, "direct", "mobile")
         (latest,) = db.execute(
             "SELECT last_direct_at FROM direct_history_windows WHERE window_key = ?",
             (window_key,),
@@ -223,6 +227,7 @@ def collect_direct_window(
         for row_index, row in enumerate(rows):
             row_sensor, mode, stamp, errors = first_assessment(
                 db, row, window_key, page_number, row_index, evaluated_at,
+                temperature_rules=temperature_rules,
             )
             if row_sensor != sensor_id or mode != "direct" or not stamp or json.loads(errors):
                 continue

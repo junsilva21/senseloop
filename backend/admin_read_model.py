@@ -13,6 +13,7 @@ from analysis_policy import SETTINGS
 from analysis_snapshot import configured_max_sync_lag, evaluate_sensor, read_analysis_inputs
 from sensor_analysis.ble_quality import assess_ble_quality
 from history_database import connect_history_database
+from known_sensor_issues import active_issue_scopes, read_registered_temperature_rules
 from map_read_model import sensor_map_status
 from sensor_analysis.history import SENSORS, history_row_fingerprint
 from sensor_analysis.ble_timestamp import aware_timestamp
@@ -43,16 +44,17 @@ class AnalysisView:
     reasons: list[dict]
     high_reasons: set[str]
     field_recheck_codes: set[str]
+    known_issues: tuple[dict, ...] = ()
 
 
 def analysis_views(db, stamp, sensors):
     direct, fields, quality = read_analysis_inputs(
         db, as_of=stamp, sensors=sensors, max_sync_lag=configured_max_sync_lag(),
     )
-    return views_from_inputs(direct, fields, quality)
+    return views_from_inputs(direct, fields, quality, known_issues=active_issue_scopes(db, as_of=stamp))
 
 
-def views_from_inputs(direct, fields, quality):
+def views_from_inputs(direct, fields, quality, *, known_issues=None):
     views = {}
     for sensor, snapshot in direct.items():
         field = fields[sensor]
@@ -98,7 +100,9 @@ def views_from_inputs(direct, fields, quality):
                 refs=refs,
                 mode=scope.mode, metric=scope.metric,
             ))
-        views[sensor] = AnalysisView(snapshot, field, assessment.state, assessment.need, missing, reasons, high, recheck)
+        settings = tuple(known_issues.get(sensor, ())) if known_issues else ()
+        views[sensor] = AnalysisView(snapshot, field, assessment.state, assessment.need, missing, reasons, high, recheck,
+                                     settings)
     return views
 
 
@@ -151,6 +155,7 @@ def sensor_summary(db, sensor, stamp, view, location, map_snapshot=None):
         "sensorId": sensor, "locationName": location.locationName if location else None,
         "latitude": location.latitude if location else None, "longitude": location.longitude if location else None,
         "sensorState": view.state,
+        "knownIssues": list(view.known_issues),
         "activeReasons": [{key: item[key] for key in ("code", "sinceAt", "lastCheckedAt")}
                           for item in view.reasons],
         "needLevel": view.need, "needUnavailableReason": "; ".join(view.missing) if view.need is None else None,
@@ -331,11 +336,13 @@ def verification_detail(db, row, key, include_evidence):
     } if has_table(db, "observation_audit") else {}
     events = []
     accepted_ids = set()
+    temperature_rules = read_registered_temperature_rules(db, "ble") if observations else {}
     for event_id, payload, qualification, reason in observations:
         event = json.loads(payload)
         if reason is None:
             accepted_ids.add(event_id)
-        assessed = assess_ble_quality(event, snapshot.get("sensorBinding"), row["session_id"]) if (
+        assessed = assess_ble_quality(event, snapshot.get("sensorBinding"), row["session_id"],
+                                      temperature_rules=temperature_rules) if (
             qualification == "ACTIVE_QUALIFIED" and reason is None
         ) else None
         measurement_id, validity = None, None

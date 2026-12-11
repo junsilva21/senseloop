@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from direct_history_pipeline import utc
+from known_sensor_issues import active_issue_scopes
 from measurement_quality_store import StoredQuality, read_quality_checkpoints
 from sensor_analysis.history import SENSORS
 from sensor_analysis.quality import QualityReason, QualityScope
@@ -68,7 +69,7 @@ def sensor_quality_reasons(checkpoints, sensor):
 
 
 def quality_missing_details(checkpoints, sensor):
-    missing = [MissingInput("KNOWN_PROBLEM_SETTINGS_NOT_INTEGRATED", "알려진 문제 운영 설정 미연동")]
+    missing = []
     for mode in MODES:
         name = mode_label(mode)
         stored = checkpoints.get((sensor, mode))
@@ -177,7 +178,7 @@ def active_reasons(direct: DirectSnapshot, field: FieldEvidence, assessment: Sen
     return reasons
 
 
-def export_sensor(sensor, direct, field, quality, assessment):
+def export_sensor(sensor, direct, field, quality, assessment, *, known_issues=()):
     reasons = active_reasons(direct, field, assessment)
     sources = {}
     for mode in MODES:
@@ -197,6 +198,7 @@ def export_sensor(sensor, direct, field, quality, assessment):
         "insufficient_data": bool(assessment.missing),
         "missing_inputs": [item.export() for item in assessment.missing],
         "active_reasons": reasons,
+        "known_issues": list(known_issues),
         "direct": {
             "latest_available": direct.latest_available,
             "last_measured_at": iso(direct.last_direct_at),
@@ -241,6 +243,7 @@ def read_analysis_snapshot(db: sqlite3.Connection, *, sensors=SENSORS,
         db.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
         now = utc(clock())
         direct, fields, quality = read_analysis_inputs(db, as_of=now, sensors=sensors, max_sync_lag=lag)
+        known_issues = active_issue_scopes(db, as_of=now)
         return {
             "contract_version": CONTRACT_VERSION,
             "analysis_rule_version": ANALYSIS_RULE_VERSION,
@@ -249,7 +252,8 @@ def read_analysis_snapshot(db: sqlite3.Connection, *, sensors=SENSORS,
             "direct_max_sync_lag_seconds": lag.total_seconds() if lag is not None else None,
             "sensors": {
                 sensor: export_sensor(sensor, status, fields[sensor], quality,
-                                      evaluate_sensor(sensor, status, fields[sensor], quality))
+                                      evaluate_sensor(sensor, status, fields[sensor], quality),
+                                      known_issues=known_issues.get(sensor, ()))
                 for sensor, status in direct.items()
             },
         }

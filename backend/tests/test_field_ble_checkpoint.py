@@ -14,6 +14,7 @@ from admin_sensor_view import create_admin_router
 from field_ble_quality_store import (
     BleCheckpointIncompatible, read_field_ble_checkpoint, refresh_field_ble_checkpoints,
 )
+from known_sensor_issues import register_known_issue, resolve_known_issue
 from sensor_read_model import read_field_evidence
 from test_field_ble_quality import (
     NOW, SENSOR, TEMP, CO2, PERSISTENT, at, binding, event, reasons,
@@ -84,6 +85,29 @@ class FieldBleCheckpointTest(unittest.TestCase):
             "SELECT ordinal FROM field_ble_transitions WHERE sensor=?", (SENSOR,))))
         for key, value in stored.ble_quality.references.items():
             self.assertEqual(raw.ble_quality.references[key], value)
+
+    def test_registered_zero_excludes_ble_temperature_in_replay_and_checkpoint(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            register_known_issue(db, issue_id="zero-temp", sensor_id=SENSOR, mode="ble", metric="TEMP",
+                                 issue_code="KNOWN_ZERO", evidence="Fixture", actor="admin", at=at(1),
+                                 rule_version="fixture-rule")
+            resolve_known_issue(db, issue_id="zero-temp", evidence="Fixture repair", actor="admin",
+                                at=at(2), rule_version="fixture-rule")
+        for minute in (0, 1, 2):
+            self.store(event(f"zero-{minute}", minute, temp=0))
+        raw = self.field(1)
+        temp = raw.ble_quality.report.snapshots[TEMP]
+        self.assertIn("KNOWN_ZERO", temp.latest[-1].errors)
+        self.assertTrue(raw.ble_quality.report.snapshots[CO2].latest[-1].valid)
+        self.assertEqual(at(1), raw.last_ble_observed_at)
+        self.assertIsNone(raw.ble_reason)
+        self.refresh(1)
+        self.assertEqual(raw.ble_quality.report.snapshots, self.field(1).ble_quality.report.snapshots)
+        self.refresh(2)
+        rows = self.rows("""SELECT event_id,json_extract(assessment_json,'$.temperature.error')
+                           FROM field_ble_inputs ORDER BY event_id""")
+        self.assertEqual([("zero-0",None),("zero-1","KNOWN_ZERO"),("zero-2",None)],rows)
 
     def test_clean_cycle_does_not_replay_or_duplicate_history(self):
         self.seed_error()

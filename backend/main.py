@@ -26,6 +26,7 @@ from analysis_requests import enqueue_analysis_recheck
 from admin_auth import AdminError
 from admin_api import create_admin_api
 from admin_read_model import HOUR_MS, analysis_views
+from known_sensor_issues import read_registered_temperature_rules
 from map_read_model import cached_coordinates
 from research_map import read_map_snapshot
 from sensor_operations import (
@@ -1164,6 +1165,7 @@ def completion_error(db, row, body, received, settings):
 
 def completion_measurements(db, row, body, snapshot):
     included_ids = set(body.observedEventIds)
+    temperature_rules = read_registered_temperature_rules(db, "ble")
     observations = db.execute(
         """SELECT event_id, payload FROM observations
            WHERE session_id=? AND qualification='ACTIVE_QUALIFIED' AND reason IS NULL""",
@@ -1175,7 +1177,8 @@ def completion_measurements(db, row, body, snapshot):
         event = json.loads(observation["payload"])
         if event["offsetMs"] > body.conditionMetOffsetMs:
             continue
-        assessed = assess_ble_quality(event, snapshot["sensorBinding"], row["session_id"])
+        assessed = assess_ble_quality(event, snapshot["sensorBinding"], row["session_id"],
+                                      temperature_rules=temperature_rules)
         if assessed is not None:
             yield event["offsetMs"], event["eventId"], assessed
 

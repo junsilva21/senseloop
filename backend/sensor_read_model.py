@@ -14,6 +14,7 @@ from direct_status import DirectReason
 from field_ble_quality_store import (
     BleCheckpointIncompatible, observation_rows, read_field_ble_checkpoint,
 )
+from known_sensor_issues import read_registered_temperature_rules
 from sensor_analysis.history import SENSORS, canonical_sensor
 from sensor_analysis.ble_timestamp import (
     BleMeasurementTime, aware_timestamp, latest_evidence, measurement_time_evidence,
@@ -270,6 +271,7 @@ def read_field_evidence(
                     negatives[evidence.sensor_id].append(evidence)
 
             if checkpoint is None:
+                temperature_rules = read_registered_temperature_rules(db, "ble")
                 for sensor, session, payload, binding in observation_rows(db, ids):
                     event = json.loads(payload)
                     observed_at = aware_timestamp(event.get("observedAt"))
@@ -282,7 +284,7 @@ def read_field_evidence(
                     # invalid timestamp or packet never cancels actual observation.
                     bound = json.loads(binding) if binding is not None else None
                     evidence = measurement_time_evidence(event, bound, session)
-                    assessed = assess_ble_quality(event, bound, session)
+                    assessed = assess_ble_quality(event, bound, session, temperature_rules=temperature_rules)
                     if assessed is not None:
                         ble_quality_rows[sensor].append(assessed)
                     if evidence is not None:

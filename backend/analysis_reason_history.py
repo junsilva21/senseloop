@@ -15,6 +15,7 @@ from analysis_snapshot import (
 from direct_history_pipeline import saved_result, utc
 from sensor_read_model import ANALYSIS_RULE_VERSION, has_table, managed_sensors
 from field_ble_quality_store import observation_rows
+from known_sensor_issues import active_issue_scopes
 from measurement_quality_store import _evidence_list
 from sensor_analysis.history import SENSORS, RULE_VERSION as INPUT_VERSION
 from sensor_analysis.ble_quality import BLE_INPUT_RULE_VERSION
@@ -467,8 +468,10 @@ def record_reason_history(db, *, as_of, sensors=SENSORS, max_sync_lag=_CONFIGURE
     now = iso(as_of)
     config = _config(lag)
     direct, fields, quality = read_analysis_inputs(db, as_of=as_of, sensors=ids, max_sync_lag=lag)
+    known_issues = active_issue_scopes(db, as_of=as_of)
     rows = {s: export_sensor(s, direct[s], fields[s], quality,
-                            evaluate_sensor(s, direct[s], fields[s], quality)) for s in ids}
+                            evaluate_sensor(s, direct[s], fields[s], quality),
+                            known_issues=known_issues.get(s, ())) for s in ids}
     if expected_snapshot is not None and rows != expected_snapshot["sensors"]:
         raise ReasonHistorySnapshotChanged("Analysis source changed before history publication; retry evaluation.")
     _prepare(db)

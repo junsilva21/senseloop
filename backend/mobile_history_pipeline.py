@@ -14,6 +14,7 @@ from direct_history_pipeline import KST, first_assessment, prepare_storage, utc
 from history_database import HistoryDatabase, connect_history_database
 from history_client import HistoryClient, HistoryRetryLater
 from history_sync import sync_next_page
+from known_sensor_issues import read_registered_temperature_rules
 from measurement_quality_store import (
     initialize_quality_path, prepare_quality_storage, store_completed_quality_window,
 )
@@ -97,6 +98,7 @@ def collect_mobile_window(
     def store_assessments(db, page_number, rows):
         require_policy(db)
         evaluated_at = utc(clock())
+        temperature_rules = read_registered_temperature_rules(db, "direct", "mobile")
         (stamp,) = db.execute(
             "SELECT last_mobile_at FROM mobile_history_windows WHERE window_key=?", (key,),
         ).fetchone()
@@ -104,6 +106,7 @@ def collect_mobile_window(
         for index, row in enumerate(rows):
             row_sensor, mode, measured, errors = first_assessment(
                 db, row, key, page_number, index, evaluated_at,
+                temperature_rules=temperature_rules,
             )
             if row_sensor != sensor_id or mode != "mobile" or not measured or json.loads(errors):
                 continue
