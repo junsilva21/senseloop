@@ -7,15 +7,24 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from pathlib import Path
 
 from direct_history_pipeline import KST, utc
-from sensor_analysis.history import SENSORS, history_row_fingerprint
+from sensor_analysis.history import SENSORS, canonical_sensor, history_row_fingerprint
 from sensor_read_model import has_table, managed_sensors
 
-DATASET_RULE_VERSION = "direct-temperature-input-2026-11-24"
+DATASET_RULE_VERSION = "direct-temperature-input-2026-12-11"
+
+# The two stored history input versions differ in timestamp normalization,
+# not in the admitted temperature range or read-failure sentinel. Keep the
+# validation keyed by the *stored* version, so a future producer version
+# cannot silently certify its values against an older policy.
+_TEMPERATURE_RULES = {
+    "history-input-2026-11-24": (Decimal("-40"), Decimal("85"), Decimal("-50")),
+    "history-input-2026-12-10": (Decimal("-40"), Decimal("85"), Decimal("-50")),
+}
 
 
 @dataclass(frozen=True)
@@ -64,6 +73,122 @@ def uncovered_ranges(start, end, completed):
         yield covered_until, end
 
 
+def _assessed_temperature(row, cutoff):
+    """Return a stored valid candidate, or None for an intentionally excluded row.
+
+    Invalid/missing *assessment structure* is not the same as an assessment
+    recording an invalid measurement. Never reclassify the raw measurement here.
+    """
+    sensor, mode, stamp, assessed, version, errors_json, temperature_json = row
+    if utc(datetime.fromisoformat(assessed)) > cutoff:
+        raise ValueError("Assessment not available at the requested cutoff.")
+    errors = json.loads(errors_json)
+    temperature = json.loads(temperature_json)
+    if (not isinstance(version, str) or not version.strip()
+            or not isinstance(errors, list) or any(not isinstance(e, str) for e in errors)
+            or not isinstance(temperature, dict) or "value" not in temperature or "error" not in temperature
+            or not (temperature["error"] is None or isinstance(temperature["error"], str))):
+        raise ValueError("Invalid stored assessment.")
+    if errors:
+        return None
+    # Structurally valid assessments with input_errors=[] have a usable identity
+    # and timestamp, even when the temperature field itself was rejected.
+    if canonical_sensor(sensor) != sensor or sensor is None or mode not in ("direct", "mobile"):
+        raise ValueError("Missing assessed identity.")
+    measured = utc(datetime.fromisoformat(stamp))
+    if temperature["error"] is not None:
+        return None
+    value = temperature["value"]
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+        raise ValueError("Missing assessed temperature.")
+    temp = Decimal(str(value))
+    if not temp.is_finite():
+        raise ValueError("Non-finite assessed temperature.")
+    # A missing error marker is not proof of validity: check whether this
+    # value could have been accepted by its documented assessment version.
+    # This is an integrity check only; never repair/re-assess stored fields.
+    limits = _TEMPERATURE_RULES.get(version)
+    if limits is None:
+        raise ValueError("Unknown stored temperature validation rule.")
+    minimum, maximum, read_failure = limits
+    if temp == read_failure or not minimum <= temp <= maximum:
+        raise ValueError("Stored temperature contradicts its valid assessment.")
+    if mode == "mobile" and sensor in {"sensor 31", "sensor 32"} and temp == 0:
+        raise ValueError("Known zero contradicts its valid mobile assessment.")
+    if mode != "direct" or (sensor in {"sensor 31", "sensor 32"} and temp == 0):
+        return None
+    return sensor, measured, temp, version
+
+
+def _scan_window(db, key, *, sensor, left, right, cutoff, has_pages,
+                 has_assessments, grouped):
+    """Inspect every stored page and its assessment links once, without writes.
+
+    Keep confirmed partial measurements for diagnostics; only a complete,
+    coherent cursor chain with an available assessment for each raw row may
+    contribute to coverage. Repeated raw fingerprints can reference their
+    original assessment from another window.
+    """
+    if not has_pages:
+        return ("HISTORY_PAGES_UNAVAILABLE",)
+    chain_ok = True
+    assessments_ok = True
+    cursors = set()
+    count = 0
+    final_seen = False
+    for number, payload, cursor in db.execute(
+        """SELECT page_number,rows_json,next_cursor FROM history_sync_pages
+           WHERE window_key=? ORDER BY page_number""", (key,),
+    ):
+        count += 1
+        if number != count or final_seen:
+            chain_ok = False
+        if cursor is None:
+            final_seen = True
+        elif not isinstance(cursor, str) or not cursor.strip() or cursor in cursors:
+            chain_ok = False
+        else:
+            cursors.add(cursor)
+        try:
+            rows = json.loads(payload)
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise ValueError("Expected a JSON object array.")
+            refs = sorted({history_row_fingerprint(row) for row in rows})
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            chain_ok = False
+            continue
+        if refs and not has_assessments:
+            assessments_ok = False
+            continue
+        for offset in range(0, len(refs), 400):
+            chunk = refs[offset:offset+400]
+            marks = ",".join("?" for _ in chunk)
+            found = set()
+            for ref, *assessment in db.execute(
+                f"""SELECT fingerprint,sensor,mode,measured_at,evaluated_at,
+                           rule_version,input_errors,temperature
+                    FROM direct_history_assessments WHERE fingerprint IN ({marks})""", chunk,
+            ):
+                found.add(ref)
+                try:
+                    candidate = _assessed_temperature(assessment, cutoff)
+                except (InvalidOperation, ValueError, TypeError, OverflowError, RecursionError):
+                    assessments_ok = False
+                    continue
+                if candidate is not None:
+                    owner, stamp, temp, version = candidate
+                    if owner == sensor and left <= stamp < right:
+                        grouped[(sensor, stamp)][ref] = (temp, version)
+            if found != set(chunk):
+                assessments_ok = False
+    problems = []
+    if not count or not final_seen or not chain_ok:
+        problems.append("HISTORY_PAGES_UNAVAILABLE")
+    if not assessments_ok:
+        problems.append("HISTORY_ASSESSMENTS_UNAVAILABLE")
+    return tuple(problems)
+
+
 def read_temperature_dataset(
     db: sqlite3.Connection,
     day: date,
@@ -71,7 +196,18 @@ def read_temperature_dataset(
     evaluated_at: datetime,
     sensors=SENSORS,
 ) -> TemperatureDataset:
-    """Read existing coverage and preprocessed records in a consistent DB snapshot."""
+    """Read coverage, raw pages and assessments from one SQLite snapshot."""
+    owns = not db.in_transaction
+    if owns:
+        db.execute("BEGIN")
+    try:
+        return _read_temperature_dataset(db, day, evaluated_at=evaluated_at, sensors=sensors)
+    finally:
+        if owns:
+            db.rollback()
+
+
+def _read_temperature_dataset(db, day, *, evaluated_at, sensors):
     ids = managed_sensors(sensors)
     evaluated_at = utc(evaluated_at)
     start = datetime.combine(day, time.min, KST)
@@ -81,10 +217,12 @@ def read_temperature_dataset(
     first, last = utc(start), utc(end)
     coverage = defaultdict(list)
     unfinished = defaultdict(list)
-    eligible_windows = {}
+    damaged = defaultdict(list)
+    grouped = defaultdict(dict)
     checked_times = []
     failures = {}
     has_pages = has_table(db, "history_sync_pages")
+    has_assessments = has_table(db, "direct_history_assessments")
     if has_table(db, "direct_history_failures"):
         failures = {
             key: error for key, error in db.execute(
@@ -103,67 +241,45 @@ def read_temperature_dataset(
                 continue
             left = max(first, datetime.fromisoformat(start_at))
             right = min(last, datetime.fromisoformat(end_at))
-            if checked_at is not None and datetime.fromisoformat(checked_at) > evaluated_at:
+            checked = utc(datetime.fromisoformat(checked_at)) if checked_at is not None else None
+            if checked is not None and checked > evaluated_at:
                 continue
-            eligible_windows[key] = (sensor, left, right)
-            if checked_at is None:
+            problems = _scan_window(
+                db, key, sensor=sensor, left=left, right=right,
+                cutoff=checked if checked is not None else evaluated_at,
+                has_pages=has_pages, has_assessments=has_assessments, grouped=grouped,
+            )
+            if checked is None:
                 unfinished[sensor].append((left, right, failures.get(key, "HISTORY_INCOMPLETE")))
+            elif problems:
+                # A second completed request covering the same time does not
+                # prove that missing raw rows/assessments in this one were
+                # identical. Preserve the integrity failure even on overlap.
+                damaged[sensor].extend((left, right, reason) for reason in problems)
             else:
-                pages = db.execute(
-                    """SELECT COUNT(*), MAX(page_number),
-                              MAX(CASE WHEN next_cursor IS NULL THEN page_number END)
-                       FROM history_sync_pages WHERE window_key=?""",
-                    (key,),
-                ).fetchone() if has_pages else (0, None, None)
-                if pages[0] != pages[1] or pages[1] != pages[2]:
-                    unfinished[sensor].append((left, right, "HISTORY_PAGES_UNAVAILABLE"))
-                else:
-                    coverage[sensor].append((left, right))
-                    checked_times.append(datetime.fromisoformat(checked_at))
+                coverage[sensor].append((left, right))
+                checked_times.append(checked)
 
     issues = []
     for sensor in ids:
-        for left, right in uncovered_ranges(first, last, coverage[sensor]):
-            # Split at partially queried boundaries so each missing segment has its own reason.
-            segments = [
-                (max(left, a), min(right, b), reason)
-                for a, b, reason in unfinished[sensor] if left < b and a < right
-            ]
-            points = sorted({left, right, *(t for a, b, _ in segments for t in (a, b))})
-            for a, b in zip(points, points[1:]):
-                reasons = sorted({reason for x, y, reason in segments if x <= a and b <= y})
+        gaps = list(uncovered_ranges(first, last, coverage[sensor]))
+        broken = damaged[sensor]
+        # Normal partial requests may be superseded by a completed overlapping
+        # request, but damaged *completed* evidence is always reported.
+        points = sorted({t for a, b in gaps for t in (a, b)}
+                        | {t for a, b, _ in broken for t in (a, b)}
+                        | {t for a, b, _ in unfinished[sensor] for t in (a, b)})
+        for a, b in zip(points, points[1:]):
+            uncovered = any(x <= a and b <= y for x, y in gaps)
+            reasons = {reason for x, y, reason in broken if x <= a and b <= y}
+            if uncovered:
+                reasons.update(reason for x, y, reason in unfinished[sensor] if x <= a and b <= y)
+                if not reasons:
+                    reasons.add("HISTORY_NOT_CHECKED")
+            if reasons:
                 issues.append(IncompleteRange(
-                    sensor, a.astimezone(KST), b.astimezone(KST),
-                    ",".join(reasons) if reasons else "HISTORY_NOT_CHECKED",
+                    sensor, a.astimezone(KST), b.astimezone(KST), ",".join(sorted(reasons)),
                 ))
-
-    grouped = defaultdict(dict)
-    if eligible_windows and has_pages and has_table(db, "direct_history_assessments"):
-        candidates = {}
-        for ref, sensor, stamp, value, version in db.execute(
-            """SELECT fingerprint, sensor, measured_at, json_extract(temperature, '$.value'), rule_version
-               FROM direct_history_assessments
-               WHERE mode='direct' AND input_errors='[]'
-                 AND json_extract(temperature, '$.error') IS NULL
-                 AND measured_at>=? AND measured_at<? AND evaluated_at<=?""",
-            (first.isoformat(), last.isoformat(), evaluated_at.isoformat()),
-        ):
-            temp = Decimal(value)
-            if sensor in ids and not (sensor in {"sensor 31", "sensor 32"} and temp == 0):
-                candidates[ref] = (sensor, datetime.fromisoformat(stamp), temp, version)
-
-        # Link every sample to a page returned for its own sensor and covered time range.
-        for window, (sensor, left, right) in eligible_windows.items():
-            for (payload,) in db.execute(
-                "SELECT rows_json FROM history_sync_pages WHERE window_key=?", (window,),
-            ):
-                for row in json.loads(payload):
-                    ref = history_row_fingerprint(row)
-                    candidate = candidates.get(ref)
-                    if candidate is not None:
-                        source_sensor, stamp, temp, version = candidate
-                        if source_sensor == sensor and left <= stamp < right:
-                            grouped[(sensor, stamp)][ref] = (temp, version)
 
     records = []
     conflicts = 0
