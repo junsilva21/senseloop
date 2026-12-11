@@ -31,7 +31,6 @@ def evidence_checks(body, gps_at, deadline, settings):
     if fix:
         checks.update(
             sampledOffsetMs=fix["sampledOffsetMs"] <= offset,
-            sampledAt=not fix.get("sampledAt") or t(fix["sampledAt"]) <= occurred,
             age=fix["fixAgeMs"] + offset - fix["sampledOffsetMs"] <= settings["maxFixAgeMs"],
             accuracy=fix["accuracyMeters"] <= settings["startAccuracyMeters"],
             distance=fix["distanceMeters"] > settings["startRadiusMeters"],
@@ -65,8 +64,15 @@ def report(db, lines, sensor, start, end):
         if sid not in seen and not start <= stamp < end:
             continue
         failed = evidence_checks(body, gps, deadline, json.loads(frozen))
+        # Older deployments allowed no lead. Report the actual delta independently
+        # so the script can also diagnose sessions recorded under a different build.
+        fix = body.get("gpsFix") or {}
+        lead = None
+        if fix.get("sampledAt"):
+            lead = (datetime.fromisoformat(fix["sampledAt"]) - stamp) / timedelta(milliseconds=1)
         print("DB", stamp.isoformat(), sensor, "OUT_OF_RANGE", status or 200, code or "OK",
-              "failed_fields", failed)
+              "otherFailedFields", failed, "sampleMinusEventMs", lead, "fixAgeMs", fix.get("fixAgeMs"),
+              "offsetDiffMs", body["offsetMs"] - fix["sampledOffsetMs"] if fix else None)
         count += 1
     if not count:
         print("NO_STORED_OUT_OF_RANGE")

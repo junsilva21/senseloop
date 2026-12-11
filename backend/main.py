@@ -383,6 +383,8 @@ GPS_MS = 180_000
 ACTIVE_MS = 300_000
 GRACE_MS = 600_000
 FIX_AGE_MS = 30_000
+# OUT_OF_RANGE only. Phone GPS time led the server-anchored event by 259 ms in field testing.
+EXIT_SAMPLE_MAX_LEAD = timedelta(milliseconds=500)
 
 
 COLLECTION_SUCCESS_UNITS = 5_000_000
@@ -1471,8 +1473,9 @@ def valid_termination(row, body, snapshot, received):
     settings = snapshot["settings"]
     return is_active and fix is not None and (
         fix.sampledOffsetMs <= body.offsetMs
-        # Core applies a sample after acquisition. Its wall clock is not the application offset.
-        and (fix.sampledAt is None or fix.sampledAt <= body.occurredAt)
+        # The monotonic offset and age determine ordering and freshness. Only the
+        # optional phone wall clock may lead; the event itself must still be on time.
+        and (fix.sampledAt is None or fix.sampledAt - body.occurredAt <= EXIT_SAMPLE_MAX_LEAD)
         and fix.fixAgeMs + body.offsetMs - fix.sampledOffsetMs <= settings["maxFixAgeMs"]
         and fix.accuracyMeters <= settings["startAccuracyMeters"]
         and fix.distanceMeters > settings["startRadiusMeters"]

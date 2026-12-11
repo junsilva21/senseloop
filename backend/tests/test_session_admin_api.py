@@ -136,7 +136,7 @@ class SessionAndAdminApiTest(TestCase):
         payload = {"reasonCode": "OUT_OF_RANGE", "occurredAt": stamp, "phase": "ACTIVE",
                    "phaseAnchorAt": anchor, "offsetMs": 15000, "deviceEvent": self.device(stamp, 15000)}
         logs = []
-        for delta, status in ((1, 422), (-200, 200)):
+        for delta, status in ((501, 422), (500, 200)):
             fix = {"fixId": "f1", "sampledOffsetMs": 15000, "fixAgeMs": 200, "distanceMeters": 55,
                    "accuracyMeters": 5, "sampledAt": (self.clock + timedelta(milliseconds=delta)).isoformat()}
             result = self.client.post(uri + "/terminations", headers=self.player,
@@ -149,10 +149,44 @@ class SessionAndAdminApiTest(TestCase):
         with closing(sqlite3.connect(database_path().resolve().as_uri() + "?mode=ro", uri=True)) as db, redirect_stdout(output):
             report(db, logs, SENSOR, self.clock, self.clock + timedelta(minutes=1))
         self.assertIn("sensor 07 422", output.getvalue())
-        self.assertIn("failed_fields ['sampledAt']", output.getvalue())
-        self.assertIn("OUT_OF_RANGE 200 OK failed_fields []", output.getvalue())
+        self.assertIn("sampleMinusEventMs 501", output.getvalue())
+        self.assertIn("OUT_OF_RANGE 200 OK otherFailedFields [] sampleMinusEventMs 500", output.getvalue())
         self.assertNotIn(sid, output.getvalue())
         self.assertNotIn("127.0.0.1", output.getvalue())
+
+    def test_sensor07_exit_uses_monotonic_age_despite_server_clock_anchor_lag(self):
+        session = self.start()
+        uri = f"/api/v1/attempts/{session['sessionId']}"
+        gps = self.client.post(uri + "/gps", headers=self.player, json={
+            "requestId": str(uuid4()), "latitude": 36.628895, "longitude": 127.457839,
+            "accuracyMeters": 5, "measuredAt": self.clock.isoformat(), "fixAgeMs": 0,
+        })
+        anchor = gps.json()["activeAt"]
+        # Field report: the phone wall clock led the server-based event by 259 ms.
+        # Simulate receipt before sampledAt; access-log time is not the exact receipt time.
+        occurred = self.clock + timedelta(seconds=15)
+        self.clock = occurred + timedelta(milliseconds=150)
+        fix = {"fixId": "f1", "sampledOffsetMs": 15000, "fixAgeMs": 10, "distanceMeters": 55,
+               "accuracyMeters": 5, "sampledAt": (occurred + timedelta(milliseconds=259)).isoformat()}
+        body = {"requestId": str(uuid4()), "reasonCode": "OUT_OF_RANGE", "phase": "ACTIVE",
+                "phaseAnchorAt": anchor, "offsetMs": 15000, "occurredAt": occurred.isoformat(),
+                "deviceEvent": self.device(occurred.isoformat(), 15000), "gpsFix": fix}
+
+        def submit(data):
+            return self.client.post(uri + "/terminations", headers=self.player, json=data)
+
+        future = {**body, "requestId": str(uuid4()), "gpsFix": {**fix,
+                  "sampledAt": (occurred + timedelta(milliseconds=501)).isoformat()}}
+        self.assertEqual(422, submit(future).status_code)
+        self.clock += timedelta(milliseconds=2)
+        self.assertEqual(422, submit(future).status_code)  # Replay cannot change the original decision.
+        result = submit(body)
+        self.assertEqual(200, result.status_code, result.text)
+        view = result.json()
+        self.assertEqual(("FAILED", "OUT_OF_RANGE", None), (view["status"], view["reasonCode"], view["reward"]))
+        self.assertEqual(view, submit(body).json())
+        game = self.client.get("/api/v1/me/game", headers=self.player).json()
+        self.assertEqual((0, None), (game["reservedCount"], game["activeSessionId"]))
 
     def test_core_exit_uses_application_offset_and_original_fix_time_separately(self):
         uri, anchor = self.activate_general_sensor()
@@ -167,7 +201,7 @@ class SessionAndAdminApiTest(TestCase):
         def send(**changes):
             return self.client.post(uri + "/terminations", headers=self.player, json={**payload, **changes})
 
-        for changes in ({"sampledAt": (self.clock + timedelta(milliseconds=1)).isoformat()},
+        for changes in ({"sampledAt": (self.clock + timedelta(milliseconds=501)).isoformat()},
                         {"sampledOffsetMs": 2001}, {"fixAgeMs": 30001},
                         {"sampledOffsetMs": 1500, "fixAgeMs": 29501},
                         {"accuracyMeters": 30.01}, {"distanceMeters": 50}):
@@ -177,6 +211,10 @@ class SessionAndAdminApiTest(TestCase):
                 self.assertEqual("TERMINATION_EVIDENCE_INVALID", denied.json()["error"]["code"])
         self.assertEqual(422, send(gpsFix=None, requestId=str(uuid4())).status_code)
         self.assertEqual(422, send(offsetMs=3000, requestId=str(uuid4())).status_code)
+        # Wall-clock tolerance never permits a future termination event.
+        future = (self.clock + timedelta(milliseconds=1)).isoformat()
+        self.assertEqual(422, send(offsetMs=2001, occurredAt=future, deviceEvent=self.device(future, 2001),
+                                   requestId=str(uuid4())).status_code)
         result = send()
         self.assertEqual(200, result.status_code, result.text)
         self.assertEqual(("FAILED", "OUT_OF_RANGE"), (result.json()["status"], result.json()["reasonCode"]))
