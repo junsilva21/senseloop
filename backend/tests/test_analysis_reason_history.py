@@ -399,3 +399,92 @@ class ReasonHistoryTest(unittest.TestCase):
         self.assertEqual(1,len(history["open_episodes"]))
         self.assertEqual("NEW_QUALIFIED_OBSERVATION",history["closed_episodes"][0]["recovery"]["cause"])
         self.assertEqual("BLE_NO_OBSERVATION_SINGLE",history["open_episodes"][0]["code"])
+
+    def test_nondefault_policy_history_matches_direct_and_negative_decisions(self):
+        """Use a new process + explicitly bound empty DB, as deployment requires."""
+        import os
+        import subprocess
+        import sys
+        import textwrap
+
+        folder = self.path.parent
+        config = folder / "nondefault.json"
+        config.write_text(json.dumps({"direct_delayed_seconds":120,"direct_stale_seconds":600,
+                                      "negative_window_seconds":240,"negative_independent_seconds":120}),
+                          encoding="utf-8")
+        path = folder / "custom.sqlite3"
+        script = textwrap.dedent("""
+            import json, sqlite3, sys
+            from contextlib import closing
+            from datetime import timedelta
+            from pathlib import Path
+            sys.path.insert(0, "tests")
+            from analysis_policy import SETTINGS, bind_policy
+            from analysis_reason_history import record_reason_history, read_reason_history
+            from analysis_snapshot import read_analysis_snapshot
+            from direct_history_pipeline import collect_direct_window
+            from test_analysis_reason_history import BASE, SENSOR, at, stamp, reading
+            from test_sensor_read_model import HistorySource
+
+            path = Path(sys.argv[1])
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                bind_policy(db, explicit=True, clock=lambda:BASE)
+            collect_direct_window(path, HistorySource([reading(BASE)]), sensor=SENSOR,
+                                  start=BASE-timedelta(hours=1),end=at(3),clock=lambda:at(3))
+            def evaluate(minute):
+                with closing(sqlite3.connect(path)) as db, db:
+                    live = read_analysis_snapshot(db, sensors=(SENSOR,), clock=lambda:at(minute))["sensors"][SENSOR]
+                    db.execute("BEGIN IMMEDIATE")
+                    stored_row = record_reason_history(db, as_of=at(minute), sensors=(SENSOR,))[SENSOR]
+                    assert live["active_reasons"] == stored_row["active_reasons"]
+                    history = read_reason_history(db,SENSOR, as_of=at(minute))
+                    return {x["code"]: x for x in live["active_reasons"]}, {x["code"]:x for x in history["open_episodes"]}
+
+            def check_threshold(code, seconds, live, history):
+                proof = history[code]["confirmed"]
+                assert live[code]["evidence"]["threshold_seconds"] == seconds
+                assert proof["evidence"]["threshold_seconds"] == seconds, proof
+                assert proof["config"]["direct_delayed_seconds"] == 120, proof
+                assert proof["config"]["direct_stale_seconds"] == 600, proof
+                assert proof["config"]["negative_window_seconds"] == 240, proof
+                assert proof["config"]["negative_independent_seconds"] == 120, proof
+                assert proof["rule_version"] == live[code]["rule_version"]
+            live, history = evaluate(3)
+            check_threshold("DIRECT_DELAYED",120,live,history)
+            collect_direct_window(path, HistorySource([]), sensor=SENSOR,
+                                  start=at(3),end=at(10),clock=lambda:at(10))
+            live, history = evaluate(10)
+            check_threshold("DIRECT_STALE",600,live,history)
+
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("CREATE TABLE attempts(session_id PRIMARY KEY,sensor_id,user_id,status,snapshot,started_at,reason)")
+                def negative(session, user, minute):
+                    performed = at(minute)
+                    confirmed = performed+timedelta(seconds=1)
+                    submission = {"outcomeClaim":"NEGATIVE_COMPLETE",
+                                  "activeAnchorAt":stamp(performed-timedelta(seconds=75)),
+                                  "conditionMetOffsetMs":75000,"qualifiedNegativeScanMs":75000}
+                    completion = {"submission":submission,"storedAt":stamp(performed),
+                                  "verifiedAt":stamp(confirmed),"completedAt":stamp(confirmed)}
+                    db.execute("INSERT INTO attempts VALUES(?,?,?,?,?,?,?)",
+                               (session,SENSOR,user,"COMPLETED",json.dumps({"completion":completion}),stamp(BASE),None))
+                negative("n1","same-user",11)
+                negative("n2","same-user",14)
+            live, history = evaluate(15)
+            code = "BLE_NO_OBSERVATION_REPEATED"
+            assert code in live, live
+            proof = history[code]["confirmed"]
+            assert proof["evidence"]["threshold"] == {"window_seconds":240,"events":2,
+                                                     "same_user_interval_seconds":120}, proof
+            assert proof["config"]["negative_window_seconds"] == 240, proof
+            assert proof["config"]["negative_independent_seconds"] == 120, proof
+            assert proof["rule_version"] == live[code]["rule_version"]
+            assert proof["evidence"]["negative_count"] == 2
+            print("nondefault policy matches stored evidence")
+        """)
+        env = {**os.environ,"SENSELOOP_ANALYSIS_SETTINGS":str(config),"PYTHONUTF8":"1"}
+        env.pop("SENSELOOP_DIRECT_MAX_LAG_SECONDS",None)
+        result = subprocess.run([sys.executable,"-c",script,str(path)], cwd=Path(__file__).resolve().parents[1],
+                                env=env,encoding="utf-8",errors="replace",capture_output=True,timeout=20)
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)

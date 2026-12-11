@@ -19,6 +19,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from admin_measurement_history import render_measurement_history
 from admin_field_missions import render_field_mission_details
 from admin_quality_view import reason_label, render_quality_detail
+from analysis_policy import SETTINGS, AnalysisPolicyMismatch
 from analysis_snapshot import CHECKPOINT_ERRORS, configured_max_sync_lag, evaluate_sensor, read_analysis_inputs
 from measurement_quality_store import read_recent_quality_transitions
 from direct_history_pipeline import KST
@@ -28,17 +29,26 @@ from sensor_read_model import (
     ANALYSIS_RULE_VERSION, DirectSnapshot, has_table,
 )
 
+from admin_reason_history import parse_history_query, render_admin_reason_history
 
 basic = HTTPBasic(auto_error=False, realm="SenseLoop Admin")
 template = Template(Path(__file__).with_name("admin_sensors.html").read_text(encoding="utf-8"))
 LEVEL_NAMES = {"LOW": "낮음", "MEDIUM": "중간", "HIGH": "높음", None: "미산출"}
 STATE_NAMES = {"NORMAL": "정상", "CAUTION": "주의", "INSPECTION_CANDIDATE": "점검 후보", "PENDING": "판정 보류"}
+def threshold_label(seconds):
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600}시간"
+    if seconds % 60 == 0:
+        return f"{seconds // 60}분"
+    return f"{seconds}초"
+
+
 REASON_NAMES = {
-    "DIRECT_DELAYED": "Direct 지연 · 5분 이상",
-    "DIRECT_STALE": "Direct 장시간 미갱신 · 1시간 이상",
+    "DIRECT_DELAYED": f"Direct 지연 · {threshold_label(SETTINGS.direct_delayed_seconds)} 이상",
+    "DIRECT_STALE": f"Direct 장시간 미갱신 · {threshold_label(SETTINGS.direct_stale_seconds)} 이상",
     "BLE_NO_OBSERVATION_SINGLE": "적격 BLE 미수신",
     "BLE_NO_OBSERVATION_REPEATED": "독립 반복 BLE 미수신",
-    "BLE_DATA_STALE": "BLE 측정 노후 · 관측 당시 1시간 이상",
+    "BLE_DATA_STALE": f"BLE 측정 노후 · 관측 당시 {threshold_label(SETTINGS.ble_stale_seconds)} 이상",
     "HISTORY_NOT_CHECKED": "아직 수집 확인 이력 없음",
     "HISTORY_CONNECTION_FAILED": "연구실 연결 실패",
     "HISTORY_SYNC_DELAYED": "자료 확인 지연",
@@ -212,10 +222,18 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
         direct_sync: Literal["ALL", "VALID", "EMPTY", "UNAVAILABLE", "NOT_CHECKED"] = "ALL",
         gap: Literal["ALL", "UNDER_48H", "AT_LEAST_48H", "NO_HISTORY"] = "ALL",
         sort: Literal["sensor", "need", "direct_oldest", "direct_newest", "gap_longest"] = "sensor",
+        rh_days: Literal["7", "30", "90", "ALL"] = "7",
+        rh_before_at: str | None = None,
+        rh_before_id: int | None = None,
     ) -> HTMLResponse:
         selected = canonical_sensor(sensor)
         if sensor is not None and selected is None:
             raise HTTPException(404, "관리 대상 센서가 아닙니다.")
+
+        try:
+            reason_cursor = parse_history_query(rh_days, rh_before_at, rh_before_id)
+        except ValueError:
+            raise HTTPException(422, "이상 사유 이력 조회 조건을 확인해 주세요.") from None
 
         query = dict(need=need, state=state, reason=reason, direct_sync=direct_sync, gap=gap, sort=sort)
         filters = {key: value for key, value in query.items() if key != "sort"}
@@ -231,7 +249,10 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
             # so a concurrent checkpoint publish cannot be newer than it.
             db.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             now = datetime.now(timezone.utc)
-            direct, fields, quality = read_analysis_inputs(db, as_of=now, max_sync_lag=max_sync_lag)
+            try:
+                direct, fields, quality = read_analysis_inputs(db, as_of=now, max_sync_lag=max_sync_lag)
+            except AnalysisPolicyMismatch:
+                raise HTTPException(503, "분석 설정 버전과 DB가 일치하지 않습니다. 운영 설정을 확인해 주세요.") from None
             quality_events = read_recent_quality_transitions(db, selected, as_of=now) if selected else ()
             selected_ble = fields[selected].ble_quality if selected else None
             if selected and fields[selected].ble_checkpoint_error:
@@ -248,6 +269,9 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
             mobile_history = (
                 read_measurement_history(db, selected, mode="mobile", as_of=now) if selected else None
             )
+            reason_history = render_admin_reason_history(
+                db, selected, as_of=now, days=rh_days, cursor=reason_cursor, query=query,
+            ) if selected else ""
 
         field_summary = next(iter(fields.values()))
         checkpoint_at = field_summary.ble_checkpoint_at
@@ -306,6 +330,9 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                 selected_detail = (
                     f'<section class="detail" aria-labelledby="detail-title">'
                     f'<h2 id="detail-title">{sensor_id} 판정 근거</h2><dl>'
+                    f"<dt>현재 센서 상태</dt><dd>{STATE_NAMES[state]}</dd>"
+                    f"<dt>현재 재확인 필요도</dt><dd>{LEVEL_NAMES[level]}</dd>"
+                    f"<dt>운영 Gate</dt><dd>Backend 운영 정보 미연결 · 참여 가능 판단 아님</dd>"
                     f"<dt>활성 사유</dt><dd>{reasons}</dd>"
                     f"<dt>정보 부족</dt><dd>{escape(', '.join(missing))}</dd>"
                     f"<dt>마지막 Direct 수집 완료</dt><dd>{display_time(status.checked_at)}</dd>"
@@ -354,7 +381,7 @@ def create_admin_router(database_path: Callable[[], Path]) -> APIRouter:
                 direct_sync_options=options_html(DIRECT_SYNC_OPTIONS, query["direct_sync"]),
                 gap_options=options_html(GAP_OPTIONS, query["gap"]),
                 sort_options=options_html(SORT_OPTIONS, sort), selection_controls=selection_controls,
-                result_count=str(len(listed)), total_count=str(len(direct)), detail=selected_detail, missions=missions,
+                result_count=str(len(listed)), total_count=str(len(direct)), detail=selected_detail + reason_history, missions=missions,
                 history=render_measurement_history(history, mobile_history) if history else "",
             ),
             headers={

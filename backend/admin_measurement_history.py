@@ -4,6 +4,8 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from html import escape
 
+from analysis_policy import SETTINGS
+
 from direct_history_pipeline import KST
 from sensor_measurement_history import MeasurementHistory, compare_latest_measurements
 
@@ -202,6 +204,7 @@ def comparison_table(direct: MeasurementHistory, mobile: MeasurementHistory) -> 
         "MOBILE_VALUE_CONFLICT": "동일 Mobile 시각 값 충돌",
         "DIRECT_VALUE_CONFLICT": "동일 Direct 시각 값 충돌",
         "NO_VALID_DIRECT_WITHIN_60_SECONDS": "60초 이내 유효 Direct 측정값 없음",
+        "NO_VALID_DIRECT_WITHIN_CONFIGURED_WINDOW": f"{SETTINGS.comparison_tolerance_seconds}초 이내 유효 Direct 측정값 없음",
         "GAS_KIND_MISMATCH": "CO₂/eCO₂ 종류 불일치",
         "DIRECT_GAS_KIND_UNCONFIRMED": "Direct 가스 종류 미확정",
         "MOBILE_GAS_KIND_UNCONFIRMED": "Mobile 가스 종류 미확정",
@@ -239,7 +242,7 @@ def comparison_table(direct: MeasurementHistory, mobile: MeasurementHistory) -> 
         )
     return (
         '<h3>Direct / Mobile 근접 시각 참고 비교</h3>'
-        '<p class="muted">측정 항목별 최근 유효 Mobile 시각에 가장 가까운 Direct 후보를 ±60초 범위에서 비교합니다. 값 차이는 Mobile − Direct이며 이상 판정을 자동 변경하지 않습니다.</p>'
+        f'<p class="muted">측정 항목별 최근 유효 Mobile 시각에 가장 가까운 Direct 후보를 ±{SETTINGS.comparison_tolerance_seconds}초 범위에서 비교합니다. 값 차이는 Mobile − Direct이며 이상 판정을 자동 변경하지 않습니다.</p>'
         '<div class="table-wrap"><table class="measurement-table"><thead><tr>'
         '<th scope="col">항목</th><th scope="col">Mobile</th><th scope="col">Direct</th><th scope="col">시각 차이</th>'
         '<th scope="col">값 차이</th><th scope="col">비교 결과</th></tr></thead>'

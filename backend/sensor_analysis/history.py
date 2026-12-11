@@ -10,6 +10,8 @@ import json
 import re
 from typing import Iterable, Mapping
 
+from analysis_policy import SETTINGS
+
 SENSORS = tuple(f"sensor {number:02d}" for number in range(1, 35))
 OPENSRC = dict(zip(("opensrc1", "opensrc2", "opensrc3", "opensrc4", "opensrc5"),
                    ("sensor 07", "sensor 15", "sensor 31", "sensor 32", "sensor 33")))
@@ -156,6 +158,6 @@ def nearest_direct(mobile: HistoryRow, direct_rows: Iterable[HistoryRow], metric
     candidates = (entry for entry in direct_rows
                   if entry.sensor == mobile.sensor and entry.mode == "direct"
                   and entry.usable_value(metric) is not None
-                  and abs(entry.measured_at - mobile.measured_at) <= timedelta(seconds=60))
+                  and abs(entry.measured_at - mobile.measured_at) <= timedelta(seconds=SETTINGS.comparison_tolerance_seconds))
     return min(candidates, default=None,
                key=lambda entry: (abs(entry.measured_at - mobile.measured_at), entry.measured_at))

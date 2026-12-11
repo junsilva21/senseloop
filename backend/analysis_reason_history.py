@@ -8,6 +8,7 @@ import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 
+from analysis_policy import SETTINGS
 from analysis_snapshot import (
     configured_max_sync_lag, evaluate_sensor, export_sensor, iso, read_analysis_inputs,
 )
@@ -76,16 +77,18 @@ def _prepare(db):
 
 
 def _config(max_sync_lag):
-    # Record the applied constants, not an editable second set of parameters.
-    # NFR-05's externalized configuration is a separate follow-up.
+    # Snapshot the same immutable settings as the shared classifier. Never
+    # record a second editable set of thresholds or reinterpret older episodes.
     return {"analysis_rule_version": ANALYSIS_RULE_VERSION,
             "input_rule_version": INPUT_VERSION, "ble_input_rule_version": BLE_INPUT_RULE_VERSION,
             "direct_max_sync_lag_seconds": max_sync_lag.total_seconds() if max_sync_lag else None,
-            "direct_delayed_seconds": 300, "direct_stale_seconds": 3600,
+            "direct_delayed_seconds": SETTINGS.direct_delayed_seconds,
+            "direct_stale_seconds": SETTINGS.direct_stale_seconds,
             "ble_stale_seconds": BLE_STALE_AFTER.total_seconds(),
             "error_window_seconds": ERROR_WINDOW.total_seconds(),
             "required_samples": REQUIRED_SAMPLES,
-            "negative_window_seconds": 86400, "negative_independent_seconds": 21600,
+            "negative_window_seconds": SETTINGS.negative_window_seconds,
+            "negative_independent_seconds": SETTINGS.negative_independent_seconds,
             "negative_required_events": 2}
 
 
@@ -176,13 +179,15 @@ def _reason_inputs(sensor, row, direct_proof, field_proof, quality, field, confi
         payload = {**reason, "config_version": version, "config": config}
         if code in DIRECT_CODES:
             payload["evidence"] = {**direct_proof,
-                                   "threshold_seconds": 3600 if code == "DIRECT_STALE" else 300}
+                                   "threshold_seconds": config["direct_stale_seconds"]
+                                   if code == "DIRECT_STALE" else config["direct_delayed_seconds"]}
             payload["confirmed_at"] = direct_proof["checked_at"]
         elif code in NEGATIVE_CODES:
             payload["evidence"] = {key: field_proof[key] for key in (
                 "observed_at", "negative_count", "last_negative_performed_at", "last_negative_confirmed_at")}
-            payload["evidence"]["threshold"] = {"window_seconds": 86400, "events": 2,
-                                                "same_user_interval_seconds": 21600}
+            payload["evidence"]["threshold"] = {"window_seconds": config["negative_window_seconds"],
+                                                "events": config["negative_required_events"],
+                                                "same_user_interval_seconds": config["negative_independent_seconds"]}
             # The shared reader currently exports a summary, not the individual
             # admitted sessions. Do not infer session IDs from unrelated missions.
             payload["evidence"]["source_refs"] = "SUMMARY_ONLY"
