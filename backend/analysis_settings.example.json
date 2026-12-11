@@ -1,0 +1,15 @@
+{
+  "direct_delayed_seconds": 300,
+  "direct_stale_seconds": 3600,
+  "ble_stale_seconds": 3600,
+  "quality_error_window_seconds": 600,
+  "quality_required_samples": 3,
+  "negative_window_seconds": 86400,
+  "negative_independent_seconds": 21600,
+  "comparison_tolerance_seconds": 60,
+  "direct_max_sync_lag_seconds": null,
+  "history_interval_seconds": 300,
+  "map_interval_seconds": 60,
+  "reevaluation_interval_seconds": 60,
+  "raw_retention_days": 7
+}

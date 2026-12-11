@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 
+from analysis_policy import require_policy
 from sensor_analysis.history import Field, HistoryRow, history_row_fingerprint, number
 from sensor_analysis.quality import (
     RULE_VERSION, QualityEvidence, QualityReason, QualityReport, QualityScope,
@@ -111,6 +112,7 @@ def _checkpoint(db, sensor, mode):
 
 def read_quality_checkpoints(db, *, as_of):
     """Read-only admin access. Missing schema or incompatible version stays unknown."""
+    require_policy(db)
     if not _exists(db, "measurement_quality_checkpoints"):
         return {}
     return {

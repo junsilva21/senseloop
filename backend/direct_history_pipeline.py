@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
 
+from analysis_policy import bind_policy, require_policy
 from direct_status import DirectReason, DirectStatus, evaluate_direct
 from history_database import HistoryDatabase, connect_history_database
 from history_client import HistoryClient, HistoryRetryLater
@@ -174,6 +175,9 @@ def collect_direct_window(
     end_at = end.isoformat()
 
     with closing(connect_history_database(db_path)) as db:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            bind_policy(db)
         prepare_storage(db)
         prepare_quality_storage(db)
         with db:
@@ -207,6 +211,7 @@ def collect_direct_window(
         )
 
     def store_assessments(db, page_number, rows):
+        require_policy(db)
         evaluated_at = utc(clock())
         (latest,) = db.execute(
             "SELECT last_direct_at FROM direct_history_windows WHERE window_key = ?",
@@ -230,6 +235,7 @@ def collect_direct_window(
     def unavailable(message: str, retry_after_seconds: float | None = None):
         failed_at = utc(clock())
         with closing(connect_history_database(db_path)) as db, db:
+            require_policy(db)
             db.execute(
                 """INSERT INTO direct_history_failures (window_key, failed_at, error)
                    SELECT window_key, ?, ? FROM direct_history_windows
@@ -266,6 +272,7 @@ def collect_direct_window(
 
     checked_at = utc(clock())
     with closing(connect_history_database(db_path)) as db, db:
+        require_policy(db)
         (latest,) = db.execute(
             "SELECT last_direct_at FROM direct_history_windows WHERE window_key = ?",
             (window_key,),

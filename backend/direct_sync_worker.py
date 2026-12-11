@@ -12,6 +12,7 @@ from time import monotonic, sleep
 from typing import Callable
 from uuid import uuid4
 
+from analysis_policy import SETTINGS, AnalysisPolicyMismatch
 from admin_read_model import checkpoint_sensor_states
 from direct_history_batch import collect_direct_batch
 from direct_history_pipeline import KST, utc
@@ -175,7 +176,7 @@ def main() -> int:
         "--require-existing-db", action="store_true",
         help="Deployment guard: refuse to create a new database at an incorrect path.",
     )
-    parser.add_argument("--interval-seconds", type=int, default=300)
+    parser.add_argument("--interval-seconds", type=int, default=SETTINGS.history_interval_seconds)
     parser.add_argument("--once", action="store_true")
     parser.add_argument(
         "--include-mobile", action="store_true",
@@ -260,7 +261,7 @@ def main() -> int:
                 print(json.dumps(report, ensure_ascii=False), flush=True)
             cycle_status = ("no_jobs" if not summaries else
                             "complete" if all(row["complete"] for row in summaries) else "incomplete")
-        except HistoryDatabaseUnavailable as exc:
+        except (HistoryDatabaseUnavailable, AnalysisPolicyMismatch) as exc:
             parser.error(str(exc))
         finally:
             metrics.finish(cycle_status)

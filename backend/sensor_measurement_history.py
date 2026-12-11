@@ -5,6 +5,7 @@ import sqlite3
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
+from analysis_policy import SETTINGS, require_policy
 from direct_history_pipeline import utc
 from sensor_analysis.history import (
     Field, HistoryRow, canonical_sensor, history_row_fingerprint, nearest_direct, number,
@@ -53,6 +54,7 @@ def read_measurement_history(
     db: sqlite3.Connection, sensor: str, *, mode: str, as_of: datetime,
     start: datetime | None = None, end: datetime | None = None,
 ) -> MeasurementHistory:
+    require_policy(db)
     sensor = canonical_sensor(sensor)
     if sensor is None:
         raise ValueError("Unmanaged sensor.")
@@ -165,7 +167,7 @@ def nearest_gas_reference(mobile: HistoryRow, direct: MeasurementHistory) -> His
     candidates = (
         row for row in direct.measurements
         if row.sensor == mobile.sensor and row.mode == "direct" and valid_gas(row)
-        and abs(row.measured_at - mobile.measured_at) <= timedelta(seconds=60)
+        and abs(row.measured_at - mobile.measured_at) <= timedelta(seconds=SETTINGS.comparison_tolerance_seconds)
     )
     return min(
         candidates, key=lambda row: (abs(row.measured_at - mobile.measured_at), row.measured_at),
@@ -193,7 +195,8 @@ def compare_latest_measurements(
         closest = nearest_direct(latest, direct.measurements, metric)
         if closest is None:
             reference = nearest_gas_reference(latest, direct) if metric != "TEMP" else None
-            reason = "NO_VALID_DIRECT_WITHIN_60_SECONDS"
+            reason = ("NO_VALID_DIRECT_WITHIN_60_SECONDS" if SETTINGS.comparison_tolerance_seconds == 60
+                      else "NO_VALID_DIRECT_WITHIN_CONFIGURED_WINDOW")
             if reference is not None:
                 reason = (
                     "DIRECT_GAS_KIND_UNCONFIRMED" if reference.gas_kind == "UNKNOWN"
