@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from analysis_policy import SETTINGS, AnalysisPolicyMismatch
 from admin_read_model import checkpoint_sensor_states
-from direct_history_batch import collect_direct_batch
+from direct_history_batch import collect_direct_batch, defer_direct
 from direct_history_pipeline import utc
 from field_ble_quality_store import (
     BleCheckpointIncompatible, is_checkpoint_storage_error, refresh_field_ble_checkpoints,
@@ -26,6 +26,7 @@ from history_database import (
     connect_history_database,
 )
 from mobile_history_pipeline import collect_mobile_batch
+from sensor_analysis.history import SENSORS
 from worker_performance import CyclePerformance
 
 UTC = timezone.utc
@@ -130,6 +131,11 @@ def run_mode_cycle(
                 "retryAt": batch.retry_at.isoformat() if batch.retry_at else None,
             })
             if batch.retry_at is not None:
+                # A blocked backlog job can also prevent the current interval
+                # from starting. Already confirmed coverage wins on read.
+                if mode == "direct" and latest and latest[1] != end_at:
+                    with db:
+                        defer_direct(db, SENSORS, datetime.fromisoformat(latest[1]), utc(clock()))
                 break
     return summaries
 

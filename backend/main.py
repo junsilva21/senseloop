@@ -421,6 +421,8 @@ def prepare_attempts(db):
         received_at TEXT, stored_at TEXT, verified_at TEXT, ghost_conflict TEXT,
         PRIMARY KEY (session_id, event_id)
     )""")
+    db.execute("""CREATE INDEX IF NOT EXISTS audit_ghost_conflicts ON observation_audit(session_id)
+                  WHERE ghost_conflict IN ('BEFORE_REWARD','AFTER_REWARD')""")
     db.execute("""CREATE TABLE IF NOT EXISTS mission_monsters (
         session_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL UNIQUE,
         user_id TEXT NOT NULL, sensor_id TEXT NOT NULL,
@@ -839,7 +841,14 @@ def target_by_seal(qualification, offset_ms, sealed_ms):
     )
 
 
-def block_ghost_reward(db, session_id, event_ids):
+def retract_negative(db, row):
+    # All contradictory observations revoke the same session evidence once.
+    enqueue_analysis_recheck(db, sensor_id=row["sensor_id"], kind="NEGATIVE_RETRACTED",
+                             event_key=row["session_id"], requested_at=datetime.fromisoformat(now()))
+
+
+def block_ghost_reward(db, row, event_ids):
+    session_id = row["session_id"]
     db.execute("""UPDATE attempts SET status='FAILED', reason='COMPLETION_EVIDENCE_INVALID'
                   WHERE session_id=? AND status='REWARD_PENDING'""", (session_id,))
     # Pre-migration observations have no recorded server timestamps.
@@ -847,6 +856,7 @@ def block_ghost_reward(db, session_id, event_ids):
                       VALUES (?,?,'BEFORE_REWARD')
                       ON CONFLICT(session_id,event_id) DO UPDATE SET ghost_conflict='BEFORE_REWARD'""",
                    ((session_id, event_id) for event_id in event_ids))
+    retract_negative(db, row)
 
 
 @app.post("/api/v1/attempts/{sessionId}/observations")
@@ -894,6 +904,8 @@ def submit_observations(sessionId: str, body: ObservationBatch, credentials=Depe
                     (session_id,event_id,received_at,stored_at,verified_at,ghost_conflict)
                     VALUES (?,?,?,?,?,?)""", (*key, received.isoformat(timespec="microseconds"),
                                                stored, verified, conflict))
+                if conflict == "AFTER_REWARD":
+                    retract_negative(db, row)
                 result = "REJECTED" if reason else "STORED"
                 if qualification == "ACTIVE_QUALIFIED" and reason is None:
                     # Event IDs are unique within the session and have no length limit.
@@ -911,7 +923,7 @@ def submit_observations(sessionId: str, body: ObservationBatch, credentials=Depe
                 "reasonCode": reason, "qualification": qualification,
             })
         if pending_conflicts:
-            block_ghost_reward(db, sessionId, pending_conflicts)
+            block_ghost_reward(db, row, pending_conflicts)
         if row["status"] == "COMPLETION_PENDING":
             pending_reward = reconcile_pending_completion(db, row)
     if pending_reward is not None:
@@ -1293,7 +1305,7 @@ def finalize_completion(db, row, body, snapshot):
     if body.outcomeClaim == "NEGATIVE_COMPLETE":
         conflicts = sealed_targets(db, sessionId, body.conditionMetOffsetMs)
         if conflicts:
-            block_ghost_reward(db, sessionId, conflicts)
+            block_ghost_reward(db, row, conflicts)
             return session_view(db, find_attempt(db, user_id, sessionId), now())
     completed = now()
     economy.settle_production(db, user_id, completed, f"acquire:{sessionId}")

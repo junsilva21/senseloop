@@ -8,6 +8,7 @@ from urllib.request import Request, urlopen
 
 
 MIN_HISTORY_REQUEST_INTERVAL_SECONDS = 5.0
+HISTORY_OUTAGE_WAIT_SECONDS = 3600
 
 
 class HistoryRetryLater(RuntimeError):
@@ -88,9 +89,11 @@ class HistoryClient:
             with urlopen(request, timeout=self.timeout) as response:
                 page = json.load(response)
         except HTTPError as exc:
-            if exc.code not in {429, 503}:
+            if exc.code not in {401, 403, 429, 503}:
                 raise
-            delay = retry_delay(exc.headers.get("Retry-After"))
+            delay = retry_delay(exc.headers.get("Retry-After") if exc.headers else None)
+            if exc.code in {401, 403}:
+                delay = max(HISTORY_OUTAGE_WAIT_SECONDS, delay)
             self.next_request_at = max(self.next_request_at, monotonic() + delay)
             raise HistoryRetryLater(exc.code, delay) from exc
 

@@ -11,7 +11,7 @@ from typing import Callable, Generic, Iterable, Protocol, TypeVar
 
 from direct_history_pipeline import DirectHistoryResult, collect_direct_window, utc
 from history_database import HistoryDatabase, connect_history_database
-from history_client import HistoryClient
+from history_client import HISTORY_OUTAGE_WAIT_SECONDS, HistoryClient
 from sensor_analysis.history import SENSORS, canonical_sensor
 
 
@@ -57,11 +57,25 @@ class DirectBatchResult(HistoryBatchResult[DirectHistoryResult]):
     pass
 
 
+def defer_direct(db, sensors, end, now):
+    """Record unattempted Direct coverage without inventing a failed request."""
+    if not sensors:
+        return
+    db.execute("""CREATE TABLE IF NOT EXISTS direct_history_deferrals (
+        sensor TEXT NOT NULL, end_at TEXT NOT NULL, deferred_at TEXT NOT NULL,
+        PRIMARY KEY(sensor, end_at)
+    )""")
+    db.executemany("""INSERT INTO direct_history_deferrals(sensor,end_at,deferred_at)
+                      VALUES (?,?,?) ON CONFLICT(sensor,end_at) DO NOTHING""",
+                   ((sensor, end.isoformat(), now.isoformat()) for sensor in sensors))
+
+
 def collect_history_batch(
     db_path: HistoryDatabase,
     client: HistoryClient,
     *,
     collect_window: Callable[..., WindowResult],
+    mode: str,
     start: datetime,
     end: datetime,
     sensors: Iterable[str] = SENSORS,
@@ -89,6 +103,9 @@ def collect_history_batch(
         if row is not None:
             retry_at = datetime.fromisoformat(row[0])
             if now < retry_at:
+                if mode == "direct":
+                    with db:
+                        defer_direct(db, sensor_ids, end, now)
                 return HistoryBatchResult((), sensor_ids, retry_at)
 
         results: list[WindowResult] = []
@@ -97,16 +114,21 @@ def collect_history_batch(
                 db_path, client, sensor=sensor, start=start, end=end, clock=clock,
             )
             results.append(result)
-            # A transport outage affects the host, not just this sensor.
-            delay = 3600 if result.error == "HISTORY_CONNECTION_FAILED" else result.retry_after_seconds
+            # A transport outage or rejected shared key affects both modes.
+            delay = result.retry_after_seconds
+            if result.error in ("HISTORY_CONNECTION_FAILED", "HTTP 401", "HTTP 403"):
+                delay = max(HISTORY_OUTAGE_WAIT_SECONDS, delay or 0)
             if delay is not None:
-                retry_at = utc(clock()) + timedelta(seconds=delay)
+                stopped = utc(clock())
+                retry_at = stopped + timedelta(seconds=delay)
                 with db:
                     db.execute(
                         "INSERT INTO direct_history_batch_cooldown (id, retry_at) VALUES (1, ?) "
                         "ON CONFLICT(id) DO UPDATE SET retry_at = max(retry_at, excluded.retry_at)",
                         (retry_at.isoformat(timespec="microseconds"),),
                     )
+                    if mode == "direct":
+                        defer_direct(db, sensor_ids[index + 1:], end, stopped)
                 return HistoryBatchResult(tuple(results), sensor_ids[index + 1:], retry_at)
     return HistoryBatchResult(tuple(results), ())
 
@@ -121,7 +143,7 @@ def collect_direct_batch(
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> DirectBatchResult:
     batch = collect_history_batch(
-        db_path, client, collect_window=collect_direct_window,
+        db_path, client, collect_window=collect_direct_window, mode="direct",
         start=start, end=end, sensors=sensors, clock=clock,
     )
     return DirectBatchResult(batch.results, batch.deferred_sensors, batch.retry_at)

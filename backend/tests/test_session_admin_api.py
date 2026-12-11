@@ -21,6 +21,8 @@ from game_temperature import prepare_temperature_basis
 from main import app, database_path, open_database, prepare_attempts
 from research_map import MapFetchError, sync_map
 from sensor_operations import effective_state, reconcile_campaigns, record_recheck_completion
+from analysis_reason_history import read_reason_history
+from sensor_analysis.negative_evidence import read_verified_negatives
 from sensor_read_model import read_field_evidence
 
 
@@ -375,6 +377,59 @@ class SessionAndAdminApiTest(TestCase):
         result = self.client.get(uri, headers=self.player).json()
         self.assertEqual(("FAILED", None), (result["status"], result["reward"]))
 
+    def test_withdraw_session_only_after_payment(self):
+        self.check_session_only_retraction(paid=True)
+
+    def test_withdraw_session_only_before_payment(self):
+        self.check_session_only_retraction(paid=False)
+
+    def check_session_only_retraction(self, *, paid):
+        sensor = "sensor 02"
+        uri, anchor = self.activate_general_sensor()
+        self.clock += timedelta(seconds=76)
+        payload = self.ghost_payload(anchor)
+        if paid:
+            reply = self.client.post(uri + "/submissions", headers=self.player, json=payload).json()
+        else:
+            with patch("main.recover_reward", side_effect=lambda _, view: view):
+                reply = self.client.post(uri + "/submissions", headers=self.player, json=payload).json()
+        self.assertEqual("COMPLETED" if paid else "REWARD_PENDING", reply["status"])
+        first = self.analyze().snapshot["sensors"][sensor]
+        self.assertIn("BLE_NO_OBSERVATION_SINGLE", [r["code"] for r in first["active_reasons"]])
+        before = self.clock
+        self.clock += timedelta(seconds=1)
+        event = {**self.target(anchor, 75000), "gpsFix": None}
+        self.assertEqual("SESSION_ONLY", self.post_events(uri, event)[0]["qualification"])
+        self.assertEqual("REPLAYED", self.post_events(uri, event)[0]["status"])
+        self.assertEqual(1, self.request_kinds().count("NEGATIVE_RETRACTED"))
+        self.assertNotIn("OBSERVATION", self.request_kinds())
+        with closing(open_database()) as db:
+            if paid:
+                self.assertEqual(1, len(read_verified_negatives(db, sensors=[sensor], as_of=before)))
+            self.assertEqual((), read_verified_negatives(db, sensors=[sensor], as_of=self.clock))
+            self.assertEqual(0, read_field_evidence(db, as_of=self.clock, sensors=[sensor])[sensor].negative_count)
+        cycle = self.analyze()
+        self.assertEqual((False, 1, 1), (cycle.full, cycle.processed, cycle.sensors))
+        self.assertEqual("IDLE", self.analyze().status)
+        with closing(open_database()) as db:
+            field = read_field_evidence(db, as_of=self.clock, sensors=[sensor])[sensor]
+            self.assertIsNone(field.last_ble_observed_at)
+            self.assertIsNone(field.ble_measurement)
+            self.assertIsNone(field.ble_reason)
+            history = read_reason_history(db, sensor, as_of=self.clock)
+            self.assertFalse(history["open_episodes"])
+            closed, = history["closed_episodes"]
+            self.assertEqual("NEGATIVE_RETRACTED", closed["recovery"]["cause"])
+            evidence = closed["recovery"]["evidence"]
+            self.assertEqual("AFTER_REWARD" if paid else "BEFORE_REWARD", evidence["ghost_conflict"])
+            self.assertEqual(uri.split("/")[-1], evidence["session_id"])
+        result = self.client.get(uri, headers=self.player).json()
+        if paid:
+            self.assertEqual(("COMPLETED", reply["reward"], reply["completedAt"]),
+                             (result["status"], result["reward"], result["completedAt"]))
+        else:
+            self.assertEqual(("FAILED", None), (result["status"], result["reward"]))
+
     def test_paid_ghost_late_sighting_audited_once_without_changing_reward(self):
         uri, anchor = self.activate_general_sensor()
         self.clock += timedelta(seconds=76)
@@ -391,7 +446,7 @@ class SessionAndAdminApiTest(TestCase):
         self.assertEqual("REPLAYED", self.post_events(uri, event)[0]["status"])
         again = self.client.post(uri + "/submissions", headers=self.player, json=payload).json()
         self.assertEqual((paid["reward"], paid["completedAt"]), (again["reward"], again["completedAt"]))
-        self.assertEqual(["FINAL_COMPLETION", "OBSERVATION", "VERIFIED_NEGATIVE"], self.request_kinds())
+        self.assertEqual(["FINAL_COMPLETION", "NEGATIVE_RETRACTED", "OBSERVATION", "VERIFIED_NEGATIVE"], self.request_kinds())
         self.login()
         path = "/admin/attempts/" + paid["sessionId"]
         detail = self.client.get(path, params={"includeEvidence": True}).json()

@@ -26,7 +26,9 @@ Windows 개발 PC에서 아래 Linux 명령을 실행하는 것이 아니다.
 - 과거 데이터 `GET /sensor/api/history`는 팀 키당 분당 최대 30회다. 요청을 센서 1대,
   최대 7일, 최대 5,000행으로 나누고 `next_cursor`로 이어받는다.
   같은 워커가 모든 센서와 페이지에 최소 5초 간격을 적용한다(분당 최대 12회).
-  HTTP 429/503이면 `Retry-After`가 가리키는 시각까지 기다린다.
+  HTTP 429/503은 `Retry-After`를 따른다. HTTP 401/403과 연결 장애는 첫 실패에서
+  같은 키를 쓰는 Direct·Mobile 수집을 멈추고 최소 한 시간 대기한다. 401/403에 더 긴
+  `Retry-After`가 있으면 그 시각을 우선한다. 대기는 같은 SQLite를 열면 재시작 후에도 유지된다.
   완료 구간은 SQLite에 보존하고 새 구간과 미완료 페이지를 이어서 수집한다.
 - 연구실 서버는 원칙적으로 24시간 운영된다. KST 03시 DB 백업 때에도 서비스는 유지되며,
   업데이트 시 약 30초의 응답 중단이 있을 수 있다. KST 07시경 센서 재부팅에 따른
@@ -116,7 +118,8 @@ API와 워커를 안전하게 정지하는 등 배포 담당자와 작업을 조
 |---|---|
 | Existing SQLite database required | API DB 경로와 실제 파일 존재 여부 |
 | Cannot open the existing SQLite database | SQLite 파일 및 접근 권한 |
-| HTTP 401/403 | 연구실 API 주소/키/접근 허용 여부 |
+| HTTP 401/403 | 수집을 중지하고 연구실 API 주소·키·접근 허용 여부 확인 |
+| HISTORY_DEFERRED | 공통 대기로 해당 센서의 Direct 조회가 보류됨. 직전 성공 시각과 확정 사유를 유지하며 같은 종료 시각 또는 이후 구간을 확인하면 보류 해제 |
 | HTTP 429/503 | 재시도 시각과 중복 워커 유무 |
 | HISTORY_CONNECTION_FAILED | OCI에서 연구실 서버까지 네트워크 연결 |
 | INVALID_HISTORY_RESPONSE | 실제 연구실 응답과 API 명세 |
@@ -126,6 +129,34 @@ API와 워커를 안전하게 정지하는 등 배포 담당자와 작업을 조
 `sudo systemctl stop senseloop-research-worker`.
 자동 재시작까지 중지하려면 배포 담당자가 `sudo systemctl disable --now senseloop-research-worker`를 사용한다.
 DB 삭제나 초기화, API 서비스 중단으로 해결하지 않는다.
+
+## 네트워크 장애 중 실기기 서버 확인
+
+연구실 접속 장애가 의심될 때는 history·map 워커의 자동 수집을 중지한 상태에서 확인한다.
+외부에서 SenseLoop에 접속하는 경로와 OCI에서 연구실로 나가는 경로를 각각 검사한다.
+아래 조회는 서비스 재시작이나 history 수집, Mobile 전송을 하지 않는다.
+
+```bash
+git rev-parse --short HEAD
+systemctl show -p Id -p LoadState -p ActiveState senseloop-{backend,analysis-worker,research-worker,map-worker}.service
+curl -sS --max-time 8 http://127.0.0.1:8000/health
+```
+
+연구실과 협의한 연결 점검은 OCI와 별도 네트워크에서 각각 한 번만 실행한다.
+`RESEARCH_BASE_URL`은 승인된 기본 주소로 지정한다. API 키를 포함하거나 전체 환경 설정을 출력하지 않는다.
+
+```bash
+date -Is
+curl -sS --connect-timeout 5 --max-time 15 --retry 0 -o /dev/null -w 'dashboard HTTP %{http_code} (%{time_total}s)\n' "${RESEARCH_BASE_URL:?}/sensor/dashboard/"
+```
+
+대시보드 응답만으로 키 인증이나 수집 성공을 확정할 수 없다. 시간 초과 시 반복 조회를 피하고
+점검 시각과 네트워크별 결과를 연구실과 대조한다. 연결·접근 허용이 확인된 후에만 기존 DB로
+단일 수집 워커를 재개하고 실제 구간 완료, 저장된 커서, 관리자 최신 시각을 확인한다.
+
+`oci_field_test.py`는 최초 분석 워커 분리용이다. 이미 분리한 서버에서 다시 실행하지 않는다.
+후속 배포는 진행 중인 세션과 미확정 보상을 확인하고 DB 온라인 백업 후 기존 서비스 구성을
+유지한다. 외부 연결이 복구되기 전에는 API·분석만 갱신하고 기존 수집 중지 상태를 보존한다.
 
 ## 현장 BLE 체크포인트 운영 확인
 

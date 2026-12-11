@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from sensor_analysis.history import canonical_sensor
 
 UTC = timezone.utc
-KINDS = frozenset({"OBSERVATION", "VERIFIED_NEGATIVE", "FINAL_COMPLETION",
+KINDS = frozenset({"OBSERVATION", "VERIFIED_NEGATIVE", "NEGATIVE_RETRACTED", "FINAL_COMPLETION",
                    "DIRECT_HISTORY", "MOBILE_HISTORY"})
 
 

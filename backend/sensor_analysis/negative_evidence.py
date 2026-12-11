@@ -82,6 +82,31 @@ def parse_verified_negative(sensor, session, user, status, payload, *, as_of):
         return None
 
 
+def read_negative_retractions(db, *, sensors, as_of):
+    """Earliest confirmed conflict per session. Older databases may lack the audit."""
+    ids = tuple(sensors)
+    if not ids or not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='observation_audit'"
+    ).fetchone():
+        return {}
+    marks = ",".join("?" for _ in ids)
+    result = {}
+    for session, event, conflict, stored, verified in db.execute(
+        f"""SELECT a.session_id,a.event_id,a.ghost_conflict,a.stored_at,a.verified_at
+            FROM observation_audit a JOIN attempts t ON t.session_id=a.session_id
+            WHERE t.sensor_id IN ({marks}) AND a.ghost_conflict IN ('BEFORE_REWARD','AFTER_REWARD')
+            ORDER BY a.stored_at,a.event_id""", ids,
+    ):
+        # A recovery-time audit of a legacy event may have no server timestamp.
+        # Never substitute a measurement timestamp for the time the server knew.
+        known = max(filter(None, (aware_timestamp(stored), aware_timestamp(verified))), default=None)
+        if known is None or known <= as_of:
+            result.setdefault(session, {"session_id": session, "event_id": event,
+                                        "ghost_conflict": conflict,
+                                        "retracted_at": known.isoformat() if known else None})
+    return result
+
+
 def read_verified_negatives(db: sqlite3.Connection, *, sensors, as_of: datetime):
     """Read one immutable negative event per server session, through the cutoff.
 
@@ -97,7 +122,7 @@ def read_verified_negatives(db: sqlite3.Connection, *, sensors, as_of: datetime)
         return ()
     marks = ",".join("?" for _ in ids)
     records = {}
-    conflicts = set()
+    conflicts = set(read_negative_retractions(db, sensors=ids, as_of=as_of))
     for sensor, session, user, state, raw in db.execute(
         f"""SELECT sensor_id,session_id,user_id,status,snapshot
             FROM attempts WHERE sensor_id IN ({marks})

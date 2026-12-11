@@ -1,3 +1,4 @@
+import io
 import json
 import sqlite3
 from contextlib import closing
@@ -7,6 +8,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch, sentinel
 
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
+
+from history_client import HistoryClient
+from sensor_read_model import read_direct_snapshots
 from direct_history_batch import DirectBatchResult
 from direct_sync_worker import run_cycle, run_sync_cycle
 
@@ -93,6 +99,84 @@ class DirectSyncWorkerTest(unittest.TestCase):
                                INTERVAL, clock=lambda: NOW + timedelta(minutes=59))
         self.assertEqual(first[0]["retryAt"], again[0]["retryAt"])
         request.assert_called_once()
+
+    @patch("history_client.sleep")
+    @patch("history_client.urlopen")
+    def test_denied_key_stops_both_modes_and_survives_restart(self, request, _):
+        for code, retry_header, delay in ((401, "10", 3600), (403, "7200", 7200)):
+            with self.subTest(code=code):
+                path = self.path.with_name(f"{code}.db")
+                request.reset_mock()
+                request.side_effect = HTTPError("https://research.example", code, "Denied",
+                                                {"Retry-After": retry_header}, None)
+                def run(stamp):
+                    return run_sync_cycle(path, HistoryClient("https://research.example", "test-key"),
+                                          INTERVAL, clock=lambda: stamp)
+                first, = run(NOW)
+                self.assertEqual({"sensor 01": f"HTTP {code}"}, first["failureReasons"])
+                self.assertEqual(33, len(first["deferredSensors"]))
+                until = NOW + timedelta(seconds=delay)
+                self.assertEqual(until.isoformat(), first["retryAt"])
+                run(until - timedelta(seconds=1))
+                request.assert_called_once()
+                run(until)
+                self.assertEqual(2, request.call_count)
+
+    @patch("history_client.sleep")
+    @patch("history_client.urlopen")
+    def test_outage_defers_only_unchecked_direct_coverage_until_resumed(self, request, _):
+        def success(req, timeout):
+            q = parse_qs(urlsplit(req.full_url).query)
+            sensor = q["sensor"][0]
+            age = 600 if sensor == "sensor 03" else 10
+            end = datetime.fromisoformat(q["end"][0])
+            return io.BytesIO(json.dumps({"rows": [{"sensor": sensor, "mode": "direct",
+                "timestamp": end.timestamp() - age, "temp": 22, "co2": 501}]}).encode())
+        def run(stamp):
+            return run_cycle(self.path, HistoryClient("https://research.example", "key"),
+                             INTERVAL, clock=lambda: stamp)
+        def read(stamp):
+            with closing(sqlite3.connect(self.path)) as db:
+                return read_direct_snapshots(db, as_of=stamp)
+        request.side_effect = success
+        self.assertTrue(run(NOW)[0]["complete"])
+        old = read(NOW)
+        self.assertEqual("LOW", old["sensor 02"].need_level)
+        self.assertIsNotNone(old["sensor 03"].reason)
+        request.reset_mock()
+        request.side_effect = TimeoutError()
+        report, = run(NOW + INTERVAL)
+        request.assert_called_once()
+        self.assertEqual(33, len(report["deferredSensors"]))
+        outage = read(NOW + INTERVAL)
+        self.assertEqual("HISTORY_CONNECTION_FAILED", outage["sensor 01"].unavailable_reason)
+        self.assertEqual(old, read(NOW))
+        for sensor in report["deferredSensors"]:
+            self.assertFalse(outage[sensor].latest_available)
+            self.assertEqual("HISTORY_DEFERRED", outage[sensor].unavailable_reason)
+            self.assertIsNone(outage[sensor].failed_at)
+            self.assertEqual(old[sensor].checked_at, outage[sensor].checked_at)
+            self.assertEqual(old[sensor].reason, outage[sensor].reason)
+        self.assertIsNone(outage["sensor 02"].need_level)
+        request.side_effect = success
+        self.assertTrue(all(r["complete"] for r in run(NOW + 2*INTERVAL)))
+        self.assertTrue(all(s.latest_available for s in read(NOW + 2*INTERVAL).values()))
+
+    @patch("history_client.sleep")
+    @patch("history_client.urlopen")
+    def test_mobile_rejection_does_not_invalidate_completed_direct(self, request, _):
+        def reject_mobile(req, timeout):
+            if parse_qs(urlsplit(req.full_url).query)["mode"] == ["mobile"]:
+                raise HTTPError(req.full_url, 403, "Denied", {}, None)
+            return io.BytesIO(b'{"rows":[]}')
+        request.side_effect = reject_mobile
+        direct, mobile = run_sync_cycle(self.path, HistoryClient("https://research.example", "key"),
+                                        INTERVAL, clock=lambda: NOW)
+        self.assertTrue(direct["complete"])
+        self.assertEqual({"sensor 01": "HTTP 403"}, mobile["failureReasons"])
+        self.assertEqual(35, request.call_count)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertTrue(all(s.latest_available for s in read_direct_snapshots(db, as_of=NOW).values()))
 
     @patch("direct_sync_worker.collect_direct_batch", return_value=COMPLETE)
     def test_existing_outage_coalesces_only_adjacent_jobs_without_saved_pages(self, collect):

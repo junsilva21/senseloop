@@ -28,7 +28,7 @@ UTC = timezone.utc
 DEFAULT_INTERVAL_SECONDS = SETTINGS.reevaluation_interval_seconds
 DEFAULT_RETRY_SECONDS = 60
 REQUEST_BATCH_LIMIT = 1000
-BLE_KINDS = frozenset({"OBSERVATION", "VERIFIED_NEGATIVE"})
+BLE_KINDS = frozenset({"OBSERVATION", "VERIFIED_NEGATIVE", "NEGATIVE_RETRACTED"})
 
 
 class AnalysisOwnerUnavailable(RuntimeError):
