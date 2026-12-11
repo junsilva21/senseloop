@@ -112,10 +112,13 @@ def observation_detail(db, session_id):
         counts[key] += count
     total = sum(counts.values())
     summary = " · ".join(f"{escape(key)} {count}건" for key, count in sorted(counts.items())) or "저장된 관측 없음"
+    audited = has_table(db, "observation_audit")
+    note = ("서버 시각이 없는 과거 관측은 미기록으로 표시합니다." if audited
+            else "개별 관측의 서버 수신·영속 저장 시각은 현재 미기록입니다.")
     html = [
         "<h4>사건 A · 개별 BLE 관측</h4>",
         f"<p>저장된 관측 {total}건 · {summary}</p>",
-        '<p class="muted">저장된 행 기준이며 재전송 횟수는 아닙니다. 개별 관측의 서버 수신·영속 저장 시각은 현재 미기록입니다. 관측 자격은 서버 기록, 파싱 여부와 측정 시각은 단말 제출값으로 별도 표시합니다.</p>',
+        f'<p class="muted">재전송은 한 건으로 집계합니다. {note} 측정 시각과 파싱 여부는 단말 제출값입니다.</p>',
     ]
     if not total:
         return "".join(html)
@@ -123,8 +126,15 @@ def observation_detail(db, session_id):
     # Register only on this connection; does not write schema or persisted data.
     # Invalid/unconfirmed times yield SQL NULL, which sorts last in DESC order.
     db.create_function("senseloop_admin_observed_us", 1, observed_microseconds, deterministic=True)
-    for event_id, payload, qualification, reason in db.execute(
-        """SELECT event_id,payload,qualification,reason FROM observations WHERE session_id=?
+    fields_sql = "a.received_at,a.stored_at,a.verified_at,a.ghost_conflict" if audited else "NULL,NULL,NULL,NULL"
+    join_sql = "LEFT JOIN observation_audit a USING(session_id,event_id)" if audited else ""
+    if audited:
+        for conflict, count in db.execute("""SELECT ghost_conflict,count(*) FROM observation_audit
+                WHERE session_id=? AND ghost_conflict IS NOT NULL GROUP BY ghost_conflict""", (session_id,)):
+            action = "기존 보상 유지" if conflict == "AFTER_REWARD" else "지급 차단"
+            html.append(f"<p><strong>GHOST 판정과 상충하는 관측 {count}건 · {action}</strong></p>")
+    for event_id, payload, qualification, reason, received, stored, verified, conflict in db.execute(
+        f"""SELECT event_id,payload,qualification,reason,{fields_sql} FROM observations {join_sql} WHERE session_id=?
            ORDER BY senseloop_admin_observed_us(CASE WHEN json_valid(payload) THEN json_extract(payload,'$.observedAt') END)
                     DESC, event_id ASC LIMIT ?""", (session_id, RECENT_OBSERVATIONS),
     ):
@@ -133,11 +143,14 @@ def observation_detail(db, session_id):
         fields = (
             text(event_id), local_stamp(event.get("observedAt")), local_stamp(event.get("measuredAt")),
             text(event.get("phase")), escape(label), text(reason, "—"),
+            local_stamp(received), local_stamp(stored), local_stamp(verified),
+            {"BEFORE_REWARD": "지급 전", "AFTER_REWARD": "지급 후"}.get(conflict, "—"),
             flag(event.get("targetObserved")), flag(event.get("packetParsed")),
             numeric(event.get("distanceMeters"), " m"), numeric(event.get("accuracyMeters"), " m"),
         )
         rows.append("<tr>" + "".join(f"<td>{item}</td>" for item in fields) + "</tr>")
     headings = ("이벤트", "관측 시각(KST)", "제출 측정 시각(KST)", "단말 단계", "서버 자격", "서버 제외 사유",
+                "서버 수신(KST)", "서버 저장(KST)", "서버 검증(KST)", "GHOST 모순",
                 "대상 관측 주장", "파싱 주장", "거리 주장", "정확도 주장")
     html.append(f"<p>최근 {len(rows)}건 / 전체 {total}건 (관측 시각 기준, 최대 {RECENT_OBSERVATIONS}건)</p>")
     html.append('<div class="table-wrap"><table><thead><tr>' +

@@ -414,6 +414,11 @@ def prepare_attempts(db):
         qualification TEXT, reason TEXT,
         PRIMARY KEY (session_id, event_id)
     )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS observation_audit (
+        session_id TEXT NOT NULL, event_id TEXT NOT NULL,
+        received_at TEXT, stored_at TEXT, verified_at TEXT, ghost_conflict TEXT,
+        PRIMARY KEY (session_id, event_id)
+    )""")
     db.execute("""CREATE TABLE IF NOT EXISTS mission_monsters (
         session_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL UNIQUE,
         user_id TEXT NOT NULL, sensor_id TEXT NOT NULL,
@@ -783,6 +788,11 @@ def qualify_observation(event, row, snapshot, received):
         deadline = min(deadline, termination["occurredAt"])
     if deadline and safety:
         deadline = min(deadline, safety["appliedAt"])
+    if deadline and snapshot.get("cancelledAt"):
+        deadline = min(deadline, snapshot["cancelledAt"])
+    sealed_ms = snapshot.get("completion", {}).get("submission", {}).get("conditionMetOffsetMs")
+    if active and sealed_ms is not None and event.offsetMs > sealed_ms:
+        return None, "OBSERVATION_TIME_INVALID"
     if not anchor or not deadline:
         return None, "OBSERVATION_TIME_INVALID"
     anchor_at = datetime.fromisoformat(anchor)
@@ -820,6 +830,23 @@ def qualify_observation(event, row, snapshot, received):
     return ("ACTIVE_QUALIFIED" if valid else "SESSION_ONLY"), None
 
 
+def target_by_seal(qualification, offset_ms, sealed_ms):
+    # GPS_PENDING offsets have a different anchor and always precede ACTIVE.
+    return qualification == "PRE_ACTIVE_GHOST_EXCLUSION" or (
+        qualification in ("SESSION_ONLY", "ACTIVE_QUALIFIED") and offset_ms <= sealed_ms
+    )
+
+
+def block_ghost_reward(db, session_id, event_ids):
+    db.execute("""UPDATE attempts SET status='FAILED', reason='COMPLETION_EVIDENCE_INVALID'
+                  WHERE session_id=? AND status='REWARD_PENDING'""", (session_id,))
+    # Pre-migration observations have no recorded server timestamps.
+    db.executemany("""INSERT INTO observation_audit (session_id,event_id,ghost_conflict)
+                      VALUES (?,?,'BEFORE_REWARD')
+                      ON CONFLICT(session_id,event_id) DO UPDATE SET ghost_conflict='BEFORE_REWARD'""",
+                   ((session_id, event_id) for event_id in event_ids))
+
+
 @app.post("/api/v1/attempts/{sessionId}/observations")
 def submit_observations(sessionId: str, body: ObservationBatch, credentials=Depends(bearer)):
     received = datetime.fromisoformat(now())
@@ -837,6 +864,8 @@ def submit_observations(sessionId: str, body: ObservationBatch, credentials=Depe
             return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
 
         snapshot = json.loads(row["snapshot"])
+        submission = snapshot.get("completion", {}).get("submission", {})
+        pending_conflicts = []
         for event in body.events:
             key = (sessionId, event.eventId)
             payload = json.dumps(event.model_dump(mode="json"), sort_keys=True)
@@ -846,10 +875,23 @@ def submit_observations(sessionId: str, body: ObservationBatch, credentials=Depe
             ).fetchone()
             if prior is None:
                 qualification, reason = qualify_observation(event, row, snapshot, received)
+                verified = now()
                 db.execute(
                     "INSERT INTO observations (session_id,event_id,payload,qualification,reason) VALUES (?,?,?,?,?)",
                     (*key, payload, qualification, reason),
                 )
+                stored = now()
+                conflict = None
+                if (reason is None and submission.get("outcomeClaim") == "NEGATIVE_COMPLETE"
+                        and target_by_seal(qualification, event.offsetMs, submission["conditionMetOffsetMs"])):
+                    if row["status"] == "REWARD_PENDING":
+                        pending_conflicts.append(event.eventId)
+                    elif row["status"] == "COMPLETED":
+                        conflict = "AFTER_REWARD"
+                db.execute("""INSERT INTO observation_audit
+                    (session_id,event_id,received_at,stored_at,verified_at,ghost_conflict)
+                    VALUES (?,?,?,?,?,?)""", (*key, received.isoformat(timespec="microseconds"),
+                                               stored, verified, conflict))
                 result = "REJECTED" if reason else "STORED"
                 if qualification == "ACTIVE_QUALIFIED" and reason is None:
                     # Event IDs are unique within the session and have no length limit.
@@ -866,6 +908,8 @@ def submit_observations(sessionId: str, body: ObservationBatch, credentials=Depe
                 "eventId": event.eventId, "status": result,
                 "reasonCode": reason, "qualification": qualification,
             })
+        if pending_conflicts:
+            block_ghost_reward(db, sessionId, pending_conflicts)
         if row["status"] == "COMPLETION_PENDING":
             pending_reward = reconcile_pending_completion(db, row)
     if pending_reward is not None:
@@ -889,7 +933,7 @@ class SubmissionFix(BaseModel):
 
 class ObservationManifest(BaseModel):
     complete: bool
-    targetEventCount: int | None = Field(default=None, ge=0, strict=True)
+    targetEventCount: int = Field(ge=0, strict=True)
     eventIds: list[str]
     sealedAtOffsetMs: int = Field(ge=0)
 
@@ -963,35 +1007,29 @@ def valid_completion_scan(body, settings):
     )
 
 
-def ghost_completion_error(body, stored, settings, required_ms):
-    if (
-        "miningDamageUnitsPerMs" not in settings
-        or body.targetObserved
-        or body.preActiveTargetObserved
-        or body.activeQualifiedTargetObserved
+def sealed_targets(db, session_id, sealed_ms):
+    targets = {}
+    for item in db.execute(
+        """SELECT event_id, qualification, payload FROM observations
+           WHERE session_id=? AND reason IS NULL""", (session_id,),
     ):
-        return "COMPLETION_EVIDENCE_INVALID"
-    for item in stored.values():
-        if item["qualification"] not in (
-            "PRE_ACTIVE_GHOST_EXCLUSION", "SESSION_ONLY", "ACTIVE_QUALIFIED",
-        ):
-            continue
         event = json.loads(item["payload"])
-        if event["phase"] == "GPS_PENDING" or event["offsetMs"] <= body.observationManifest.sealedAtOffsetMs:
-            return "COMPLETION_EVIDENCE_INVALID"
+        if target_by_seal(item["qualification"], event["offsetMs"], sealed_ms):
+            targets[item["event_id"]] = (item["qualification"], event)
+    return targets
 
+
+def strict_negative_ms(body, targets):
+    # Negative time ends at the first real sighting, even without a usable packet.
+    cutoff = min((0 if kind == "PRE_ACTIVE_GHOST_EXCLUSION" else event["offsetMs"]
+                  for kind, event in targets.values()), default=body.conditionMetOffsetMs)
     fixes = {fix.fixId: fix for fix in body.gpsFixes}
-    strict_ms = sum(
-        interval.endOffsetMs - interval.startOffsetMs
+    return sum(
+        max(0, min(interval.endOffsetMs, cutoff) - interval.startOffsetMs)
         for interval in body.gpsIntervals
         if (fix := fixes[interval.fixId]).accuracyMeters <= 20
         and fix.distanceMeters + fix.accuracyMeters <= 40
     )
-    if body.qualifiedNegativeScanMs != strict_ms:
-        return "COMPLETION_EVIDENCE_INVALID"
-    if strict_ms < required_ms:
-        return "CONDITIONS_NOT_MET"
-    return None
 
 
 def completion_error(db, row, body, received, settings):
@@ -1001,45 +1039,42 @@ def completion_error(db, row, body, received, settings):
     manifest = body.observationManifest
     if (
         truncate_to_milliseconds(body.activeAnchorAt) != truncate_to_milliseconds(anchor)
-        or not body.conditionMetOffsetMs <= manifest.sealedAtOffsetMs <= body.evidencePersistedOffsetMs
-        or body.conditionMetOffsetMs > active_ms
+        or manifest.sealedAtOffsetMs != body.conditionMetOffsetMs
+        or not body.conditionMetOffsetMs <= body.evidencePersistedOffsetMs <= active_ms
+        or body.qualifiedNegativeScanMs > body.totalValidScanMs
         or body.evidencePersistedOffsetMs > elapsed_ms
         or not manifest.complete
         or manifest.eventIds != body.observedEventIds
-        or (manifest.targetEventCount is not None and manifest.targetEventCount != len(manifest.eventIds))
+        or manifest.targetEventCount != len(manifest.eventIds)
         or len(set(manifest.eventIds)) != len(manifest.eventIds)
         or not valid_completion_scan(body, settings)
     ):
         return "COMPLETION_EVIDENCE_INVALID"
 
-    rows = db.execute(
-        "SELECT event_id, qualification, payload FROM observations WHERE session_id=? AND reason IS NULL",
-        (row["session_id"],),
-    )
-    stored = {item["event_id"]: item for item in rows}
-    if any(event_id not in stored for event_id in manifest.eventIds):
-        return "OBSERVATION_EVIDENCE_INCOMPLETE"
-    eligible = {}
-    for item in stored.values():
-        if item["qualification"] == "ACTIVE_QUALIFIED":
-            event = json.loads(item["payload"])
-            if event["offsetMs"] <= body.conditionMetOffsetMs:
-                eligible[item["event_id"]] = event
-    ghost = body.outcomeClaim == "NEGATIVE_COMPLETE"
-    if ghost:
-        if body.evidencePersistedOffsetMs > active_ms:
+    targets = sealed_targets(db, row["session_id"], body.conditionMetOffsetMs)
+    eligible = {key: event for key, (kind, event) in targets.items() if kind == "ACTIVE_QUALIFIED"}
+    if body.outcomeClaim == "NEGATIVE_COMPLETE":
+        if ("miningDamageUnitsPerMs" not in settings or targets or manifest.eventIds
+                or body.targetObserved or body.preActiveTargetObserved or body.activeQualifiedTargetObserved):
             return "COMPLETION_EVIDENCE_INVALID"
-        required_ms = json.loads(row["snapshot"]).get("ghostScanRequiredMs", GHOST_SCAN_REQUIRED_MS)
-        reason = ghost_completion_error(body, stored, settings, required_ms)
-        if reason:
-            return reason
-    elif (
-        not body.targetObserved
-        or not body.activeQualifiedTargetObserved
-        or not eligible
-        or not eligible.keys() <= set(manifest.eventIds)
-    ):
+    else:
+        ids = set(manifest.eventIds)
+        if not body.targetObserved or not body.activeQualifiedTargetObserved or not ids:
+            return "COMPLETION_EVIDENCE_INVALID"
+        if targets.keys() - ids:
+            return "COMPLETION_EVIDENCE_INVALID"
+        if ids - targets.keys():
+            return "OBSERVATION_EVIDENCE_INCOMPLETE"
+        pre_active = any(kind == "PRE_ACTIVE_GHOST_EXCLUSION" for kind, _ in targets.values())
+        if not eligible or body.preActiveTargetObserved != pre_active:
+            return "COMPLETION_EVIDENCE_INVALID"
+
+    if "miningDamageUnitsPerMs" in settings and body.qualifiedNegativeScanMs != strict_negative_ms(body, targets):
         return "COMPLETION_EVIDENCE_INVALID"
+    if body.outcomeClaim == "NEGATIVE_COMPLETE":
+        required_ms = json.loads(row["snapshot"]).get("ghostScanRequiredMs", GHOST_SCAN_REQUIRED_MS)
+        if body.qualifiedNegativeScanMs < required_ms:
+            return "CONDITIONS_NOT_MET"
 
     damage_per_ms = settings.get("miningDamageUnitsPerMs")
     if damage_per_ms is not None:
@@ -1123,8 +1158,6 @@ def accept_completion(sessionId, user_id, body, received):
 
         snapshot = json.loads(row["snapshot"])
         payload = body.model_dump(mode="json")
-        if body.observationManifest.targetEventCount is None:
-            payload["observationManifest"].pop("targetEventCount")
         existing = snapshot.get("completion")
         if existing:
             previous_manifest = existing["submission"]["observationManifest"]
@@ -1181,6 +1214,10 @@ def queue_verified_reward(db, row, snapshot, verified_at):
 
 def frozen_submission(completion):
     submitted = completion["submission"].copy()
+    # Only previously frozen payloads may predate the required count.
+    manifest = submitted["observationManifest"]
+    if "targetEventCount" not in manifest:
+        submitted["observationManifest"] = {**manifest, "targetEventCount": len(manifest["eventIds"])}
     if not completion.get("bonusHitsProvided", "bonusHits" in submitted):
         submitted.pop("bonusHits", None)
     return CompletionSubmission.model_validate(submitted)
@@ -1250,6 +1287,12 @@ def field_gap_amount_units(db, sensor_id, completed, policy_version):
 def finalize_completion(db, row, body, snapshot):
     user_id = row["user_id"]
     sessionId = row["session_id"]
+    # Re-read under the same write lock as settlement, including recovery after a crash.
+    if body.outcomeClaim == "NEGATIVE_COMPLETE":
+        conflicts = sealed_targets(db, sessionId, body.conditionMetOffsetMs)
+        if conflicts:
+            block_ghost_reward(db, sessionId, conflicts)
+            return session_view(db, find_attempt(db, user_id, sessionId), now())
     completed = now()
     economy.settle_production(db, user_id, completed, f"acquire:{sessionId}")
     grants = []
@@ -1371,9 +1414,11 @@ def cancel_attempt(sessionId: str, body: CancelRequest, credentials=Depends(bear
             "INSERT INTO attempt_cancellations (user_id, request_id, session_id, reason) VALUES (?, ?, ?, ?)",
             (user_id, request_id, sessionId, body.reasonCode),
         )
+        snapshot = json.loads(row["snapshot"])
+        snapshot["cancelledAt"] = stamp
         db.execute(
-            "UPDATE attempts SET status='CANCELLED', reason=? WHERE session_id=?",
-            (body.reasonCode, sessionId),
+            "UPDATE attempts SET status='CANCELLED', reason=?, snapshot=? WHERE session_id=?",
+            (body.reasonCode, json.dumps(snapshot), sessionId),
         )
         return session_view(db, find_attempt(db, user_id, sessionId), stamp)
 
