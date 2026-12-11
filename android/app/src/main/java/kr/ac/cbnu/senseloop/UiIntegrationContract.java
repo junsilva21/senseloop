@@ -32,11 +32,17 @@ public interface UiIntegrationContract {
         public final Event event;
         public final String identifier;
         public final String requestId;
+        public final String listId;
 
         public ActionRequest(Event event, String identifier, String requestId) {
+            this(event, identifier, requestId, null);
+        }
+
+        public ActionRequest(Event event, String identifier, String requestId, String listId) {
             this.event = event;
             this.identifier = identifier == null ? "" : identifier;
             this.requestId = requestId;
+            this.listId = listId;
         }
     }
 
@@ -117,13 +123,21 @@ public interface UiIntegrationContract {
         public final Integer recommendationScore; // null for manual/undetermined
         public final boolean eligible;
         public final long cooldownRemainingMs;
+        public final String listId;
         public MissionItem(String sensorId, String locationName, String participationMode,
                            String unavailableReason, Integer recommendationScore,
                            boolean eligible, long cooldownRemainingMs) {
+            this(sensorId, locationName, participationMode, unavailableReason, recommendationScore,
+                    eligible, cooldownRemainingMs, null);
+        }
+        public MissionItem(String sensorId, String locationName, String participationMode,
+                           String unavailableReason, Integer recommendationScore,
+                           boolean eligible, long cooldownRemainingMs, String listId) {
             this.sensorId = sensorId; this.locationName = locationName;
             this.participationMode = participationMode; this.unavailableReason = unavailableReason;
             this.recommendationScore = recommendationScore; this.eligible = eligible;
             this.cooldownRemainingMs = cooldownRemainingMs;
+            this.listId = listId;
         }
     }
 

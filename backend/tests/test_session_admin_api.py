@@ -975,10 +975,58 @@ class SessionAndAdminApiTest(TestCase):
             self.assertEqual(1, db.execute("SELECT COUNT(*) FROM research_upload_conflicts").fetchone()[0])
         detail = self.client.get("/admin/attempts/" + session["sessionId"], params={"includeEvidence": True}).json()
         self.assertEqual("basis-first", detail["temperatureBasisVersion"])
+        self.assertEqual("basis-first", detail["temperatureDecision"]["basisVersion"])
+        self.assertEqual(completed["reward"]["monster"]["element"], detail["temperatureDecision"]["element"])
         self.assertEqual(["upload-1"], detail["observedEventRefs"][0]["clientUploadIds"])
         self.assertEqual(completed["reward"], detail["reward"])
         self.assertEqual(completed["reward"]["cooldownUntil"], detail["cooldownUntil"])
 
+
+    def test_mission_audit_keeps_issued_rank_and_records_approved_and_rejected_starts(self):
+        url = "/api/v1/missions?view=recommended"
+        first = self.client.get(url, headers=self.player).json()
+        second = self.client.get(url, headers=self.player).json()
+        self.assertNotEqual(first["listId"], second["listId"])
+        selected = first["items"][0]
+        body = {"requestId": str(uuid4()), "sensorId": selected["sensorId"],
+                "coreRuleVersion": "ghost-core-v2", "listId": first["listId"]}
+        first_start = self.client.post("/api/v1/attempts", headers=self.player, json=body)
+        self.assertEqual(201, first_start.status_code, first_start.text)
+        session = first_start.json()["sessionId"]
+        replay = self.client.post("/api/v1/attempts", headers=self.player, json=body)
+        self.assertEqual(session, replay.json()["sessionId"])
+        refused = self.client.post("/api/v1/attempts", headers=self.player,
+                                   json={**body, "requestId": str(uuid4())})
+        self.assertEqual("SESSION_ALREADY_OCCUPIED", refused.json()["error"]["code"])
+        legacy_request = {key: value for key, value in body.items() if key != "listId"}
+        legacy_request["requestId"] = str(uuid4())
+        legacy = self.client.post("/api/v1/attempts", headers=self.player, json=legacy_request)
+        self.assertEqual("SESSION_ALREADY_OCCUPIED", legacy.json()["error"]["code"])
+        other = self.register()
+        foreign = self.client.post("/api/v1/attempts", headers=other,
+                                   json={**body, "requestId": str(uuid4()), "coreRuleVersion": "wrong"})
+        self.assertEqual("CONFIG_VERSION_MISMATCH", foreign.json()["error"]["code"])
+        history_url = f"/admin/sensors/{selected['sensorId']}/start-history"
+        listing_url = "/admin/audit/mission-lists/" + first["listId"]
+        for private in (history_url, listing_url, "/admin/audit/temperature"):
+            self.assertIn(self.client.get(private).status_code, (401, 403))
+        self.login()
+        listing = self.client.get(listing_url).json()
+        self.assertEqual(1, listing["items"][0]["rank"])
+        self.assertEqual(selected["recommendationScore"], listing["items"][0]["recommendationScore"])
+        self.assertEqual(selected["sensorId"], listing["items"][0]["sensorId"])
+        foreign, legacy, denied, approved = self.client.get(history_url).json()["items"]
+        self.assertIsNone(foreign["listId"])
+        self.assertEqual("UNMATCHED_LIST_ID", foreign["link"])
+        self.assertEqual((second["listId"], "LATEST_ISSUED"), (legacy["listId"], legacy["link"]))
+        self.assertEqual("SESSION_ALREADY_OCCUPIED", denied["result"])
+        self.assertEqual("APPROVED", approved["result"])
+        self.assertEqual((session, first["listId"], 1, "EXPLICIT"),
+                         (approved["sessionId"], approved["listId"], approved["rank"], approved["link"]))
+        self.assertEqual(listing["userPseudonym"], approved["userPseudonym"])
+        detail = self.client.get("/admin/attempts/" + session).json()
+        self.assertEqual(first["listId"], detail["startSnapshot"]["selection"]["listId"])
+        self.assertEqual([], self.client.get("/admin/audit/temperature").json()["items"])
 
     def test_map_template_and_gps_use_only_approved_current_installation_coordinates(self):
         template = Path(__file__).resolve().parents[1] / "sensor_registry.map.example.json"
@@ -1057,10 +1105,12 @@ class SessionAndAdminApiTest(TestCase):
                 self.assertFalse(items[sensor]["eligible"])
             started = self.start(sensor="sensor 01")
             self.assertEqual(36.62, started["sensorBinding"]["latitude"])
+            version = started["sensorBinding"]["coordinateVersion"]
 
             self.login()
             detail_path = "/admin/sensors/sensor%2001"
             detail = self.client.get(detail_path).json()
+            self.assertEqual(2, len(detail["coordinateHistory"]))
             self.assertTrue(detail["mapSync"]["latestAvailable"])
             self.assertEqual("AVAILABLE", detail["mapSync"]["coordinateStatus"])
             conflict = self.client.get("/admin/sensors/sensor%2003").json()
@@ -1075,6 +1125,7 @@ class SessionAndAdminApiTest(TestCase):
             self.assertEqual("HTTP_503", failed["mapSync"]["error"])
             self.assertFalse(failed["mapSync"]["latestAvailable"])
             self.assertEqual("PENDING", failed["sensorState"])
+            self.assertEqual(detail["coordinateHistory"], failed["coordinateHistory"])
 
             self.clock += timedelta(minutes=2)
             client.fetch.side_effect = None
@@ -1082,6 +1133,23 @@ class SessionAndAdminApiTest(TestCase):
             sync_map(database_path(), client, clock=lambda: self.clock)
             assert_uri = "/api/v1/attempts/" + started["sessionId"]
             self.assertEqual(started["sensorBinding"], self.client.get(assert_uri, headers=self.player).json()["sensorBinding"])
+            self.client.get("/api/v1/missions?view=all", headers=self.player)
+            current = self.client.get(detail_path).json()["coordinateHistory"]
+            self.assertEqual(4, len(current))
+            self.assertEqual(36.64, current[0]["latitude"])
+            self.assertEqual("MISSION", current[0]["purpose"])
+            self.assertNotEqual(version, current[0]["coordinateVersion"])
+            gps = {
+                "requestId": str(uuid4()), "latitude": 36.64, "longitude": 127.45,
+                "accuracyMeters": 5, "measuredAt": self.clock.isoformat(), "fixAgeMs": 0,
+            }
+            self.assertEqual(422, self.client.post(assert_uri + "/gps", headers=self.player, json=gps).status_code)
+            gps["latitude"] = 36.62
+            accepted = self.client.post(assert_uri + "/gps", headers=self.player, json=gps)
+            self.assertEqual(200, accepted.status_code, accepted.text)
+            proof = self.client.get("/admin/attempts/" + started["sessionId"]).json()["gpsValidation"]["coordinateProof"]
+            self.assertEqual((version, "HAVERSINE", 0.0),
+                             (proof["coordinateVersion"], proof["method"], proof["distanceMeters"]))
             omitted = self.client.get("/admin/sensors/sensor%2002").json()
             self.assertFalse(omitted["mapSync"]["presentInLatestSuccess"])
             self.assertEqual("MAP_SENSOR_NOT_IN_LATEST_RESPONSE", omitted["mapSync"]["error"])

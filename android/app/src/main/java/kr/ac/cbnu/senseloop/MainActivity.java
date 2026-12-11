@@ -641,7 +641,8 @@ public class MainActivity extends Activity {
         pendingStartRequestId = UUID.randomUUID().toString();
         bindDetail();
         integrations.dispatch(new UiIntegrationContract.ActionRequest(
-                UiIntegrationContract.Event.START_MISSION, selectedSensor, pendingStartRequestId));
+                UiIntegrationContract.Event.START_MISSION, selectedSensor, pendingStartRequestId,
+                liveSelectedMission == null ? null : liveSelectedMission.listId));
     }
 
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {

@@ -81,7 +81,7 @@ final class BackendUiAdapter implements UiIntegrationContract {
         for (MissionDto mission : response.getBody()) {
             missions.add(new MissionItem(mission.sensorId, mission.locationName, mission.participationMode,
                     mission.unavailableReason, mission.recommendationScore, mission.eligible,
-                    mission.cooldownRemainingMs));
+                    mission.cooldownRemainingMs, mission.listId));
         }
         return () -> activity.applyMissionList(manual, missions);
     }

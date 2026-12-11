@@ -8,9 +8,22 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from direct_history_pipeline import collect_direct_window
-from game_temperature import current_basis, publish_temperature_basis, request_temperature_recheck, type7
+from game_temperature import (
+    current_basis, publish_temperature_basis, read_evaluations, request_temperature_recheck, type7,
+)
 from history_database import connect_history_database
 from sensor_analysis.history import SENSORS
+
+
+def dataset_fixture(values, *, complete=True, sensors=10):
+    records = tuple(SimpleNamespace(temperature_c=Decimal(value)) for value in values)
+    return SimpleNamespace(
+        complete=complete,
+        incomplete=() if complete else (SimpleNamespace(reason="HISTORY_NOT_CHECKED"),),
+        records=records, dataset_version="fixture-dataset", conflicting_timestamp_count=0,
+        valid_sensor_count=sensors, independent_count=len(records),
+        counts_by_sensor={sensor: len(records) // sensors for sensor in SENSORS[:sensors]},
+    )
 
 
 class GameTemperatureTest(TestCase):
@@ -19,10 +32,8 @@ class GameTemperatureTest(TestCase):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "temperature.sqlite"
             start = datetime(2026, 12, 10, 15, 30, tzinfo=timezone.utc)
-            incomplete = SimpleNamespace(complete=False, incomplete=(SimpleNamespace(reason="HISTORY_NOT_CHECKED"),))
-            records = tuple(SimpleNamespace(temperature_c=Decimal(index)) for index in range(300))
-            complete = SimpleNamespace(complete=True, incomplete=(), valid_sensor_count=10, independent_count=300,
-                                       records=records, dataset_version="fixture-dataset")
+            incomplete = dataset_fixture(range(299), complete=False, sensors=9)
+            complete = dataset_fixture(range(300))
             with patch("game_temperature.read_temperature_dataset", side_effect=(incomplete, complete)) as read:
                 publish_temperature_basis(path, start)
                 publish_temperature_basis(path, start + timedelta(minutes=5))
@@ -50,6 +61,28 @@ class GameTemperatureTest(TestCase):
                     self.assertIsNone(current_basis(db, (published_at + timedelta(hours=168)).isoformat(
                         timespec="microseconds")))
                     self.assertEqual(1, db.execute("SELECT COUNT(*) FROM game_temperature_basis").fetchone()[0])
+                    passed, failed = read_evaluations(db, 2)
+                    self.assertEqual({"ICE":99,"EARTH":102,"FIRE":99}, passed["elementCounts"])
+                    self.assertEqual(300, passed["independentCount"])
+                    self.assertEqual(10, len(passed["countsBySensor"]))
+                    self.assertEqual(["INCOMPLETE_DATASET", "INSUFFICIENT_VALID_SENSORS",
+                                      "INSUFFICIENT_MEASUREMENTS"], failed["failureReasons"])
+                    self.assertEqual("EARTH", failed["fallback"])
+
+    def test_tied_quantiles_record_failed_evaluation_and_prior_basis(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "temperature.sqlite"
+        stamp = datetime(2026, 12, 10, 15, 30, tzinfo=timezone.utc)
+        with patch("game_temperature.read_temperature_dataset", side_effect=(
+                dataset_fixture(range(300)), dataset_fixture([12]*300))):
+            publish_temperature_basis(path, stamp)
+            publish_temperature_basis(path, stamp+timedelta(days=1))
+        with closing(connect_history_database(path)) as db:
+            failed, passed = read_evaluations(db, 2)
+            self.assertEqual(["DEGENERATE_QUANTILES"], failed["failureReasons"])
+            self.assertEqual(("12.00","12.00"), (failed["q33"],failed["q67"]))
+            self.assertIsNone(failed["elementCounts"])
+            self.assertEqual(passed["publishedVersion"], failed["fallbackVersion"])
+            self.assertEqual(1, db.execute("SELECT COUNT(*) FROM game_temperature_basis").fetchone()[0])
 
     def test_repair_without_new_window_rechecks_only_unpublished_days(self):
         # All 34 windows are closed, but both a page and an assessment need repair.
@@ -104,11 +137,7 @@ class GameTemperatureTest(TestCase):
         path = Path(self.enterContext(TemporaryDirectory())) / "temperature.sqlite"
         day = date(2026, 12, 10)
         stamp = datetime(2026, 12, 10, 15, 30, tzinfo=timezone.utc)
-        dataset = SimpleNamespace(
-            complete=True, valid_sensor_count=10, independent_count=300,
-            records=tuple(SimpleNamespace(temperature_c=Decimal(i)) for i in range(300)),
-            dataset_version="fixture-dataset",
-        )
+        dataset = dataset_fixture(range(300))
 
         def correct_then_calculate(values, percentile):
             with closing(connect_history_database(path)) as db, db:
@@ -120,6 +149,7 @@ class GameTemperatureTest(TestCase):
                 publish_temperature_basis(path, stamp)
             with closing(connect_history_database(path)) as db:
                 self.assertIsNone(current_basis(db, stamp.isoformat(timespec="microseconds")))
+                self.assertEqual([], read_evaluations(db, 1))
             retry_at = stamp + timedelta(minutes=1)
             publish_temperature_basis(path, retry_at)
             with closing(connect_history_database(path)) as db:

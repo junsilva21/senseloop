@@ -29,6 +29,18 @@ public class ApiJsonTest {
                 + "\"coreRuleVersion\":\"ghost-core-v2\"}", json);
     }
 
+    @Test public void missionListIdIsSentWithSelectedMission() {
+        String listId = "b3ebe2bd-933d-4074-98b2-7a8ba0961c7b";
+        var missions = ApiJson.missions("""
+                {"listId":"%s","items":[{"sensorId":"sensor 02","locationName":"Sample",
+                    "participationMode":"RECOMMENDED","eligible":true,"cooldownRemainingMs":0}]}
+                """.formatted(listId));
+        assertEquals(listId, missions.get(0).listId);
+        String start = ApiJson.startAttemptBody(new StartAttemptRequest("sensor 02",
+                "09ce7a41-dd21-4ad2-876f-2c81895c2e37", "ghost-core-v2", missions.get(0).listId));
+        assertTrue(start.contains("\"listId\":\"" + listId + "\""));
+    }
+
     @Test public void gpsBodyHasAllSixKeysInOrder() {
         String json = ApiJson.gpsBody(new GpsAuthRequest("r1", 36.628, 127.457, 12.5,
                 "2026-11-22T06:00:10.123Z", 1200));

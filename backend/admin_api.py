@@ -15,8 +15,10 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
 import admin_pages as pages
+import mission_audit
 from admin_auth import AdminError, PRIVATE_HEADERS, form_fields, register_auth_routes, same_token, wants_html
 from admin_sensor_view import REASON_OPTIONS
+from game_temperature import read_evaluations
 from admin_measurement_history import render_measurement_history
 from sensor_measurement_history import read_measurement_history
 from admin_read_model import (
@@ -25,6 +27,7 @@ from admin_read_model import (
 )
 from map_read_model import sensor_map_status
 from research_map import read_map_snapshot
+from sensor_coordinates import coordinate_history
 from sensor_analysis.history import SENSORS, canonical_sensor
 from sensor_operations import (
     admin_write, error_body, read_operation, reconcile_campaigns, record_sensor_state, safety_cancel,
@@ -188,12 +191,33 @@ def create_admin_api(database_path, open_database, prepare_attempts, advance_att
                 "recentVerificationRefs": [base + "/verifications"],
                 "recentStateChangeRefs": [base + "/state-history"],
                 "measurementsUrl": base + "/measurements",
+                "startHistoryUrl": base + "/start-history",
+                "coordinateHistory": coordinate_history(db, sensor),
             }
             if wants_html(request):
                 direct = read_measurement_history(db, sensor, mode="direct", as_of=stamp)
                 mobile_history = read_measurement_history(db, sensor, mode="mobile", as_of=stamp)
                 return pages.sensor_detail(detail, admin[0], uuid4(), render_measurement_history(direct, mobile_history))
             return JSONResponse(detail, headers={**PRIVATE_HEADERS, "Vary": "Accept"})
+
+    @router.get("/admin/sensors/{sensorId}/start-history")
+    def start_history(sensorId: str, limit: int = Query(50, ge=1, le=100), _=Depends(require_admin)):
+        sensor = known_sensor(sensorId)
+        with reader() as (db, _):
+            return JSONResponse({"items": mission_audit.start_history(db, sensor, limit)}, headers=PRIVATE_HEADERS)
+
+    @router.get("/admin/audit/mission-lists/{listId}")
+    def recommendation_history(listId: UUID, _=Depends(require_admin)):
+        with reader() as (db, _):
+            issued = mission_audit.read_list(db, str(listId))
+            if issued is None:
+                raise AdminError(404, "LIST_NOT_FOUND", "추천 목록 기록을 찾을 수 없습니다.")
+            return JSONResponse(issued, headers=PRIVATE_HEADERS)
+
+    @router.get("/admin/audit/temperature")
+    def temperature_history(limit: int = Query(30, ge=1, le=100), _=Depends(require_admin)):
+        with reader() as (db, _):
+            return JSONResponse({"items": read_evaluations(db, limit)}, headers=PRIVATE_HEADERS)
 
     @router.get("/admin/sensors/{sensorId}/measurements")
     def measurements(

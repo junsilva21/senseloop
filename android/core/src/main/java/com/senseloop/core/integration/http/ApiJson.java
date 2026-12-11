@@ -59,7 +59,8 @@ final class ApiJson {
     static String startAttemptBody(StartAttemptRequest r) {
         return "{\"sensorId\":" + quote(r.sensorId)
                 + ",\"requestId\":" + quote(r.requestId)
-                + ",\"coreRuleVersion\":" + quote(r.coreRuleVersion) + "}";
+                + ",\"coreRuleVersion\":" + quote(r.coreRuleVersion)
+                + (r.listId == null ? "" : ",\"listId\":" + quote(r.listId)) + "}";
     }
 
     static String gpsBody(GpsAuthRequest r) {
@@ -151,7 +152,9 @@ final class ApiJson {
     }
 
     static List<MissionDto> missions(String json) {
-        List<Object> items = list(rootObject(json), "items");
+        Map<String, Object> response = rootObject(json);
+        List<Object> items = list(response, "items");
+        String listId = string(response, "listId");
         if (items == null) throw new JsonFormatException("items가 없다");
         List<MissionDto> result = new ArrayList<>(items.size());
         for (Object item : items) {
@@ -164,7 +167,7 @@ final class ApiJson {
             result.add(new MissionDto(requireString(mission, "sensorId"),
                     requireString(mission, "locationName"), requireString(mission, "participationMode"),
                     string(mission, "unavailableReason"), intValue(mission, "recommendationScore"),
-                    eligible, cooldown));
+                    eligible, cooldown, listId));
         }
         return result;
     }

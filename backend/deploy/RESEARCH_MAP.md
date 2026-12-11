@@ -25,7 +25,8 @@
 
 ## 캐시 데이터 및 내부 읽기 계약
 
-기존 SQLite에 `research_map_state`, `research_map_rows` 두 테이블을 생성한다.
+기존 SQLite에 `research_map_state`, `research_map_rows`, `sensor_coordinate_history`를
+저장한다. 성공 응답에서 설치 좌표나 좌표 상태가 바뀌면 새 버전을 기록한다.
 관측/미션/history 테이블은 수정하지 않는다. 항상 34개의 표준 센서 ID를 반환하고
 opensrc1~5를 각각 sensor 07/15/31/32/33으로 변환한다. 관리 대상 외 행은 제외한다.
 

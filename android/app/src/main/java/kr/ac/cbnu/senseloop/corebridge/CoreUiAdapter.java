@@ -145,7 +145,7 @@ public final class CoreUiAdapter implements UiIntegrationContract, CoreSessionCo
                 if (!readyToStart()) return;
                 final String requestId = request.requestId == null ? UUID.randomUUID().toString() : request.requestId;
                 post(new Runnable() {
-                    @Override public void run() { controller.startMission(request.identifier, requestId); }
+                    @Override public void run() { controller.startMission(request.identifier, requestId, request.listId); }
                 });
                 return;
             case REQUEST_GPS_AUTH:

@@ -76,6 +76,8 @@ def sensor_detail(item, csrf, request_id, history):
     base = "/admin/sensors/" + quote(sensor, safe="")
     nav = " · ".join((pages_link(base + "/verifications", "현장 검증 이력"),
                       pages_link(base + "/state-history", "상태 변경 이력"),
+                      pages_link(item["startHistoryUrl"], "미션 시작 이력"),
+                      pages_link("/admin/audit/temperature", "온도 기준 판정 이력"),
                       pages_link(base + "#operations", "운영 변경")))
     status = table(("분석 상태", "필요도", "운영 상태", "최근 map 확인", "map 조회 상태", "최근 Direct 확인"),
                    [[show(item["sensorState"]), show(item["needLevel"]), show(item["operationState"]),
@@ -86,6 +88,10 @@ def sensor_detail(item, csrf, request_id, history):
     reasons = table(("활성 사유", "경로", "항목", "확인값", "기준값", "마지막 확인"), rows)
     location = {"AVAILABLE": "확인", "MISSING": "응답 누락", "INVALID": "유효 좌표 없음",
                 "CONFLICT": "Direct와 Mobile 좌표 불일치"}[item["mapSync"]["coordinateStatus"]]
+    coordinates = table(("버전", "사용 범위", "출처", "상태", "위도", "경도", "확인 시각"),
+                        [[show(row[key]) for key in ("coordinateVersion", "purpose", "source", "coordinateStatus",
+                                                    "latitude", "longitude", "effectiveAt")]
+                         for row in item["coordinateHistory"]])
     map_values = table(("경로", "설치 위도", "설치 경도", "측정 시각", "온도", "가스", "캐시 출처"), (
         [show(mode.upper()), show(row["raw"]["latitude"]), show(row["raw"]["longitude"]),
          show(row["measuredAt"]), show(row["raw"]["temperature"]), show(row["raw"]["co2"]),
@@ -102,7 +108,8 @@ def sensor_detail(item, csrf, request_id, history):
                     body, "운영 변경 확정")
     return frame(sensor + " 센서 상세",
                  f'<nav>{nav}</nav>{status}<h2>분석 근거</h2>{reasons}'
-                 f'<h2>연구실 map 값</h2><p>최근 성공 응답의 설치 좌표 · {location}</p>{map_values}{history}'
+                 f'<h2>연구실 map 값</h2><p>최근 성공 응답의 설치 좌표 · {location}</p>{map_values}'
+                 f'<h2>설치 좌표 변경 이력</h2>{coordinates}{history}'
                  f'<section id="operations"><h2>운영 변경</h2>{controls}</section>')
 
 

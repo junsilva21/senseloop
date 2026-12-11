@@ -15,6 +15,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
 from history_database import HistoryDatabase, connect_history_database
+from map_read_model import coordinate_info
+from sensor_coordinates import prepare as prepare_coordinates, record_coordinates
 from sensor_analysis.history import SENSORS, canonical_sensor, number
 
 UTC = timezone.utc
@@ -196,6 +198,14 @@ def prepare(db):
         seen_attempt_id TEXT NOT NULL, cached_at TEXT NOT NULL,
         record_json TEXT NOT NULL, PRIMARY KEY(sensor,mode)
     )""")
+    prepare_coordinates(db)
+
+
+def record_map_coordinates(db, snapshot, at):
+    for sensor in SENSORS:
+        info = coordinate_info(snapshot, sensor)
+        record_coordinates(db, sensor, "MAP_CACHE", "RESEARCH_MAP", info["coordinateStatus"],
+                           info["latitude"], info["longitude"], at)
 
 
 @dataclass(frozen=True)
@@ -276,6 +286,10 @@ def sync_map(db_path: HistoryDatabase, client: MapClient, *, interval_seconds: i
                           last_finished_at=?,next_request_at=? WHERE id=1""",
                        (failure.code, stamp(finished), stamp(next_at)))
             return MapCycle("FAILED", next_at, error=failure.code)
+        if not db.execute("SELECT 1 FROM sensor_coordinate_history WHERE purpose='MAP_CACHE' LIMIT 1").fetchone():
+            previous = read_map_snapshot(db)
+            if previous["last_success_at"] is not None:
+                record_map_coordinates(db, previous, previous["last_success_at"])
         for (sensor, mode), row in rows.items():
             db.execute("""INSERT INTO research_map_rows VALUES(?,?,?,?,?)
                           ON CONFLICT(sensor,mode) DO UPDATE SET
@@ -286,6 +300,7 @@ def sync_map(db_path: HistoryDatabase, client: MapClient, *, interval_seconds: i
         db.execute("""UPDATE research_map_state SET status='SUCCESS',error=NULL,
                       last_finished_at=?,last_success_at=?,last_success_id=?,next_request_at=? WHERE id=1""",
                    (stamp(finished), stamp(finished), attempt, stamp(next_at)))
+        record_map_coordinates(db, read_map_snapshot(db), stamp(finished))
         return MapCycle("SUCCESS", next_at, len(rows), ignored)
 
 

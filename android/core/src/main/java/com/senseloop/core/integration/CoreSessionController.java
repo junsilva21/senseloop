@@ -189,8 +189,12 @@ public final class CoreSessionController {
      * 진행 중인 현장 세션이 있으면 아무것도 하지 않는다(UI가 이미 시작 버튼을 막는다).
      */
     public void startMission(String sensorId, String uiRequestId) {
+        startMission(sensorId, uiRequestId, null);
+    }
+
+    public void startMission(String sensorId, String uiRequestId, String listId) {
         if (engine != null && !engine.isActivityEnded()) return;
-        StartAttemptRequest req = pendingStart.prepare(sensorId, uiRequestId, rules.getVersion());
+        StartAttemptRequest req = pendingStart.prepare(sensorId, uiRequestId, rules.getVersion(), listId);
         ApiResult<SessionViewDto> r = api.startAttempt(req);
         pendingStart.onResult(req, r);
         if (r.isSuccess() && r.getBody() != null && r.getBody().sessionId != null) {

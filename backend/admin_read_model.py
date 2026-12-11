@@ -386,6 +386,7 @@ def verification_detail(db, row, key, include_evidence):
         "ghostConflictCount": sum(bool(e.get("ghostConflict")) for e in events),
         "deviceStopReason": termination.get("reasonCode"),
         "gpsValidation": {
+            "coordinateProof": snapshot.get("gpsCoordinateProof"),
             "generalSatisfied": (submitted["totalValidScanMs"] >= settings.get("minScanMs", 30_000)
                                  if "totalValidScanMs" in submitted else None),
             "strictSatisfiedOrInternalOnly": (
@@ -404,8 +405,10 @@ def verification_detail(db, row, key, include_evidence):
         "researchUploads": uploads, "pseudonymousActor": result["userPseudonym"],
         "administratorAudit": snapshot.get("safetyCancellation"),
         "startSnapshot": snapshot.get("startAudit"),
+        "coordinateVersion": snapshot.get("sensorBinding", {}).get("coordinateVersion"),
         "drawResult": snapshot.get("drawResult"),
         "temperatureBasisVersion": snapshot.get("temperatureBasisVersion"),
+        "temperatureDecision": snapshot.get("temperatureDecision"),
         "reward": completion.get("reward") if row["status"] == "COMPLETED" else None,
     })
     result["cooldownUntil"] = result["reward"]["cooldownUntil"] if result["reward"] else None

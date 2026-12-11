@@ -20,6 +20,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, V
 
 import game_economy as economy
 import game_temperature as temperature_basis
+import mission_audit
+import sensor_coordinates
 import session_reporting as reporting
 from admin_sensor_view import create_admin_router
 from analysis_requests import enqueue_analysis_recheck
@@ -27,7 +29,7 @@ from admin_auth import AdminError
 from admin_api import create_admin_api
 from admin_read_model import HOUR_MS, analysis_views
 from known_sensor_issues import read_registered_temperature_rules
-from map_read_model import cached_coordinates
+from map_read_model import coordinate_info
 from research_map import read_map_snapshot
 from sensor_operations import (
     effective_state, operation_version, prepare_operations, read_operation, reconcile_campaigns,
@@ -74,11 +76,14 @@ class MissionItem(BaseModel):
     unavailableReason: str | None
     cooldownRemainingMs: int = 0
     participationMode: Literal["RECOMMENDED", "MANUAL_ONLY", "UNAVAILABLE"]
+    coordinateSource: str = Field(default="DEMO", exclude=True)
+    coordinateStatus: str | None = Field(default=None, exclude=True)
 
 
 class MissionList(BaseModel):
     items: list[MissionItem]
     view: View
+    listId: UUID
 
 
 def error(http_status: int, code: str, message: str, details: dict | None = None) -> JSONResponse:
@@ -321,17 +326,31 @@ def mission_items(db, map_snapshot=None):
     for sensor in SENSORS:
         entry = sensors.get(sensor)
         lat, lon = (entry.latitude, entry.longitude) if entry else (None, None)
+        source = "REGISTRY"
+        status = "AVAILABLE" if lat is not None and lon is not None else "MISSING"
         if entry and entry.useMapCoordinates and lat is None and lon is None:
-            lat, lon = cached_coordinates(map_snapshot, sensor)
+            info = coordinate_info(map_snapshot, sensor)
+            lat, lon = info["latitude"], info["longitude"]
+            source, status = "RESEARCH_MAP", info["coordinateStatus"]
         eligible = bool(entry and entry.accessAllowed and lat is not None and lon is not None)
         items.append(MissionItem(
             sensorId=sensor, locationName=entry.locationName if entry else sensor,
             latitude=lat, longitude=lon,
+            coordinateSource=source, coordinateStatus=status,
             recommendationScore=None, eligible=eligible,
             unavailableReason=None if eligible else "MISSION_UNAVAILABLE",
             participationMode="RECOMMENDED" if eligible else "UNAVAILABLE",
         ))
     return items
+
+
+def record_mission_coordinates(db, item, stamp):
+    available = item.latitude is not None and item.longitude is not None
+    status = item.coordinateStatus or ("AVAILABLE" if available else "MISSING")
+    return sensor_coordinates.record_coordinates(
+        db, item.sensorId, "MISSION", item.coordinateSource, status,
+        item.latitude if available else None, item.longitude if available else None, stamp,
+    )
 
 
 @app.get("/api/v1/missions", response_model=MissionList)
@@ -351,14 +370,20 @@ def missions(
         views = analysis_views(db, datetime.fromisoformat(current), [item.sensorId for item in seeds])
         items = [apply_availability(db, apply_operation(db, item, views[item.sensorId]),
                                     account["user_id"], current, occupied) for item in seeds]
-    recommended = sorted(
-        (item for item in items if item.participationMode == "RECOMMENDED"),
-        key=lambda item: (-(item.recommendationScore or 0), int(item.sensorId.split()[-1])),
-    )
-    manual = [item for item in items if item.participationMode == "MANUAL_ONLY"]
-    unavailable = [item for item in items if item.participationMode == "UNAVAILABLE"]
-    views = {"recommended": recommended, "manual": manual, "all": recommended + manual + unavailable}
-    return MissionList(items=views[view], view=view)
+        recommended = sorted(
+            (item for item in items if item.participationMode == "RECOMMENDED"),
+            key=lambda item: (-(item.recommendationScore or 0), int(item.sensorId.split()[-1])),
+        )
+        manual = [item for item in items if item.participationMode == "MANUAL_ONLY"]
+        unavailable = [item for item in items if item.participationMode == "UNAVAILABLE"]
+        displayed = {"recommended": recommended, "manual": manual,
+                     "all": recommended + manual + unavailable}[view]
+        sensor_coordinates.prepare(db)
+        for item in seeds:
+            record_mission_coordinates(db, item, current)
+        mission_audit.prepare(db)
+        list_id = mission_audit.issue_list(db, mission_audit.actor_ref(account["user_id"]), current, view, displayed)
+        return MissionList(items=displayed, view=view, listId=list_id)
 
 
 class AttemptRequest(BaseModel):
@@ -366,6 +391,7 @@ class AttemptRequest(BaseModel):
     sensorId: str
     requestId: UUID
     coreRuleVersion: str
+    listId: UUID | None = None
 
 
 class GpsRequest(BaseModel):
@@ -382,6 +408,7 @@ CORE_VERSION = "ghost-core-v2"
 MIN_BLE_ANIMATION_INTERVAL_MS = 5_000
 MINING_DAMAGE_UNITS_PER_MS = economy.MINING_DAMAGE_UNITS_PER_MS
 GPS_MS = 180_000
+EARTH_RADIUS_M = 6_371_000
 ACTIVE_MS = 300_000
 GRACE_MS = 600_000
 FIX_AGE_MS = 30_000
@@ -619,17 +646,33 @@ def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
         prepare_attempts(db)
         stamp = now()
         advance_attempts(db, stamp)
+        mission_audit.prepare(db)
+        request_id = str(body.requestId)
+        actor = mission_audit.actor_ref(user_id)
+        sensor_id = body.sensorId if body.sensorId in SENSORS else None
+        list_id = str(body.listId) if body.listId else None
+        selection = mission_audit.selected_list(db, actor, sensor_id, stamp, list_id)
+
+        def deny(code, message="미션을 시작할 수 없습니다.", details=None):
+            mission_audit.record_start(db, actor, request_id, sensor_id, stamp, code, selection)
+            return error(409, code, message, details)
+
         prior = db.execute("SELECT * FROM attempts WHERE user_id=? AND request_id=?",
-                           (user_id, str(body.requestId))).fetchone()
+                           (user_id, request_id)).fetchone()
         if prior:
-            if (prior["sensor_id"], prior["core_version"]) != (body.sensorId, body.coreRuleVersion):
-                return error(409, "IDEMPOTENCY_CONFLICT", "요청 ID의 내용이 달라졌습니다.")
+            prior_list = json.loads(prior["snapshot"]).get("requestedListId")
+            if (prior["sensor_id"], prior["core_version"], prior_list) != (body.sensorId, body.coreRuleVersion, list_id):
+                return deny("IDEMPOTENCY_CONFLICT", "요청 ID의 내용이 달라졌습니다.")
             return session_view(db, prior, stamp)
         if body.coreRuleVersion != os.environ.get("SENSELOOP_CORE_RULE_VERSION", CORE_VERSION):
-            return error(409, "CONFIG_VERSION_MISMATCH", "Core 규칙 버전을 확인하세요.")
+            return deny("CONFIG_VERSION_MISMATCH", "Core 규칙 버전을 확인하세요.")
         sensor = next((s for s in mission_items(db) if s.sensorId == body.sensorId), None)
+        coordinate_version = None
+        if sensor is not None:
+            sensor_coordinates.prepare(db)
+            coordinate_version = record_mission_coordinates(db, sensor, stamp)
         if not sensor or not sensor.eligible:
-            return error(409, "MISSION_UNAVAILABLE", "미션을 시작할 수 없습니다.")
+            return deny("MISSION_UNAVAILABLE")
         view = analysis_views(db, datetime.fromisoformat(stamp), [sensor.sensorId])[sensor.sensorId]
         state = read_operation(db, sensor.sensorId)[0]
         eligible_rechecks = view.high_reasons & view.field_recheck_codes if state not in ("INSPECTION_PENDING", "UNAVAILABLE") else set()
@@ -643,7 +686,7 @@ def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
                 if occupied is not None and sensor.unavailableReason == "SESSION_ALREADY_OCCUPIED"
                 else None
             )
-            return error(409, sensor.unavailableReason, "미션을 시작할 수 없습니다.", details)
+            return deny(sensor.unavailableReason, details=details)
         session_id = str(uuid4())
         score = sensor.recommendationScore or 0
         fixed_normal = sensor.participationMode == "MANUAL_ONLY"
@@ -668,7 +711,9 @@ def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
         snapshot = {
             "grade": grade, "recommendationScore": score,
             "gapPolicyVersion": FIELD_GAP_POLICY_VERSION,
+            "requestedListId": list_id,
             "startAudit": {
+                "selection": selection,
                 "recommendationScore": sensor.recommendationScore, "gapScore": gap_score,
                 "needLevel": view.need, "needBonusScore": need_score,
                 "operationState": effective,
@@ -690,7 +735,7 @@ def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
             "temperatureBasisVersion": basis["version"] if basis else None,
             "sensorBinding": {"labId": sensor.sensorId, "bleName": opensrc_id or sensor.sensorId,
                               "packetType": "OPENSRC" if opensrc_id else "GENERAL", "latitude": sensor.latitude,
-                              "longitude": sensor.longitude},
+                              "longitude": sensor.longitude, "coordinateVersion": coordinate_version},
             "settings": {"version": "cfg-1", "ruleVersion": "rule-1", "gpsDeadlineMs": GPS_MS,
                          "activeLimitMs": ACTIVE_MS, "submissionGraceMs": GRACE_MS,
                          "startRadiusMeters": 50, "startAccuracyMeters": 30,
@@ -702,8 +747,9 @@ def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
         db.execute("""INSERT INTO attempts (
             session_id,user_id,sensor_id,request_id,core_version,status,started_at,
             gps_deadline,snapshot) VALUES (?,?,?,?,?,'GPS_PENDING',?,?,?)""",
-            (session_id, user_id, body.sensorId, str(body.requestId), body.coreRuleVersion,
+            (session_id, user_id, body.sensorId, request_id, body.coreRuleVersion,
              stamp, add_ms(stamp, GPS_MS), json.dumps(snapshot)))
+        mission_audit.record_start(db, actor, request_id, sensor_id, stamp, "APPROVED", selection, session_id)
         return session_view(db, find_attempt(db, user_id, session_id), stamp)
 
 
@@ -728,7 +774,7 @@ def distance_m(body, binding):
     lat2 = math.radians(binding["latitude"])
     dlon = math.radians(binding["longitude"] - body.longitude)
     a = math.sin((lat2 - lat1) / 2)**2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2)**2
-    return 12_742_000 * math.asin(math.sqrt(min(1.0, a)))
+    return 2 * EARTH_RADIUS_M * math.asin(math.sqrt(min(1.0, a)))
 
 
 @app.post("/api/v1/attempts/{sessionId}/gps")
@@ -757,15 +803,20 @@ def authenticate_gps(sessionId: str, body: GpsRequest, credentials=Depends(beare
         snapshot = json.loads(row["snapshot"])
         settings = snapshot["settings"]
         age_ms = (datetime.fromisoformat(received) - body.measuredAt).total_seconds() * 1000
+        distance = distance_m(body, snapshot["sensorBinding"])
         if (body.fixAgeMs > settings["maxFixAgeMs"] or not 0 <= age_ms <= settings["maxFixAgeMs"]
                 or body.accuracyMeters > settings["startAccuracyMeters"]
-                or distance_m(body, snapshot["sensorBinding"]) > settings["startRadiusMeters"]):
+                or distance > settings["startRadiusMeters"]):
             return error(422, "GPS_FIX_INVALID", "위치 거리, 정확도 또는 측정 시각을 확인하세요.")
+        snapshot["gpsCoordinateProof"] = {
+            "coordinateVersion": snapshot["sensorBinding"].get("coordinateVersion"),
+            "distanceMeters": distance, "method": "HAVERSINE", "earthRadiusMeters": EARTH_RADIUS_M,
+        }
         active_deadline = add_ms(received, settings["activeLimitMs"])
         db.execute("""UPDATE attempts SET status='ACTIVE',gps_at=?,active_deadline=?,
-            submission_deadline=?,gps_request=? WHERE session_id=?""",
+            submission_deadline=?,gps_request=?,snapshot=? WHERE session_id=?""",
             (received, active_deadline, add_ms(active_deadline, settings["submissionGraceMs"]),
-             canonical, sessionId))
+             canonical, json.dumps(snapshot), sessionId))
         return session_view(db, find_attempt(db, user_id, sessionId), now())
 
 
@@ -1423,10 +1474,21 @@ def finalize_completion(db, row, body, snapshot):
         for offset, event_id, item in measurements
         if item.measured_at is not None and item.temperature.error is None
     )
-    last_temperature = max(eligible_temperatures, default=(0, "", None))[2]
+    _, temperature_event, last_temperature = max(eligible_temperatures, default=(0, "", None))
     element = "GHOST" if body.outcomeClaim == "NEGATIVE_COMPLETE" else temperature_basis.element_for(
         snapshot.get("temperatureBasis"), last_temperature,
     )
+    fallback = None
+    if element != "GHOST":
+        if not snapshot.get("temperatureBasis"):
+            fallback = "NO_VALID_BASIS"
+        elif last_temperature is None:
+            fallback = "NO_VALID_MEASUREMENT"
+    snapshot["temperatureDecision"] = {
+        "element": element, "basisVersion": snapshot.get("temperatureBasisVersion"),
+        "measuredTempC": str(last_temperature) if last_temperature is not None else None,
+        "eventId": temperature_event or None, "fallbackReason": fallback,
+    }
     species_id = f"{grade.lower()}-{element.lower()}"
     instance_id = str(uuid4())
     cooldown_until = add_ms(completed, COMPLETION_COOLDOWN_MS)

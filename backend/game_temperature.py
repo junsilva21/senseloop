@@ -1,5 +1,7 @@
 """Publish and freeze the daily game temperature basis from stored Direct data."""
 
+import json
+from collections import Counter
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -11,6 +13,8 @@ from sensor_read_model import has_table
 
 
 RULE_VERSION = "temperature-type7-v1"
+MIN_SENSORS = 10
+MIN_MEASUREMENTS = 300
 
 
 def type7(values, percentile):
@@ -32,6 +36,12 @@ def prepare_temperature_basis(db):
     db.execute("""CREATE TABLE IF NOT EXISTS game_temperature_review_requests (
         day TEXT PRIMARY KEY, revision INTEGER NOT NULL
     )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS game_temperature_evaluations (
+        day TEXT NOT NULL, marker TEXT NOT NULL, evaluated_at TEXT NOT NULL,
+        report_json TEXT NOT NULL, PRIMARY KEY(day, marker)
+    )""")
+    db.execute("""CREATE INDEX IF NOT EXISTS temperature_evaluations_time
+        ON game_temperature_evaluations(evaluated_at DESC)""")
 
 
 def request_temperature_recheck(db, days):
@@ -57,6 +67,50 @@ def review_marker(db, day, stamp):
                            (day.isoformat(),)).fetchone()
     revision = requested[0] if requested else 0
     return f"{DATASET_RULE_VERSION}/{count}/{checked_at}/{after_auxiliary_review}/{revision}"
+
+
+def evaluate_basis(dataset):
+    failures = []
+    if not dataset.complete:
+        failures.append("INCOMPLETE_DATASET")
+    if dataset.valid_sensor_count < MIN_SENSORS:
+        failures.append("INSUFFICIENT_VALID_SENSORS")
+    if dataset.independent_count < MIN_MEASUREMENTS:
+        failures.append("INSUFFICIENT_MEASUREMENTS")
+    values = [record.temperature_c for record in dataset.records]
+    q33 = q67 = None
+    distribution = None
+    if not failures:
+        values.sort()
+        q33, q67 = type7(values, 33), type7(values, 67)
+        if q33 >= q67:
+            failures.append("DEGENERATE_QUANTILES")
+        else:
+            thresholds = {"q33": q33, "q67": q67}
+            counts = Counter(element_for(thresholds, value) for value in values)
+            distribution = {element: counts[element] for element in ("ICE", "EARTH", "FIRE")}
+    return {
+        "result": "FAILED" if failures else "PUBLISHED",
+        "failureReasons": failures,
+        "ruleVersion": RULE_VERSION,
+        "datasetVersion": dataset.dataset_version, "complete": dataset.complete,
+        "validSensorCount": dataset.valid_sensor_count, "independentCount": dataset.independent_count,
+        "minSensors": MIN_SENSORS, "minMeasurements": MIN_MEASUREMENTS,
+        "countsBySensor": dataset.counts_by_sensor,
+        "conflictingTimestampCount": dataset.conflicting_timestamp_count,
+        "incompleteReasons": sorted({reason for issue in dataset.incomplete for reason in issue.reason.split(",")}),
+        "minTempC": str(min(values)) if values else None, "maxTempC": str(max(values)) if values else None,
+        "q33": str(q33) if q33 is not None else None, "q67": str(q67) if q67 is not None else None,
+        "elementCounts": distribution,
+    }
+
+
+def read_evaluations(db, limit):
+    if not has_table(db, "game_temperature_evaluations"):
+        return []
+    return [{"day": day, "evaluatedAt": at, **json.loads(report)} for day, at, report in db.execute(
+        """SELECT day,evaluated_at,report_json FROM game_temperature_evaluations
+           ORDER BY evaluated_at DESC,day DESC LIMIT ?""", (limit,))]
 
 
 def publish_temperature_basis(db_path, stamp):
@@ -85,13 +139,7 @@ def publish_temperature_basis(db_path, stamp):
                 continue
             dataset = read_temperature_dataset(db, day, evaluated_at=stamp)
             db.commit()
-
-            thresholds = None
-            if dataset.complete and dataset.valid_sensor_count >= 10 and dataset.independent_count >= 300:
-                values = sorted(record.temperature_c for record in dataset.records)
-                q33, q67 = type7(values, 33), type7(values, 67)
-                if q33 < q67:
-                    thresholds = (str(q33), str(q67))
+            report = evaluate_basis(dataset)
 
             # A correction may commit after the read snapshot is released.
             # Leave its revision for the next cycle instead of publishing stale data.
@@ -99,11 +147,21 @@ def publish_temperature_basis(db_path, stamp):
             if review_marker(db, day, local) != marker:
                 db.rollback()
                 continue
-            if thresholds is not None:
+            if db.execute("SELECT 1 FROM game_temperature_basis WHERE day=?", (day_key,)).fetchone():
+                db.commit()
+                continue
+            evaluated_at = utc(stamp).isoformat(timespec="microseconds")
+            if report["result"] == "PUBLISHED":
                 version = RULE_VERSION + "/" + day_key
-                db.execute("""INSERT OR IGNORE INTO game_temperature_basis VALUES (?, ?, ?, ?, ?, ?)""",
-                           (day_key, version, utc(stamp).isoformat(timespec="microseconds"),
-                            dataset.dataset_version, *thresholds))
+                db.execute("""INSERT INTO game_temperature_basis VALUES (?, ?, ?, ?, ?, ?)""",
+                           (day_key, version, evaluated_at, dataset.dataset_version, report["q33"], report["q67"]))
+                report["publishedVersion"] = version
+            else:
+                fallback = current_basis(db, evaluated_at)
+                report["fallbackVersion"] = fallback["version"] if fallback else None
+                report["fallback"] = "PREVIOUS_BASIS" if fallback else "EARTH"
+            db.execute("""INSERT OR IGNORE INTO game_temperature_evaluations VALUES (?,?,?,?)""",
+                       (day_key, marker, evaluated_at, json.dumps(report)))
             db.execute("""INSERT INTO game_temperature_review VALUES (?, ?)
                 ON CONFLICT(day) DO UPDATE SET marker=excluded.marker""", (day_key, marker))
             db.commit()
