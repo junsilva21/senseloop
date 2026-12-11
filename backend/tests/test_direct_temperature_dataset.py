@@ -111,3 +111,120 @@ class DirectTemperatureDatasetTest(unittest.TestCase):
         dataset = self.dataset()
         self.assertFalse(dataset.complete)
         self.assertEqual("HISTORY_PAGES_UNAVAILABLE", dataset.incomplete[0].reason)
+
+    def test_missing_assessment_makes_completed_window_incomplete(self):
+        self.collect(SENSORS[0], FIRST, LAST, ([reading(FIRST), reading(FIRST+timedelta(seconds=1))], None))
+        self.collect(SENSORS[1], FIRST, LAST, ([], None))
+        original = self.dataset()
+        self.assertTrue(original.complete)
+        self.db.execute("DELETE FROM direct_history_assessments WHERE measured_at=?", (FIRST.isoformat(),))
+        result = self.dataset()
+        self.assertFalse(result.complete)
+        self.assertEqual(1, result.independent_count)
+        self.assertEqual([(SENSORS[0], FIRST, LAST, "HISTORY_ASSESSMENTS_UNAVAILABLE")],
+                         [(issue.sensor_id,issue.start,issue.end,issue.reason) for issue in result.incomplete])
+        self.assertNotEqual(original.dataset_version, result.dataset_version)
+        self.assertTrue(self.db.in_transaction)
+        self.db.rollback()
+        self.assertEqual(original.dataset_version, self.dataset().dataset_version)
+
+    def test_early_final_page_is_not_complete(self):
+        self.collect(SENSORS[0], FIRST, LAST, ([reading(FIRST)], "next"), ([], None))
+        self.collect(SENSORS[1], FIRST, LAST, ([], None))
+        self.db.execute("UPDATE history_sync_pages SET next_cursor=NULL WHERE next_cursor='next'")
+        result = self.dataset()
+        self.assertFalse(result.complete)
+        self.assertEqual("HISTORY_PAGES_UNAVAILABLE", result.incomplete[0].reason)
+        self.assertEqual(1, result.independent_count)
+
+    def test_empty_and_rejected_rows_are_assessed_not_missing(self):
+        self.collect(SENSORS[0], FIRST, LAST, ([reading(FIRST, timestamp="bad"),
+                                               reading(FIRST, temp=-50)], None))
+        self.collect(SENSORS[1], FIRST, LAST, ([], None))
+        result = self.dataset()
+        self.assertTrue(result.complete)
+        self.assertEqual(0, result.independent_count)
+        self.assertEqual((), result.incomplete)
+
+    def test_missing_assessment_table_does_not_certify_nonempty_windows(self):
+        self.collect(SENSORS[0], FIRST, LAST, ([reading(FIRST)], None))
+        self.collect(SENSORS[1], FIRST, LAST, ([], None))
+        self.db.execute("DROP TABLE direct_history_assessments")
+        result = self.dataset()
+        self.assertFalse(result.complete)
+        self.assertEqual(0, result.independent_count)
+        self.assertEqual("HISTORY_ASSESSMENTS_UNAVAILABLE", result.incomplete[0].reason)
+        self.assertEqual(SENSORS[0], result.incomplete[0].sensor_id)
+
+    def test_bad_payload_duplicate_cursor_and_unavailable_assessment(self):
+        self.collect(SENSORS[0], FIRST, LAST, ([reading(FIRST)], "one"),
+                     ([reading(FIRST+timedelta(seconds=1))], "two"), ([], None))
+        self.collect(SENSORS[1], FIRST, LAST, ([], None))
+        for update, reason in (
+            ("UPDATE history_sync_pages SET next_cursor='one' WHERE next_cursor='two'",
+             "HISTORY_PAGES_UNAVAILABLE"),
+            ("UPDATE history_sync_pages SET rows_json='{bad' WHERE next_cursor='two'",
+             "HISTORY_PAGES_UNAVAILABLE"),
+            ("UPDATE history_sync_pages SET rows_json='[null]' WHERE next_cursor='two'",
+             "HISTORY_PAGES_UNAVAILABLE"),
+            ("UPDATE direct_history_assessments SET temperature='{bad'",
+             "HISTORY_ASSESSMENTS_UNAVAILABLE"),
+        ):
+            with self.subTest(update=update):
+                self.db.execute(update)
+                result = self.dataset()
+                self.assertFalse(result.complete)
+                self.assertEqual(reason, result.incomplete[0].reason)
+                self.db.rollback()
+                self.assertTrue(self.dataset().complete)
+
+    def test_assessment_written_after_completion_is_not_confirmed(self):
+        self.collect(SENSORS[0], FIRST, LAST, ([reading(FIRST)], None))
+        self.collect(SENSORS[1], FIRST, LAST, ([], None))
+        self.db.execute("UPDATE direct_history_assessments SET evaluated_at=?",
+                        ((NOW+timedelta(seconds=1)).isoformat(),))
+        result = read_temperature_dataset(self.db, DAY, sensors=SENSORS,
+                                          evaluated_at=NOW+timedelta(hours=1))
+        self.assertFalse(result.complete)
+        self.assertEqual(0, result.independent_count)
+        self.assertEqual("HISTORY_ASSESSMENTS_UNAVAILABLE", result.incomplete[0].reason)
+
+    def test_damaged_completed_window_not_hidden_by_overlapping_coverage(self):
+        self.collect(SENSORS[0], FIRST, LAST, ([reading(FIRST)], None))
+        middle = FIRST+timedelta(hours=12)
+        self.collect(SENSORS[0], FIRST, middle, ([], None))
+        self.collect(SENSORS[0], middle, LAST, ([], None))
+        self.collect(SENSORS[1], FIRST, LAST, ([], None))
+        self.db.execute("DELETE FROM direct_history_assessments")
+        result = self.dataset()
+        self.assertFalse(result.complete)
+        self.assertEqual(SENSORS[0], result.incomplete[0].sensor_id)
+        self.assertTrue(all(issue.reason == "HISTORY_ASSESSMENTS_UNAVAILABLE"
+                            for issue in result.incomplete))
+
+    def test_read_uses_one_snapshot_and_leaves_caller_transaction_alone(self):
+        from contextlib import closing
+        from unittest.mock import patch
+        import direct_temperature_dataset as module
+
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.collect(SENSORS[0], FIRST, LAST, ([reading(FIRST)], None))
+        self.collect(SENSORS[1], FIRST, LAST, ([], None))
+        original = module._scan_window
+        calls = []
+        def scan(*args, **kwargs):
+            if not calls:
+                with closing(sqlite3.connect(self.path)) as writer, writer:
+                    writer.execute("DELETE FROM direct_history_assessments")
+            calls.append(True)
+            return original(*args, **kwargs)
+        self.assertFalse(self.db.in_transaction)
+        with patch.object(module, "_scan_window", side_effect=scan):
+            before = self.dataset()
+        self.assertTrue(before.complete)
+        self.assertEqual(1, before.independent_count)
+        self.assertFalse(self.db.in_transaction)
+        after = self.dataset()
+        self.assertFalse(after.complete)
+        self.assertEqual(0, after.independent_count)
+        self.assertFalse(self.db.in_transaction)
