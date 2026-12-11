@@ -117,10 +117,16 @@ def coordinate(raw, lower, upper):
 
 def parse_time(raw, received_at):
     # V4 map time is a KST wall-clock string, not history's Unix timestamp.
-    if not isinstance(raw, str) or not re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", raw):
+    if not isinstance(raw, str):
         return None
     try:
-        value = datetime.fromisoformat(raw)
+        if re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", raw):
+            value = datetime.fromisoformat(raw)
+        elif re.fullmatch(r"[A-Za-z]{3} [A-Za-z]{3} +\d{1,2} \d{2}:\d{2}:\d{2} \d{4}", raw):
+            # V4 example: Tue Nov 10 07:09:55 2026. Parse English names regardless of server locale.
+            value = parsedate_to_datetime(raw)
+        else:
+            return None
         if value.utcoffset() is None:
             value = value.replace(tzinfo=KST)
         value = utc(value)
@@ -159,7 +165,7 @@ def normalize_map(payload, *, received_at: datetime):
         warnings = []
         if measured_at is None:
             warnings.append("MAP_TIME_UNCONFIRMED")
-        if lat is None or lon is None:
+        if lat is None or lon is None or (lat, lon) == (0, 0):
             lat = lon = None
             warnings.append("MAP_COORDINATES_UNCONFIRMED")
         if fresh is None:

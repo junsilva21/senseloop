@@ -84,8 +84,11 @@ def sensor_detail(item, csrf, request_id, history):
     rows = [[show(r["code"]), show(r["mode"]), show(r["metric"]), show(r["actualValue"]),
              show(r["thresholdValue"]), show(r["lastConfirmedAt"])] for r in item["activeReasons"]]
     reasons = table(("활성 사유", "경로", "항목", "확인값", "기준값", "마지막 확인"), rows)
-    map_values = table(("경로", "측정 시각", "온도", "가스", "캐시 출처"), (
-        [show(mode.upper()), show(row["measuredAt"]), show(row["raw"]["temperature"]), show(row["raw"]["co2"]),
+    location = {"AVAILABLE": "확인", "MISSING": "응답 누락", "INVALID": "유효 좌표 없음",
+                "CONFLICT": "Direct와 Mobile 좌표 불일치"}[item["mapSync"]["coordinateStatus"]]
+    map_values = table(("경로", "설치 위도", "설치 경도", "측정 시각", "온도", "가스", "캐시 출처"), (
+        [show(mode.upper()), show(row["raw"]["latitude"]), show(row["raw"]["longitude"]),
+         show(row["measuredAt"]), show(row["raw"]["temperature"]), show(row["raw"]["co2"]),
          "최신 성공 응답" if row["presentInLatestSuccess"] and item["mapSync"]["latestAvailable"] else "보존된 캐시"]
         for mode, row in item["researchMapByMode"].items() if row is not None
     ))
@@ -99,7 +102,7 @@ def sensor_detail(item, csrf, request_id, history):
                     body, "운영 변경 확정")
     return frame(sensor + " 센서 상세",
                  f'<nav>{nav}</nav>{status}<h2>분석 근거</h2>{reasons}'
-                 f'<h2>연구실 map 값</h2>{map_values}{history}'
+                 f'<h2>연구실 map 값</h2><p>최근 성공 응답의 설치 좌표 · {location}</p>{map_values}{history}'
                  f'<section id="operations"><h2>운영 변경</h2>{controls}</section>')
 
 

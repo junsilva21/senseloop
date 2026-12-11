@@ -10,6 +10,7 @@ from time import sleep
 
 from analysis_policy import SETTINGS
 from history_database import ExistingHistoryDatabase, HistoryDatabaseUnavailable
+from map_read_model import coordinate_report
 from research_map import MapClient, read_map_snapshot, sync_map
 from worker_lock import worker_owner
 
@@ -42,11 +43,15 @@ def main() -> int:
     commands = parser.add_mutually_exclusive_group()
     commands.add_argument("--once", action="store_true")
     commands.add_argument("--inspect", action="store_true", help="Read cache only; never call Research.")
+    commands.add_argument("--inspect-coordinates", action="store_true",
+                          help="Check the 34 installation coordinates in the local cache only.")
     args = parser.parse_args()
-    if args.inspect:
+    if args.inspect or args.inspect_coordinates:
         try:
             with closing(sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-                print(json.dumps(read_map_snapshot(db), ensure_ascii=False, indent=2))
+                snapshot = read_map_snapshot(db)
+            result = coordinate_report(snapshot) if args.inspect_coordinates else snapshot
+            print(json.dumps(result, ensure_ascii=False, indent=2))
         except sqlite3.Error:
             parser.error("Cannot read the existing SQLite database; check path and permissions.")
         return 0

@@ -78,6 +78,59 @@ class ResearchMapTest(unittest.TestCase):
         self.assertTrue(direct["present_in_latest_success"])
         self.assertIsNone(snap["sensors"]["sensor 34"]["direct"])
 
+    def test_v4_english_kst_time_and_installation_coordinates(self):
+        self.client.fetch.return_value = [
+            row("sensor 18", time="Tue Nov 10 07:09:55 2026", fresh=False),
+            row("sensor 02", time="Tue Nov  3 07:09:55 2026"),
+            row("sensor 03", latitude=0, longitude=0),
+        ]
+        self.sync()
+        sensors = self.snapshot()["sensors"]
+        direct = sensors["sensor 18"]["direct"]
+        self.assertEqual("2026-11-09T22:09:55.000000+00:00", direct["measured_at"])
+        self.assertFalse(direct["source_fresh"])
+        self.assertEqual([], direct["warnings"])
+        self.assertEqual("2026-11-02T22:09:55.000000+00:00", sensors["sensor 02"]["direct"]["measured_at"])
+        self.assertIn("MAP_COORDINATES_UNCONFIRMED", sensors["sensor 03"]["direct"]["warnings"])
+
+    def test_coordinate_check_uses_only_last_success_and_never_fetches(self):
+        self.client.fetch.return_value = [row("sensor 01", "mobile"), row("sensor 02")]
+        self.sync()
+        self.advance(61)
+        self.client.fetch.return_value = [
+            row("sensor 01", latitude=36.64, fresh=False),
+            row("sensor 03"), row("sensor 03", "mobile", longitude=127.47),
+            row("sensor 04", latitude=None), row("sensor 05", latitude=91),
+            row("sensor 06", latitude=0, longitude=0),
+            row("opensrc1", "mobile", lat=1, lon=2), row("sensor 08"), row("sensor 08", "mobile"),
+            row("sensor 09", "mobile", latitude=None, longitude=None, lat=36.62, lon=127.45),
+            row("pws01"), row("vs01"), row("vs02"),
+        ]
+        self.sync()
+        self.advance(61)
+        self.client.fetch.side_effect = MapFetchError("MAP_CONNECTION_FAILED")
+        self.sync()
+        before = self.db_path.read_bytes()
+        out = io.StringIO()
+        with (patch("sys.argv", ["map_sync_worker", "--db", str(self.db_path), "--inspect-coordinates"]),
+              patch.dict("os.environ", {}, clear=True), patch("map_sync_worker.MapClient") as client,
+              redirect_stdout(out)):
+            self.assertEqual(0, main())
+        client.assert_not_called()
+        self.assertEqual(before, self.db_path.read_bytes())
+        report = json.loads(out.getvalue())
+        self.assertEqual("FAILED", report["status"])
+        self.assertEqual({"AVAILABLE": 3, "CONFLICT": 1, "INVALID": 4, "MISSING": 26}, report["counts"])
+        entries = {item["sensorId"]: item for item in report["sensors"]}
+        self.assertEqual(34, len(entries))
+        self.assertEqual(36.64, entries["sensor 01"]["latitude"])
+        self.assertEqual("MISSING", entries["sensor 02"]["coordinateStatus"])
+        self.assertEqual("CONFLICT", entries["sensor 03"]["coordinateStatus"])
+        self.assertEqual(36.62, entries["sensor 07"]["latitude"])
+        for sensor in ("sensor 02", "sensor 03", "sensor 04", "sensor 05", "sensor 06", "sensor 09"):
+            self.assertIsNone(entries[sensor]["latitude"])
+            self.assertIsNone(entries[sensor]["longitude"])
+
     def test_fetch_limit_persists_across_new_clients_and_interval_boundary(self):
         self.assertEqual("SUCCESS", self.sync().status)
         self.advance(59)

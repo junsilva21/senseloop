@@ -816,6 +816,57 @@ class SessionAndAdminApiTest(TestCase):
         self.assertEqual(completed["reward"]["cooldownUntil"], detail["cooldownUntil"])
 
 
+    def test_map_template_and_gps_use_only_approved_current_installation_coordinates(self):
+        template = Path(__file__).resolve().parents[1] / "sensor_registry.map.example.json"
+        entries = json.loads(template.read_text(encoding="utf-8"))
+        self.assertEqual([f"sensor {i:02d}" for i in range(1, 35)], [r["sensorId"] for r in entries])
+        self.assertEqual({"sensor 07", "sensor 15", "sensor 31", "sensor 32", "sensor 33"},
+                         {r["sensorId"] for r in entries if r["locationName"] != r["sensorId"]})
+        for item in entries:
+            self.assertTrue(item["useMapCoordinates"])
+            self.assertIsNone(item["latitude"])
+            self.assertIsNone(item["longitude"])
+            self.assertFalse(item["accessAllowed"])
+        registry = database_path().with_name("registry.json")
+        self.enterContext(patch.dict("os.environ", {"SENSELOOP_SENSOR_REGISTRY": str(registry)}))
+
+        def missions():
+            response = self.client.get("/api/v1/missions?view=all", headers=self.player)
+            self.assertEqual(200, response.status_code, response.text)
+            return {r["sensorId"]: r for r in response.json()["items"]}
+
+        client = Mock()
+        client.fetch.return_value = [
+            {"sensor": r["sensorId"], "mode": "mobile", "latitude": 36.62, "longitude": 127.45,
+             "lat": 37.0, "lon": 128.0, "time": "Tue Nov 10 07:09:55 2026", "fresh": False}
+            for r in entries
+        ]
+        sync_map(database_path(), client, clock=lambda: self.clock)
+        registry.write_text(json.dumps(entries))
+        self.assertFalse(any(r["eligible"] for r in missions().values()))
+        for item in entries:
+            item["accessAllowed"] = True
+        registry.write_text(json.dumps(entries))
+        self.assertEqual(34, sum(r["eligible"] for r in missions().values()))
+        self.clock += timedelta(minutes=1)
+        client.fetch.return_value = [client.fetch.return_value[6]]
+        sync_map(database_path(), client, clock=lambda: self.clock)
+        current = missions()
+        self.assertEqual([SENSOR], [s for s in current if current[s]["eligible"]])
+        self.assertIsNone(current["sensor 01"]["latitude"])
+        self.assertIn("진로창업본부", current[SENSOR]["locationName"])
+        session = self.start()
+        self.assertEqual("opensrc1", session["sensorBinding"]["bleName"])
+        self.assertEqual(36.62, session["sensorBinding"]["latitude"])
+        self.assertEqual(127.45, session["sensorBinding"]["longitude"])
+        gps = self.client.post(f"/api/v1/attempts/{session['sessionId']}/gps", headers=self.player, json={
+            "requestId": str(uuid4()), "latitude": 36.62, "longitude": 127.45,
+            "accuracyMeters": 5, "measuredAt": self.clock.isoformat(), "fixAgeMs": 0,
+        })
+        self.assertEqual(200, gps.status_code, gps.text)
+        self.assertEqual("ACTIVE", gps.json()["status"])
+        self.assertEqual(2, client.fetch.call_count)
+
     def test_map_registry_and_admin_keep_cached_data_but_require_access_approval(self):
         registry = database_path().with_name("registry.json")
         registry.write_text(json.dumps([
@@ -847,6 +898,9 @@ class SessionAndAdminApiTest(TestCase):
             detail_path = "/admin/sensors/sensor%2001"
             detail = self.client.get(detail_path).json()
             self.assertTrue(detail["mapSync"]["latestAvailable"])
+            self.assertEqual("AVAILABLE", detail["mapSync"]["coordinateStatus"])
+            conflict = self.client.get("/admin/sensors/sensor%2003").json()
+            self.assertEqual("CONFLICT", conflict["mapSync"]["coordinateStatus"])
             self.assertEqual("2026-12-10T09:00:00.000000+00:00", detail["lastMapSyncAt"])
             self.assertEqual(23, detail["researchMapByMode"]["direct"]["raw"]["temperature"])
             self.clock += timedelta(minutes=1)
