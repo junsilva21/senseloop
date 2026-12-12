@@ -157,6 +157,10 @@ public final class HttpCoreServerApi implements CoreServerApi {
         return call("POST", attemptPath(sessionId) + "/cancel", ApiJson.cancelBody(request), SESSION_VIEW);
     }
 
+    @Override public ApiResult<SessionViewDto> terminate(String sessionId, String terminationJson) {
+        return call("POST", attemptPath(sessionId) + "/terminations", terminationJson, SESSION_VIEW);
+    }
+
     // ------------------------------------------------------------------ 내부
 
     private static final Parser<SessionViewDto> SESSION_VIEW = new Parser<SessionViewDto>() {

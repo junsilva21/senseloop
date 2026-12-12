@@ -34,10 +34,38 @@ Retrofit을 쓰지 않은 이유: Core는 외부 라이브러리 없이 JVM에�
 | 처리하는 곳 | UI 요청 | 서버 API |
 |---|---|---|
 | Core(`CoreUiAdapter`) | `START_MISSION`, `REQUEST_GPS_AUTH`, `REFRESH_ORIGINAL_SESSION`, `SUBMIT_ORIGINAL_PROOF`, `CANCEL_ORIGINAL_SESSION`, `RESTORE_SESSIONS` | 시작·GPS 인증·조회·완료 제출·취소, 복원 때 `GET /me/game` |
+| Core(자동, UI 요청 없음) | — | 활동이 완료 조건 전에 멈추면 `POST /attempts/{id}/terminations` (아래 "비정상 종료 보고") |
 | Backend 어댑터 | `LOAD_GAME` | `GET /api/v1/me/game` |
 | Backend 어댑터 | `LOAD_RECOMMENDED`, `LOAD_MANUAL` | `GET /api/v1/missions?view=recommended`, `?view=manual` |
 
 도감, 보관함, 상점은 서버 연동 대기 상태를 표시한다. 해당 기능의 API 계약은 `docs/ANDROID_UI_INTEGRATION.md` 1절을 참고한다.
+
+## 비정상 종료 보고 (`/terminations`)
+
+무엇인지: ACTIVE에서 완료 조건이 성립하기 전에 활동이 멈추면, Core가 그 사실을 서버에 알리는 요청이다.
+왜 필요한지: 알리지 않으면 서버는 ACTIVE 300초와 제출 유예 600초가 지나야 세션을 `EXPIRED`로 닫는다. 그동안 점유가 풀리지 않고, 화면에는 실패 원인이 나오지 않는다.
+
+어떻게 동작하는지:
+
+1. `FieldSessionEngine`이 정지(STOPPED)를 판정하면 `terminationJson()`이 본문을 만든다. 사유는 `StopReason` 이름 그대로다(`OUT_OF_RANGE`, `PERMISSION_REVOKED`, `BLUETOOTH_OFF`, `SCAN_INTERRUPTED`, `FOREGROUND_EXIT`).
+2. 종료 시각은 관측 A와 같은 기준으로 적는다. `occurredAt = phaseAnchorAt + offsetMs`이고, `deviceEvent`도 같은 오프셋의 기기 상태다. 서버는 이 값과 사유별 기기 신호(예: `BLUETOOTH_OFF`면 `bluetoothEnabled=false`)를 대조한다.
+3. `gpsFix`는 정지 시각에 적용돼 있던 표본이다. 원 표본 시각(`sampledAt`)이 없으면 `null`로 보낸다.
+4. `CoreSessionController`가 보낸다.
+   - 200이면 응답(`FAILED`, `reasonCode`)을 그대로 화면에 적용한다.
+   - 결과를 모르면(통신 실패·5xx) 같은 requestId·같은 본문으로 5초·30초·2분·5분 간격으로 다시 보내고, 그사이 서버 상태를 조회해 보여 준다.
+   - 409(`SESSION_CLOSED`)·422(`TERMINATION_EVIDENCE_INVALID`)면 다시 보내지 않는다. 서버 상태를 조회하고, 세션은 서버 기한이 닫는다.
+
+보내지 않는 경우와 이유:
+
+| 경우 | 이유 |
+|---|---|
+| GPS 대기(GPS_PENDING) 중 기기 상태 변화 | Core는 이 단계에서 정지를 판단하지 않는다(센서로 걸어가는 중). 180초 기한은 서버가 관리한다 |
+| 완료 조건 성립·근거 동결 | 종료가 아니라 기존 근거의 제출·복구로 간다(F3 FR-14 2항) |
+| 300초를 넘긴 뒤의 정지, 다른 부팅 | 서버가 기한으로 판정한다 |
+| 위치 서비스 꺼짐 | Core는 종료가 아니라 누적 정지로 다룬다 |
+
+로컬 Backend 시험(PR #38 backend, 작업 공간): 실제 `CoreSessionController` + `HttpCoreServerApi`로 sensor 07 시작 → GPS 인증 → 2초 뒤 Bluetooth 꺼짐 → `200 FAILED BLUETOOTH_OFF`.
+범위 이탈(`OUT_OF_RANGE`)은 지금 서버에서 422로 거절된다. 서버가 `gpsFix.sampledAt`을 `phaseAnchorAt + sampledOffsetMs`와 1ms 안에서 같아야 한다고 검사하기 때문이다. 그런데 API 명세에서 `sampledAt`은 원 GPS 표본 시각(선택)이고 `sampledOffsetMs`는 Core가 표본을 적용한 오프셋이라, 두 값은 표본 나이와 단말 시계 차이만큼 다르다. 서버에서 이 한 줄을 빼면 같은 요청이 `200 FAILED OUT_OF_RANGE`가 된다(관측 A처럼 `sampledAt <= occurredAt`만 검사).
 
 ## PC Backend와 실기기 연동 시험
 
@@ -82,6 +110,7 @@ Retrofit을 쓰지 않은 이유: Core는 외부 라이브러리 없이 JVM에�
 ## 알려진 한계
 
 - 관측 A 전송(`postObservations`)은 별도 스레드(`senseloop-net`)에서 실행한다. 그래서 관측 요청이 느려도 tick·BLE 입력·완료 근거 동결이 밀리지 않는다. 결과는 Core 스레드(`senseloop-core`)가 다음 tick에서 큐에 반영한다. 어댑터를 끌 때 응답을 기다리던 묶음은 결과를 모르는 실패로 돌려 다음 어댑터가 다시 보낸다.
-- 나머지 호출(시작·GPS 인증·완료 제출·조회·취소)은 여전히 Core 스레드에서 동기로 실행한다. GPS 인증은 ACTIVE 전에, 완료 제출은 근거를 동결한 뒤에, 조회·취소는 사용자 요청 때 일어나므로 완료 근거 동결 시각에 영향을 주지 않는다. 다만 그동안(최대 연결 3초·응답 10초) BLE 광고 처리는 밀린다.
+- 나머지 호출(시작·GPS 인증·완료 제출·조회·취소·종료 보고)은 여전히 Core 스레드에서 동기로 실행한다. GPS 인증은 ACTIVE 전에, 완료 제출은 근거를 동결한 뒤에, 조회·취소는 사용자 요청 때 일어나므로 완료 근거 동결 시각에 영향을 주지 않는다. 다만 그동안(최대 연결 3초·응답 10초) BLE 광고 처리는 밀린다.
 - 토큰은 SharedPreferences에 평문으로 저장한다(파일 `senseloop_auth`). 시연용 수준이다.
-- 연구실 서버(Research 업로드), `/terminations`, Room 저장소는 이 구현의 범위가 아니다.
+- 연구실 서버(Research 업로드), `/research-upload-status`, 관측 큐·완료 근거 영속 저장은 아직 구현하지 않았다.
+- 종료 보고는 메모리에만 들고 있다. 결과를 모르는 채로 앱이 꺼지면 다시 보내지 않고, 서버 기한이 세션을 닫는다.
