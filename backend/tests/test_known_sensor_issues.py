@@ -51,9 +51,10 @@ class KnownSensorIssuesTest(unittest.TestCase):
 
     def test_builtin_scope_differs_between_input_and_dataset(self):
         refs = builtin_issue_references()
-        self.assertEqual(6, len(refs))
+        self.assertEqual(8, len(refs))
         self.assertEqual({"sensor 31","sensor 32"}, {x["sensor_id"] for x in refs})
-        self.assertEqual({"TEMP"}, {x["metric"] for x in refs})
+        self.assertEqual({"TEMP","HUMIDITY"}, {x["metric"] for x in refs})
+        self.assertEqual({"ble"}, {x["mode"] for x in refs if x["metric"] == "HUMIDITY"})
         self.assertTrue(all(not x["can_resolve_in_register"] for x in refs))
         for ref in refs:
             expected = {"direct":("DIRECT_TEMPERATURE_DATASET",DATASET_RULE_VERSION),

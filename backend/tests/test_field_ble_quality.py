@@ -33,14 +33,14 @@ def binding(sensor=SENSOR, name=None, kind="GENERAL"):
     return {"labId": sensor, "bleName": name or sensor, "packetType": kind}
 
 
-def event(event_id, minute, *, observed=None, temp=2000, gas=500, bound=None, **extra):
+def event(event_id, minute, *, observed=None, temp=2000, gas=500, humidity=4000, bound=None, **extra):
     bound = bound or binding()
     stamp = at(minute)
     epoch = int(stamp.timestamp())
     if bound["packetType"] == "GENERAL":
         raw = struct.pack("<Hhi", gas, temp, epoch)
     else:
-        raw = struct.pack("<hHBHHI", temp, 4000, 1, 10, gas, epoch)
+        raw = struct.pack("<hHBHHI", temp, humidity, 1, 10, gas, epoch)
     field = b"\x16\x1a\x18" + raw
     return {
         "eventId": event_id, "sensorId": bound["labId"], "phase": "ACTIVE",
@@ -94,6 +94,24 @@ class FieldBleQualityRuleTest(unittest.TestCase):
             self.assertEqual("ECO2", row.gas_kind)
         self.assertIsNone(assessment(0, temp=0, bound=binding("sensor 33", "opensrc5", "OPENSRC")).temperature.error)
         self.assertIsNone(assessment(0, temp=0, bound=binding("sensor 31")).temperature.error)
+
+    def test_humidity_zero_is_field_specific_and_honors_registered_scope(self):
+        bound = binding("sensor 31", "opensrc3", "OPENSRC")
+        zero = assessment(0, humidity=0, bound=bound)
+        self.assertEqual("KNOWN_ZERO", zero.humidity.error)
+        self.assertEqual(20, zero.usable_value("TEMP"))
+        self.assertEqual(500, zero.usable_value("ECO2"))
+        self.assertIsNotNone(zero.measured_at)
+        self.assertEqual("NOT_CHECKED", assessment(0, humidity=4000, bound=bound).humidity.error)
+        self.assertIsNone(assessment(0).humidity)
+        other = binding("sensor 33", "opensrc5", "OPENSRC")
+        payload = event("zero", 0, humidity=0, bound=other)
+        self.assertEqual("NOT_CHECKED", assess_ble_quality(payload, other, "session").humidity.error)
+        interval = (at(0).isoformat(timespec="microseconds"), at(1).isoformat(timespec="microseconds"))
+        rules = {("sensor 33", "ble", "HUMIDITY"): [interval]}
+        self.assertEqual("KNOWN_ZERO", assess_ble_quality(payload, other, "session", zero_rules=rules).humidity.error)
+        repaired = event("repaired", 1, humidity=0, bound=other)
+        self.assertEqual("NOT_CHECKED", assess_ble_quality(repaired, other, "session", zero_rules=rules).humidity.error)
 
     def test_partial_field_error_preserves_other_field(self):
         replay = self.replay([assessment(0, temp=-5000)])

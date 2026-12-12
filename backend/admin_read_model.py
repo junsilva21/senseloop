@@ -13,7 +13,7 @@ from analysis_policy import SETTINGS
 from analysis_snapshot import configured_max_sync_lag, evaluate_sensor, read_analysis_inputs
 from sensor_analysis.ble_quality import assess_ble_quality
 from history_database import connect_history_database
-from known_sensor_issues import active_issue_scopes, read_registered_temperature_rules
+from known_sensor_issues import active_issue_scopes, read_registered_zero_rules
 from map_read_model import sensor_map_status
 from sensor_analysis.history import SENSORS, history_row_fingerprint
 from sensor_analysis.ble_timestamp import aware_timestamp
@@ -336,16 +336,16 @@ def verification_detail(db, row, key, include_evidence):
     } if has_table(db, "observation_audit") else {}
     events = []
     accepted_ids = set()
-    temperature_rules = read_registered_temperature_rules(db, "ble") if observations else {}
+    zero_rules = read_registered_zero_rules(db, "ble") if observations else {}
     for event_id, payload, qualification, reason in observations:
         event = json.loads(payload)
         if reason is None:
             accepted_ids.add(event_id)
         assessed = assess_ble_quality(event, snapshot.get("sensorBinding"), row["session_id"],
-                                      temperature_rules=temperature_rules) if (
+                                      zero_rules=zero_rules) if (
             qualification == "ACTIVE_QUALIFIED" and reason is None
         ) else None
-        measurement_id, validity = None, None
+        measurement_id, validity, errors = None, None, None
         if assessed is not None:
             if assessed.measured_at is not None:
                 measurement_id = f"{assessed.sensor}@{int(assessed.measured_at.timestamp())}"
@@ -354,6 +354,10 @@ def verification_detail(db, row, key, include_evidence):
                 "temp": assessed.temperature.error is None,
                 "co2": assessed.gas.error is None,
             }
+            if assessed.humidity is not None:
+                humidity_error = assessed.humidity.error
+                validity["humidity"] = False if humidity_error == "KNOWN_ZERO" else None
+                errors = {"humidity": humidity_error}
         events.append({
             "eventId": event_id, "phase": event.get("phase"), "observedAt": event.get("observedAt"),
             "measuredAt": event.get("measuredAt"), "ruleVersion": event.get("ruleVersion"),
@@ -361,6 +365,7 @@ def verification_detail(db, row, key, include_evidence):
             "targetObserved": event.get("targetObserved"), "packetParsed": event.get("packetParsed"),
             "qualification": qualification, "storeStatus": "REJECTED" if reason else "STORED",
             "measurementId": measurement_id, "measurementValidity": validity,
+            "measurementErrors": errors,
             "clientUploadIds": [item["clientUploadId"] for item in uploads if measurement_id is not None
                                 and item["measurementId"] == measurement_id],
         })

@@ -14,6 +14,7 @@ from game_temperature import (
 from history_database import connect_history_database
 from sensor_analysis.history import SENSORS
 from temperature_recheck_requests import request_temperature_rechecks
+from temperature_review_worker import main as run_temperature_review
 
 
 def dataset_fixture(values, *, complete=True, sensors=10):
@@ -28,6 +29,16 @@ def dataset_fixture(values, *, complete=True, sensors=10):
 
 
 class GameTemperatureTest(TestCase):
+    def test_standalone_review_at_kst_scheduled_boundaries_without_collection(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "temperature.sqlite"
+        with closing(connect_history_database(path)):
+            pass
+        at = datetime(2026, 12, 10, 15, 29, tzinfo=timezone.utc)
+        for minutes, evaluations in ((0, 0), (1, 1), (180, 1), (181, 2), (182, 2)):
+            self.assertEqual(0, run_temperature_review(["--db", str(path)], clock=lambda: at+timedelta(minutes=minutes)))
+            with closing(connect_history_database(path)) as db:
+                self.assertEqual(evaluations, len(read_evaluations(db, 10)))
+
     def test_type7_and_late_complete_dataset_publish_once(self):
         self.assertEqual(Decimal("33"), type7([Decimal(0), Decimal(100)], 33))
         with TemporaryDirectory() as folder:
@@ -185,3 +196,23 @@ class GameTemperatureTest(TestCase):
                 "SELECT day,revision FROM game_temperature_review_requests").fetchall())
             self.assertEqual([(day.isoformat(), 1)], db.execute(
                 "SELECT day,revision FROM temperature_dataset_recheck_requests").fetchall())
+
+    def test_dataset_request_rechecks_older_day_without_a_legacy_marker(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "temperature.sqlite"
+        day = date(2026, 12, 8)
+        stamp = datetime(2026, 12, 10, 15, 30, tzinfo=timezone.utc)
+        with closing(connect_history_database(path)) as db, db:
+            db.execute("BEGIN")
+            request_temperature_rechecks(db, [day], requested_at=stamp)
+
+        def read_dataset(db, requested_day, *, evaluated_at):
+            return dataset_fixture(range(300), complete=requested_day == day)
+
+        with patch("game_temperature.read_temperature_dataset", side_effect=read_dataset) as read:
+            publish_temperature_basis(path, stamp)
+            self.assertEqual([day, date(2026, 12, 10)], [call.args[1] for call in read.call_args_list])
+            publish_temperature_basis(path, stamp + timedelta(minutes=1))
+            self.assertEqual(2, read.call_count)
+        with closing(connect_history_database(path)) as db:
+            self.assertEqual([(day.isoformat(),)], db.execute("SELECT day FROM game_temperature_basis").fetchall())
+            self.assertEqual([(1,)], db.execute("SELECT revision FROM temperature_dataset_recheck_requests").fetchall())

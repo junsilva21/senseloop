@@ -19,6 +19,9 @@ import mission_audit
 from admin_auth import AdminError, PRIVATE_HEADERS, form_fields, register_auth_routes, same_token, wants_html
 from admin_sensor_view import REASON_OPTIONS
 from game_temperature import read_evaluations
+from known_sensor_issues import (
+    REGISTER_VERSION, KnownIssueConflict, read_known_issues, register_known_issue, resolve_known_issue,
+)
 from admin_measurement_history import render_measurement_history
 from sensor_measurement_history import read_measurement_history
 from admin_read_model import (
@@ -30,7 +33,7 @@ from research_map import read_map_snapshot
 from sensor_coordinates import coordinate_history
 from sensor_analysis.history import SENSORS, canonical_sensor
 from sensor_operations import (
-    admin_write, error_body, read_operation, reconcile_campaigns, record_sensor_state, safety_cancel,
+    admin_write, error_body, prepare_operations, read_operation, reconcile_campaigns, record_sensor_state, safety_cancel,
     stored_observation_refs,
 )
 from sensor_read_model import ANALYSIS_RULE_VERSION
@@ -52,6 +55,18 @@ class SensorOperation(SafetyCancel):
     operationState: OperationState
     safetyRestrictionActive: bool = Field(strict=True)
     expectedVersion: str = Field(min_length=1)
+
+
+class KnownIssueEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    requestId: UUID
+    evidence: str = Field(min_length=1, max_length=2000)
+
+
+class KnownIssueRegistration(KnownIssueEvidence):
+    mode: Literal["direct", "mobile", "ble", "unconfirmed"]
+    metric: Literal["TEMP", "HUMIDITY", "CO2", "ECO2", "TIMESTAMP"]
+    issueCode: str = Field(pattern=r"^[A-Z][A-Z0-9_]{0,63}$")
 
 
 def known_sensor(sensor):
@@ -230,6 +245,51 @@ def create_admin_api(database_path, open_database, prepare_attempts, advance_att
             start, end = bounds(stamp, start, end, timedelta(days=1))
             return JSONResponse(measurement_response(db, sensor, stamp, start, end, mode, field),
                                 headers=PRIVATE_HEADERS)
+
+    @router.get("/admin/sensors/{sensorId}/known-issues")
+    def known_issues(sensorId: str, _=Depends(require_admin)):
+        sensor = known_sensor(sensorId)
+        with reader() as (db, stamp):
+            return JSONResponse(read_known_issues(db, as_of=stamp, sensor_id=sensor), headers=PRIVATE_HEADERS)
+
+    def write_known_issue(sensor, body, actor, *, issue_id=None):
+        registering = issue_id is None
+        operation = "known-issue-register" if registering else "known-issue-resolve"
+        with closing(open_database()) as db, db:
+            prepare_operations(db)
+            db.execute("BEGIN IMMEDIATE")
+
+            def apply():
+                stamp = datetime.fromisoformat(clock())
+                evidence = {"evidence": body.evidence, "actor": actor, "at": stamp, "rule_version": REGISTER_VERSION}
+                try:
+                    if registering:
+                        return 201, register_known_issue(
+                            db, issue_id=str(body.requestId), sensor_id=sensor, mode=body.mode,
+                            metric=body.metric, issue_code=body.issueCode, **evidence,
+                        )
+                    cases = read_known_issues(db, as_of=stamp, sensor_id=sensor)["registered_issues"]
+                    if not any(case["issue_id"] == issue_id for case in cases):
+                        return 404, error_body("KNOWN_ISSUE_NOT_FOUND", "해당 센서의 문제 설정을 찾을 수 없습니다.")
+                    return 200, resolve_known_issue(db, issue_id=issue_id, **evidence)
+                except KnownIssueConflict:
+                    return 409, error_body("KNOWN_ISSUE_CONFLICT", "기존 문제 설정 및 해제 기록을 확인하세요.")
+                except ValueError:
+                    return 422, error_body("VALIDATION_ERROR", "문제 범위 또는 시각을 확인하세요.")
+
+            return admin_write(db, operation, body.requestId, {
+                "sensorId": sensor, "issueId": issue_id, "actor": actor, **body.model_dump(mode="json"),
+            }, apply)
+
+    @router.post("/admin/sensors/{sensorId}/known-issues")
+    def create_known_issue(sensorId: str, body: KnownIssueRegistration, admin=Depends(require_csrf)):
+        code, result = write_known_issue(known_sensor(sensorId), body, admin[1])
+        return JSONResponse(result, status_code=code, headers=PRIVATE_HEADERS)
+
+    @router.post("/admin/sensors/{sensorId}/known-issues/{issueId}/resolve")
+    def close_known_issue(sensorId: str, issueId: str, body: KnownIssueEvidence, admin=Depends(require_csrf)):
+        code, result = write_known_issue(known_sensor(sensorId), body, admin[1], issue_id=issueId)
+        return JSONResponse(result, status_code=code, headers=PRIVATE_HEADERS)
 
     @router.get("/admin/sensors/{sensorId}/verifications")
     def verifications(

@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 from analysis_policy import bind_policy, require_policy
 from history_database import HistoryDatabase, connect_history_database
-from known_sensor_issues import read_registered_temperature_rules
+from known_sensor_issues import read_registered_zero_rules
 from measurement_quality_store import _evidence_list, _json, _load_report, _stamp, _stamp_or_none
 from sensor_analysis.ble_quality import (
     BLE_INPUT_RULE_VERSION, BleQualityReplay, assess_ble_quality, replay_ble_quality,
@@ -181,10 +181,11 @@ def _assessment(payload):
     return HistoryRow(item["raw"], item["sensor"], item["mode"],
                       _stamp_or_none(item["measured_at"]), datetime.fromisoformat(item["evaluated_at"]),
                       tuple(item["input_errors"]), field(item["temperature"]), field(item["gas"]),
-                      item["gas_kind"], item["rule_version"])
+                      item["gas_kind"], item["rule_version"],
+                      humidity=field(item["humidity"]) if item.get("humidity") else None)
 
 
-def _input(sensor, session, payload, binding, source_id, as_of, temperature_rules):
+def _input(sensor, session, payload, binding, source_id, as_of, zero_rules):
     event = json.loads(payload)
     observed = aware_timestamp(event.get("observedAt"))
     event_id = event.get("eventId")
@@ -192,7 +193,7 @@ def _input(sensor, session, payload, binding, source_id, as_of, temperature_rule
         return None
     bound = json.loads(binding) if binding is not None else None
     stamp = measurement_time_evidence(event, bound, session)
-    assessed = assess_ble_quality(event, bound, session, temperature_rules=temperature_rules)
+    assessed = assess_ble_quality(event, bound, session, zero_rules=zero_rules)
     return (session, event_id, sensor, _stamp(observed),
             _json(asdict(stamp)) if stamp else None,
             _json(asdict(assessed)) if assessed else None)
@@ -311,7 +312,7 @@ def refresh_field_ble_checkpoints(db_path: HistoryDatabase, *, as_of=None) -> Re
             if previous and as_of < previous[1]:
                 return RefreshResult(0, 0, previous[1])
             raw_new = list(observation_rows(db, SENSORS, only_new=True))
-            temperature_rules = read_registered_temperature_rules(db, "ble") if raw_new else {}
+            zero_rules = read_registered_zero_rules(db, "ble") if raw_new else {}
             # Decode later, outside the read transaction. Candidate sensors
             # may have future or invalid observations; such rows aren't imported.
             dirty = set(SENSORS if previous is None else (row[0] for row in raw_new))
@@ -328,7 +329,7 @@ def refresh_field_ble_checkpoints(db_path: HistoryDatabase, *, as_of=None) -> Re
         try:
             new_rows = []
             for raw in raw_new:
-                item = _input(*raw, as_of, temperature_rules)
+                item = _input(*raw, as_of, zero_rules)
                 if item is not None:
                     new_rows.append(item)
                     archives[item[2]].append(item)

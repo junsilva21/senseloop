@@ -104,6 +104,7 @@ class HistoryRow:
     gas: Field
     gas_kind: str
     rule_version: str = RULE_VERSION
+    humidity: Field | None = None
 
     def usable_value(self, metric: str) -> Decimal | None:
         if metric == "TEMP":

@@ -27,3 +27,9 @@ checked_at, game_temperature_basis, 기존 마커 스키마를 이 producer가 �
 마커를 다시 비교하여 정정과 검사 결과가 어긋나면 다음 주기에 재검사한다.
 기존 `game_temperature_review_requests`의 대기 날짜와 revision은 읽기 전용으로
 계속 반영한다. 두 테이블의 revision이 같은 값이어도 새 요청은 별도로 처리한다.
+
+독립 온도 검사는 `python -m temperature_review_worker --db <기존 SQLite 경로>`로
+실행한다. 배포 예시의 `senseloop-temperature-review.timer`는 매분 이 명령을 실행하며,
+00:30 최초 검사와 03:30 보조 점검은 발행 모듈이 KST 기준으로 처리한다.
+이 검사는 연구실 서버를 호출하지 않는다. 수집 직후 발행 검사는 유지하고 두 경로가
+같은 마커와 이미 발행된 날짜를 확인한다. 별도 수동 정정은 다음 타이머 검사에도 반영된다.

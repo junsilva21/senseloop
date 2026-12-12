@@ -1,7 +1,7 @@
 """FR-19: audited, explicitly scoped known-problem register.
 
-Registration is auditable. Explicit TEMP/KNOWN_ZERO scopes apply to
-new assessments while open.
+Registration is auditable. Confirmed temperature and BLE humidity zero
+rules apply to new assessments while open.
 """
 import argparse
 from contextlib import closing
@@ -163,27 +163,32 @@ def _exists(db):
 def _effect(mode, metric, code):
     if mode in ("direct", "mobile", "ble") and metric == "TEMP" and code == "KNOWN_ZERO":
         return "TEMPERATURE_ZERO_EXCLUSION"
+    if mode == "ble" and metric == "HUMIDITY" and code == "KNOWN_ZERO":
+        return "HUMIDITY_ZERO_EXCLUSION"
     return "REGISTER_ONLY"
 
 
-def read_registered_temperature_rules(db, *modes):
+def read_registered_zero_rules(db, *modes):
     """Snapshot the effective intervals for the selected collection paths."""
     rules = {}
     if _exists(db):
         marks = ",".join("?" for _ in modes)
-        for sensor, mode, start, end in db.execute(f"""SELECT sensor_id,mode,registered_at,resolved_at
-            FROM known_sensor_issues WHERE mode IN ({marks}) AND metric='TEMP' AND issue_code='KNOWN_ZERO'""", modes):
-            rules.setdefault((sensor, mode), []).append((start, end))
+        for sensor, mode, metric, start, end in db.execute(f"""SELECT sensor_id,mode,metric,registered_at,resolved_at
+            FROM known_sensor_issues WHERE mode IN ({marks}) AND issue_code='KNOWN_ZERO'
+              AND (metric='TEMP' OR (mode='ble' AND metric='HUMIDITY'))""", modes):
+            rules.setdefault((sensor, mode, metric), []).append((start, end))
     return rules
 
 
-def apply_registered_temperature_rule(row, rules):
-    if row.temperature.error is None and row.temperature.value == 0:
-        intervals = rules.get((row.sensor, row.mode), ())
-        if intervals:
-            at = _stamp(row.evaluated_at)
-            if any(start <= at and (end is None or at < end) for start, end in intervals):
-                return replace(row, temperature=replace(row.temperature, error="KNOWN_ZERO"))
+def apply_registered_zero_rules(row, rules):
+    for metric, name in (("TEMP", "temperature"), ("HUMIDITY", "humidity")):
+        field = getattr(row, name)
+        intervals = rules.get((row.sensor, row.mode, metric), ())
+        if field is None or field.error not in (None, "NOT_CHECKED") or field.value != 0 or not intervals:
+            continue
+        at = _stamp(row.evaluated_at)
+        if any(start <= at and (end is None or at < end) for start, end in intervals):
+            row = replace(row, **{name: replace(field, error="KNOWN_ZERO")})
     return row
 
 
@@ -218,6 +223,10 @@ def builtin_issue_references():
             for sensor, mode in sorted(KNOWN_ZERO_HISTORY_PATHS)]
     refs.extend(item(sensor, "ble", "BLE_INPUT", BLE_INPUT_RULE_VERSION,
                      packet_type="OPENSRC", ble_name=name)
+                for name, sensor in sorted(KNOWN_ZERO_BLE.items()))
+    refs.extend(item(sensor, "ble", "BLE_INPUT", BLE_INPUT_RULE_VERSION,
+                     packet_type="OPENSRC", ble_name=name, metric="HUMIDITY",
+                     effect="BUILTIN_HUMIDITY_EXCLUSION")
                 for name, sensor in sorted(KNOWN_ZERO_BLE.items()))
     # FR-56 explicitly excludes these two zero values from the Direct game
     # dataset; this must not be described as a blanket Direct input filter.
@@ -257,7 +266,7 @@ def read_known_issues(db, *, as_of, sensor_id=None, mode=None, metric=None, acti
         return {"version": REGISTER_VERSION, "as_of": at,
                 "registry_status": "AVAILABLE" if initialized else "NOT_INITIALIZED",
                 "runtime_policy_changed": any(
-                    item["status"] == "OPEN" and item["effect"] == "TEMPERATURE_ZERO_EXCLUSION"
+                    item["status"] == "OPEN" and item["effect"] != "REGISTER_ONLY"
                     for item in registered
                 ), "builtin_policy_references": [
                     item for item in builtin_issue_references() if matches(item)],

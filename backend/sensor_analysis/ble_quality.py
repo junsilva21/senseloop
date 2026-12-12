@@ -8,7 +8,7 @@ timestamp-invalid packet can warn, but cannot contribute independent samples.
 from dataclasses import dataclass
 from decimal import Decimal
 
-from known_sensor_issues import apply_registered_temperature_rule
+from known_sensor_issues import apply_registered_zero_rules
 from sensor_analysis.ble_timestamp import aware_timestamp, measurement_time_evidence, service_data
 from sensor_analysis.history import Field, HistoryRow, SENSORS, check_value, history_row_fingerprint
 from sensor_analysis.quality import QualityReport, evaluate_measurement_quality
@@ -17,7 +17,7 @@ BLE_INPUT_RULE_VERSION = "field-ble-input-2026-11-24"
 KNOWN_ZERO_BLE = {"opensrc3": "sensor 31", "opensrc4": "sensor 32"}
 
 
-def assess_ble_quality(event, binding, session_id, *, temperature_rules=None):
+def assess_ble_quality(event, binding, session_id, *, zero_rules=None):
     """Decode fields from original bytes, not untrusted extra numeric claims.
 
     Unparsed/malformed packets retain advertising evidence elsewhere, but do
@@ -43,6 +43,8 @@ def assess_ble_quality(event, binding, session_id, *, temperature_rules=None):
     raw_bytes = service_data(advertisement)
     if raw_bytes is None:
         return None
+    humidity = None
+    known_zero = packet_type == "OPENSRC" and KNOWN_ZERO_BLE.get(binding["bleName"]) == sensor
     if packet_type == "GENERAL" and len(raw_bytes) == 8:
         temp = int.from_bytes(raw_bytes[2:4], "little", signed=True)
         gas = int.from_bytes(raw_bytes[0:2], "little")
@@ -50,6 +52,8 @@ def assess_ble_quality(event, binding, session_id, *, temperature_rules=None):
     elif packet_type == "OPENSRC" and len(raw_bytes) >= 13:
         temp = int.from_bytes(raw_bytes[0:2], "little", signed=True)
         gas = int.from_bytes(raw_bytes[7:9], "little")
+        humidity_value = Decimal(int.from_bytes(raw_bytes[2:4], "little")) / 100
+        humidity = Field(humidity_value, "%", "KNOWN_ZERO" if known_zero and humidity_value == 0 else "NOT_CHECKED")
         kind = "ECO2"
     else:
         return None
@@ -61,8 +65,7 @@ def assess_ble_quality(event, binding, session_id, *, temperature_rules=None):
     if claimed is not None and claimed > observed:
         errors = ("FUTURE_TIMESTAMP",)
     temperature = check_value(Decimal(temp) / 100, "°C", -40, 85, -50)
-    if (temperature.value == 0 and packet_type == "OPENSRC"
-            and KNOWN_ZERO_BLE.get(binding["bleName"]) == sensor):
+    if temperature.value == 0 and known_zero:
         temperature = Field(temperature.value, temperature.unit, "KNOWN_ZERO")
     gas_field = check_value(gas, "ppm", 400, 64999, 0, 65000)
     # Keep a deterministic link back to the immutable source record.
@@ -72,8 +75,8 @@ def assess_ble_quality(event, binding, session_id, *, temperature_rules=None):
            "measuredAt": event.get("measuredAt") if isinstance(event.get("measuredAt"), str) else None,
            "serviceData": raw_bytes.hex()}
     row = HistoryRow(raw, sensor, "ble", measured, observed, errors,
-                     temperature, gas_field, kind, BLE_INPUT_RULE_VERSION)
-    return apply_registered_temperature_rule(row, temperature_rules) if temperature_rules else row
+                     temperature, gas_field, kind, BLE_INPUT_RULE_VERSION, humidity=humidity)
+    return apply_registered_zero_rules(row, zero_rules) if zero_rules else row
 
 
 @dataclass(frozen=True)

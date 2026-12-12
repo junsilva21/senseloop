@@ -28,7 +28,7 @@ from analysis_requests import enqueue_analysis_recheck
 from admin_auth import AdminError
 from admin_api import create_admin_api
 from admin_read_model import HOUR_MS, analysis_views
-from known_sensor_issues import read_registered_temperature_rules
+from known_sensor_issues import read_registered_zero_rules
 from map_read_model import coordinate_info
 from research_map import read_map_snapshot
 from sensor_operations import (
@@ -484,6 +484,7 @@ def prepare_attempts(db):
     prepare_operations(db)
     economy.prepare_economy(db)
     db.execute("BEGIN IMMEDIATE")
+    flush_deferred_completion_receipts(db)
 
 
 def add_ms(stamp, ms):
@@ -492,6 +493,7 @@ def add_ms(stamp, ms):
 
 _submission_arrivals_changed = Condition()
 _submission_arrivals = {}
+_deferred_completion_receipts = {}
 
 
 @contextmanager
@@ -522,7 +524,13 @@ def advance_attempts(db, stamp):
     db.execute("""UPDATE attempts SET status='SUBMISSION_GRACE'
         WHERE status='ACTIVE' AND active_deadline < ?""", (stamp,))
     with _submission_arrivals_changed:
-        arrivals = json.dumps(list(_submission_arrivals.values()))
+        protected = list(_submission_arrivals.values())
+        if _deferred_completion_receipts:
+            path = database_path().resolve()
+            protected.extend((session, token, receipt["receivedAt"])
+                             for (target, session, _), (token, receipt) in _deferred_completion_receipts.items()
+                             if target == path)
+        arrivals = json.dumps(protected)
     db.execute("""UPDATE attempts SET status='EXPIRED', reason='SUBMISSION_EXPIRED'
         WHERE status='SUBMISSION_GRACE' AND submission_deadline < ?
           AND json_extract(snapshot, '$.completionReceipt.receivedAt') IS NULL
@@ -1216,7 +1224,7 @@ def completion_error(db, row, body, received, settings):
 
 def completion_measurements(db, row, body, snapshot):
     included_ids = set(body.observedEventIds)
-    temperature_rules = read_registered_temperature_rules(db, "ble")
+    zero_rules = read_registered_zero_rules(db, "ble")
     observations = db.execute(
         """SELECT event_id, payload FROM observations
            WHERE session_id=? AND qualification='ACTIVE_QUALIFIED' AND reason IS NULL""",
@@ -1229,7 +1237,7 @@ def completion_measurements(db, row, body, snapshot):
         if event["offsetMs"] > body.conditionMetOffsetMs:
             continue
         assessed = assess_ble_quality(event, snapshot["sensorBinding"], row["session_id"],
-                                      temperature_rules=temperature_rules)
+                                      zero_rules=zero_rules)
         if assessed is not None:
             yield event["offsetMs"], event["eventId"], assessed
 
@@ -1244,7 +1252,12 @@ def submit_completion(sessionId: str, body: CompletionSubmission, credentials=De
             if account is None:
                 return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
             user_id = account["user_id"]
-            rejected = record_completion_receipt(sessionId, user_id, body, received)
+            try:
+                rejected = record_completion_receipt(sessionId, user_id, body, received)
+            except sqlite3.OperationalError as exc:
+                if retryable_storage_failure(exc):
+                    defer_completion_receipt(sessionId, user_id, body, received, credentials)
+                raise
             if rejected is not None:
                 return rejected
         response = accept_completion(sessionId, user_id, body)
@@ -1262,6 +1275,61 @@ def submit_completion(sessionId: str, body: CompletionSubmission, credentials=De
 
 def completion_payload_hash(body):
     return digest(json.dumps([body.model_dump(mode="json"), "bonusHits" in body.model_fields_set], sort_keys=True))
+
+
+def completion_versions_match(row, snapshot, body):
+    settings = snapshot["settings"]
+    return (body.coreRuleVersion == row["core_version"]
+            and body.settingsVersion == settings["version"]
+            and body.ruleVersion == settings["ruleVersion"])
+
+
+def completion_receipt(body, received):
+    return {"receivedAt": received, "payloadHash": completion_payload_hash(body)}
+
+
+def defer_completion_receipt(session_id, user_id, body, received, credentials):
+    """Keep one authenticated arrival per open session while its DB cannot write."""
+    path = database_path().resolve()
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            db.row_factory = sqlite3.Row
+            row = find_attempt(db, user_id, session_id)
+    except sqlite3.OperationalError as exc:
+        if not retryable_storage_failure(exc):
+            raise
+        return
+    if row is None or row["status"] not in ("ACTIVE", "SUBMISSION_GRACE") or received > row["submission_deadline"]:
+        return
+    snapshot = json.loads(row["snapshot"])
+    if snapshot.get("completionReceipt") or snapshot.get("completion") or not completion_versions_match(row, snapshot, body):
+        return
+    with _submission_arrivals_changed:
+        _deferred_completion_receipts.setdefault(
+            (path, session_id, user_id), (digest(credentials.credentials), completion_receipt(body, received)),
+        )
+
+
+def flush_deferred_completion_receipts(db):
+    """Run first under the write lock. Retain each receipt until a later transaction sees it committed."""
+    with _submission_arrivals_changed:
+        pending = tuple(_deferred_completion_receipts.items())
+    if not pending:
+        return
+    path = database_path().resolve()
+    for key, (_, receipt) in pending:
+        target, session_id, user_id = key
+        if target != path:
+            continue
+        row = find_attempt(db, user_id, session_id)
+        if row is not None and row["status"] in ("ACTIVE", "SUBMISSION_GRACE"):
+            snapshot = json.loads(row["snapshot"])
+            if not snapshot.get("completionReceipt") and not snapshot.get("completion"):
+                snapshot["completionReceipt"] = receipt
+                db.execute("UPDATE attempts SET snapshot=? WHERE session_id=?", (json.dumps(snapshot), session_id))
+                continue
+        with _submission_arrivals_changed:
+            _deferred_completion_receipts.pop(key, None)
 
 
 def completion_closed(row):
@@ -1286,14 +1354,9 @@ def record_completion_receipt(session_id, user_id, body, received):
             return  # The storage transaction checks the original proof.
         if received > row["submission_deadline"]:
             return error(409, "SUBMISSION_EXPIRED", "완료 근거 제출 기한이 지났습니다.")
-        settings = snapshot["settings"]
-        if (
-            body.coreRuleVersion != row["core_version"]
-            or body.settingsVersion != settings["version"]
-            or body.ruleVersion != settings["ruleVersion"]
-        ):
+        if not completion_versions_match(row, snapshot, body):
             return error(409, "CONFIG_VERSION_MISMATCH", "세션의 설정 버전과 다릅니다.")
-        snapshot["completionReceipt"] = {"receivedAt": received, "payloadHash": completion_payload_hash(body)}
+        snapshot["completionReceipt"] = completion_receipt(body, received)
         db.execute("UPDATE attempts SET snapshot=? WHERE session_id=?", (json.dumps(snapshot), session_id))
 
 

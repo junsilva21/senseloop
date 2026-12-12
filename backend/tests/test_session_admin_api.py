@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+import main
 
 from admin_auth import hash_password
 from analysis_recheck_worker import publish_analysis
@@ -675,6 +676,35 @@ class SessionAndAdminApiTest(TestCase):
         self.assertEqual("COMPLETED", restored.json()["status"])
         self.assertEqual(deadline, restored.json()["receivedAt"])
 
+    def test_first_receipt_busy_at_deadline_is_recovered_before_expiry(self):
+        uri, anchor = self.activate_general_sensor()
+        deadline = self.client.get(uri, headers=self.player).json()["submissionDeadlineAt"]
+        self.clock = datetime.fromisoformat(deadline)
+        payload = self.ghost_payload(anchor)
+        connect = main.open_database
+
+        def short_wait():
+            db = connect()
+            db.execute("PRAGMA busy_timeout=0")
+            return db
+
+        with closing(sqlite3.connect(database_path())) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            with patch("main.open_database", side_effect=short_wait):
+                refused = self.client.post(uri + "/submissions", headers=self.player, json=payload)
+            self.assertEqual(503, refused.status_code, refused.text)
+            writer.rollback()
+        self.clock += timedelta(seconds=1)
+        state = self.client.get(uri, headers=self.player).json()
+        self.assertEqual((deadline, "RECEIVING", None),
+                         (state["receivedAt"], state["processingPhase"], state["storedAt"]))
+        with patch.dict(main._deferred_completion_receipts, clear=True):
+            altered = self.client.post(uri + "/submissions", headers=self.player, json={**payload, "bonusHits": []})
+            self.assertEqual("IDEMPOTENCY_CONFLICT", altered.json()["error"]["code"])
+            restored = self.client.post(uri + "/submissions", headers=self.player, json=payload)
+        self.assertEqual(200, restored.status_code, restored.text)
+        self.assertEqual((deadline, "COMPLETED"), (restored.json()["receivedAt"], restored.json()["status"]))
+
     def test_user_can_cancel_after_receipt_but_before_proof_storage(self):
         uri, anchor = self.activate_general_sensor()
         deadline = self.client.get(uri, headers=self.player).json()["submissionDeadlineAt"]
@@ -823,6 +853,38 @@ class SessionAndAdminApiTest(TestCase):
         self.assertFalse(self.client.get(SENSOR_URL + "/measurements").json()["complete"])
         self.assertEqual(303, self.client.post("/admin/logout", data={"csrfToken": admin_csrf}).status_code)
         self.assertEqual(401, self.client.get(SENSOR_URL).status_code)
+
+    def test_admin_known_issue_writes_are_protected_idempotent_and_sensor_scoped(self):
+        url = SENSOR_URL + "/known-issues"
+        registration = {"requestId": str(uuid4()), "mode": "ble", "metric": "HUMIDITY",
+                        "issueCode": "KNOWN_ZERO", "evidence": "Verified humidity fault"}
+        self.assertEqual(401, self.client.post(url, json=registration, headers=self.player).status_code)
+        csrf, _ = self.login()
+        self.assertEqual(403, self.client.post(url, json=registration).status_code)
+        headers = {"X-CSRF-Token": csrf}
+        created = self.client.post(url, json=registration, headers=headers)
+        self.assertEqual(201, created.status_code, created.text)
+        issue = created.json()
+        self.assertEqual("HUMIDITY_ZERO_EXCLUSION", issue["effect"])
+        self.assertEqual("OPEN", issue["status"])
+        self.assertEqual(issue, self.client.get(url).json()["registered_issues"][0])
+        self.clock += timedelta(minutes=1)
+        self.assertEqual(issue, self.client.post(url, json=registration, headers=headers).json())
+        self.assertEqual(409, self.client.post(url, json={**registration, "evidence": "changed"},
+                                               headers=headers).status_code)
+        resolve = f"/{issue['issue_id']}/resolve"
+        resolution = {"requestId": str(uuid4()), "evidence": "Verified repair"}
+        wrong_sensor = self.client.post("/admin/sensors/sensor%2002/known-issues" + resolve,
+                                       json=resolution, headers=headers)
+        self.assertEqual(404, wrong_sensor.status_code)
+        resolution["requestId"] = str(uuid4())
+        closed = self.client.post(url + resolve, json=resolution, headers=headers)
+        self.assertEqual(200, closed.status_code, closed.text)
+        self.assertEqual("RESOLVED", closed.json()["status"])
+        self.assertEqual(issue["registered_by"], closed.json()["resolved_by"])
+        self.clock += timedelta(minutes=1)
+        self.assertEqual(closed.json(), self.client.post(url + resolve, json=resolution, headers=headers).json())
+        self.assertEqual([], self.client.get(SENSOR_URL).json()["knownIssues"])
 
     def test_saved_completion_blocks_safety_cancel_and_70_second_ghost_reaches_analysis(self):
         session = self.start()
