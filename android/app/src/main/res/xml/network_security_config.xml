@@ -1,10 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 평문 HTTP는 개발용 로컬 주소에만 허용한다. 폰의 127.0.0.1은 `adb reverse`로 PC의 Backend(포트 8000)에 이어진다.
-     그 밖의 주소는 HTTPS만 된다. 연구실 서버(203.255.81.72:10021)는 Research 업로드(7단계)를 만들 때 따로 허용한다. -->
+<!-- 평문 HTTP는 개발용 로컬 주소와 연구실 서버에만 허용한다.
+     폰의 127.0.0.1은 `adb reverse`로 PC의 Backend(포트 8000)나 Research Mock 서버(포트 10021)에 이어진다.
+     연구실 서버(203.255.81.72)는 센서 공용 API v4가 HTTP만 제공하므로 Research 업로드에 평문을 허용한다.
+     그 밖의 주소는 HTTPS만 된다. -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">127.0.0.1</domain>
         <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">203.255.81.72</domain>
     </domain-config>
 </network-security-config>

@@ -63,7 +63,7 @@ class WorkerPerformanceTest(unittest.TestCase):
             sleeps.append(delay)
             if len(sleeps) == 2:
                 raise KeyboardInterrupt()
-            self.f.clock += timedelta(minutes=5)
+            self.f.clock += timedelta(hours=1)
             add_observation(2)
         add_observation(1)
         with patch("direct_sync_worker.refresh_field_ble_checkpoints",
@@ -146,6 +146,29 @@ class ProbeAndSummaryTest(unittest.TestCase):
         self.assertTrue(all(call.args[0].get_method() == "GET" for call in opener.open.call_args_list))
         for secret in ("test-user", "test-password", "private-secret-body", "Authorization"):
             self.assertNotIn(secret, output.getvalue())
+
+    def test_session_probe_logs_in_over_https_and_never_uses_basic_header(self):
+        opener = Mock()
+        login = self.fake_response("", 303)
+        login.headers = {"Location": "/admin/sensors"}
+        opener.open.side_effect = [
+            self.fake_response('<input name="csrfToken" value="temporary-token">'),
+            login,
+            self.fake_response("센서 현황"),
+            self.fake_response('센서 현황 <h2 id="detail-title">sample</h2>'),
+        ]
+        output = io.StringIO()
+        samples = perf.probe("https://example.org", ("operator", "secret"), output, auth_mode="session",
+                             sensor="sensor 01", rounds=1, interval=15, timeout=10, opener=opener)
+        self.assertEqual(["ok", "ok"], [row["outcome"] for row in samples])
+        requests = [item.args[0] for item in opener.open.call_args_list]
+        self.assertEqual(["GET", "POST", "GET", "GET"], [request.get_method() for request in requests])
+        self.assertTrue(all(not request.has_header("Authorization") for request in requests))
+        self.assertNotIn("temporary-token", output.getvalue())
+        self.assertNotIn("secret", output.getvalue())
+        with self.assertRaisesRegex(ValueError, "requires HTTPS"):
+            perf.probe("http://127.0.0.1", ("operator", "secret"), io.StringIO(), auth_mode="session",
+                       sensor="sensor 01", rounds=1, interval=15, timeout=10, opener=opener)
 
     def test_invalid_auth_stops_and_timeout_is_recorded(self):
         opener = Mock()

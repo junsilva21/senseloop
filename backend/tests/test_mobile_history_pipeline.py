@@ -62,15 +62,16 @@ class MobileHistoryPipelineTest(unittest.TestCase):
         self.assertFalse(first.complete)
         self.assertEqual("HISTORY_CONNECTION_FAILED", first.results[0].error)
         self.assertIsNone(first.results[0].checked_at)
-        resumed = self.collect(now=NOW + timedelta(seconds=5))
+        self.assertFalse(self.collect(mobile=False, now=NOW + timedelta(minutes=59)).complete)
+        resumed = self.collect(now=NOW + timedelta(hours=1))
         self.assertTrue(resumed.complete)
         self.assertEqual(NOW - timedelta(minutes=5), resumed.results[0].last_mobile_at)
         self.assertEqual(
             [("direct", None), ("mobile", None), ("mobile", "mobile-cursor"), ("mobile", "mobile-cursor")],
             [(q["mode"][0], q.get("cursor", [None])[0]) for q in queries(open_url)],
         )
-        self.assertTrue(self.collect(mobile=False).complete)
-        self.assertEqual(resumed, self.collect(now=NOW + timedelta(minutes=1)))
+        self.assertTrue(self.collect(mobile=False, now=NOW + timedelta(hours=1)).complete)
+        self.assertEqual(resumed, self.collect(now=NOW + timedelta(minutes=61)))
         self.assertEqual(4, open_url.call_count)
         with closing(sqlite3.connect(self.path)) as db:
             snapshot = read_direct_snapshots(db, as_of=NOW, sensors=(SENSOR,))[SENSOR]

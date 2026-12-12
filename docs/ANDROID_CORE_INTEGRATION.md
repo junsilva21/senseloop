@@ -47,6 +47,7 @@ ACTIVE 중에는 광고마다 타격 연출(피해 없음)을 판정하고 관�
 | 리뷰 | 바뀐 동작 | 바뀐 곳 |
 |---|---|---|
 | HP 0 검증 전환 | Core가 HP 0을 확인 중이면(`HP_ZERO_VERIFYING`) 같은 세션의 `SessionPresentation`을 `HP_ZERO_VERIFYING`으로 한 번 보낸다. 그래서 채굴 화면에 머물지 않고 검증 화면이 열린다. 서버가 ACTIVE일 때만 이렇게 바꾸고, 서버가 접수·저장·보상 단계(RECEIVING·COMPLETION_PENDING 등)를 주면 서버 값을 그대로 쓴다. 정지·300초 초과로 활동이 끝나면 덧붙이지 않는다. **조건 성립 뒤는 아래 "채굴 규칙 v2"에서 `EVIDENCE_SUBMITTING`으로 나눴다** | `CoreSessionController.present()`·`tick()` |
+| 접수 후 저장 재시도 | `RECEIVING`에서 `receivedAt`만 있고 `storedAt`이 비어 있으면 단말에 동결된 원본 본문을 재시도한다. 앱 재실행 후에도 같은 근거를 사용한다. 저장 또는 최종 결과가 확인되면 재시도를 종료한다. | `CoreSessionController.restore()`·`sendSubmission()` |
 | 재실행 복원 ACTIVE | `SessionPresentation.liveFieldSession`을 더했다. 이 단말이 지금 그 세션의 BLE·GPS 입력을 받을 때만 true다. 재실행 복원 조회, 지원하지 않는 규칙 버전, 활동 종료 뒤에는 false다. false인데 서버가 GPS_PENDING·ACTIVE면 `MainActivity`가 GPS·채굴 화면 대신 검증 화면을 "진행 중이던 미션 상태 확인"으로 연다(`UiSessionPolicy.needsLookupScreen`) | `Sink.onSession(…, liveField)`, `UiIntegrationContract`, `UiSessionPolicy`, `MainActivity` |
 | 잔액 조회 실패 | `RewardSummary.balanceConfirmed`를 더했다. `GET /me/game` 실패·타임아웃이면 false로 보내고, 보상 화면은 "잔액 미확인"을 표시한다. 서버가 실제로 준 0은 (0, true)다 | `CoreUiAdapter.onReward`, `UiIntegrationContract`, `MainActivity.bindReward` |
 

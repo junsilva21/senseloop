@@ -36,10 +36,15 @@ public final class PendingStartRegistry {
      * @param coreRuleVersion    이 앱의 CoreRules 버전
      */
     public StartAttemptRequest prepare(String sensorId, String proposedRequestId, String coreRuleVersion) {
+        return prepare(sensorId, proposedRequestId, coreRuleVersion, null);
+    }
+
+    public StartAttemptRequest prepare(String sensorId, String proposedRequestId, String coreRuleVersion, String listId) {
         StartAttemptRequest pending = pending();
         if (pending != null) return pending;
-        StartAttemptRequest fresh = new StartAttemptRequest(sensorId, proposedRequestId, coreRuleVersion);
-        store.put(KEY, fresh.sensorId + "\n" + fresh.requestId + "\n" + fresh.coreRuleVersion);
+        StartAttemptRequest fresh = new StartAttemptRequest(sensorId, proposedRequestId, coreRuleVersion, listId);
+        String original = fresh.sensorId + "\n" + fresh.requestId + "\n" + fresh.coreRuleVersion;
+        store.put(KEY, listId == null ? original : original + "\n" + listId);
         return fresh;
     }
 
@@ -48,11 +53,11 @@ public final class PendingStartRegistry {
         String raw = store.get(KEY);
         if (raw == null) return null;
         String[] parts = raw.split("\n", -1);
-        if (parts.length != 3) {
+        if (parts.length != 3 && parts.length != 4) {
             store.remove(KEY); // 형식이 깨진 값은 복구에 쓸 수 없다
             return null;
         }
-        return new StartAttemptRequest(parts[0], parts[1], parts[2]);
+        return new StartAttemptRequest(parts[0], parts[1], parts[2], parts.length == 4 ? parts[3] : null);
     }
 
     /** 보낸 요청의 결과를 알린다. */

@@ -20,6 +20,7 @@ class MeasurementHistory:
     confirmed: tuple[tuple[datetime, datetime], ...]
     measurements: tuple[HistoryRow, ...]
     mode: str = "direct"
+    checked_at: datetime | None = None
 
     @property
     def missing_ranges(self) -> tuple[tuple[datetime, datetime], ...]:
@@ -51,6 +52,7 @@ def stored_field(payload: str) -> Field:
 
 def read_measurement_history(
     db: sqlite3.Connection, sensor: str, *, mode: str, as_of: datetime,
+    start: datetime | None = None, end: datetime | None = None,
 ) -> MeasurementHistory:
     require_policy(db)
     sensor = canonical_sensor(sensor)
@@ -59,8 +61,9 @@ def read_measurement_history(
     table = {"direct": "direct_history_windows", "mobile": "mobile_history_windows"}.get(mode)
     if table is None:
         raise ValueError("Invalid history mode.")
-    end = utc(as_of)
-    start = end - timedelta(days=1)
+    as_of = utc(as_of)
+    end = utc(end) if end is not None else as_of
+    start = utc(start) if start is not None else end - timedelta(days=1)
     if not all(has_table(db, table) for table in (
         table, "history_sync_pages", "direct_history_assessments",
     )):
@@ -73,7 +76,7 @@ def read_measurement_history(
            WHERE sensor=? AND mode=? AND evaluated_at<=?
              AND ((measured_at>=? AND measured_at<?)
                   OR (input_errors<>'[]' AND evaluated_at>=?))""",
-        (sensor, mode, end.isoformat(), start.isoformat(), end.isoformat(), start.isoformat()),
+        (sensor, mode, as_of.isoformat(), start.isoformat(), end.isoformat(), start.isoformat()),
     ):
         candidates[fingerprint] = HistoryRow(
             {}, sensor, mode,
@@ -83,6 +86,7 @@ def read_measurement_history(
         )
 
     covered = []
+    checked_times = []
     selected = {}
     for key, window_end, checked_at in db.execute(
         f"""SELECT window_key, end_at, checked_at FROM {table}
@@ -121,10 +125,11 @@ def read_measurement_history(
                 if in_window or time_error:
                     selected[fingerprint] = replace(item, raw=raw)
         if (
-            checked_at is not None and datetime.fromisoformat(checked_at) <= end
+            checked_at is not None and datetime.fromisoformat(checked_at) <= as_of
             and complete_pages and page_count > 0 and final_page == page_count
         ):
             covered.append((left, right))
+            checked_times.append(datetime.fromisoformat(checked_at))
 
     # Repeated raw records have a single fingerprint. Do not join or synthesize measurements.
     rows = tuple(sorted(
@@ -133,7 +138,7 @@ def read_measurement_history(
             item.evaluated_at,
         ),
     ))
-    return MeasurementHistory(start, end, merge_ranges(covered), rows, mode)
+    return MeasurementHistory(start, end, merge_ranges(covered), rows, mode, max(checked_times, default=None))
 
 
 def read_direct_measurement_history(

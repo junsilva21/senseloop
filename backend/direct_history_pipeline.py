@@ -9,14 +9,17 @@ from typing import Callable
 from urllib.error import HTTPError, URLError
 
 from analysis_policy import bind_policy, require_policy
+from analysis_requests import enqueue_analysis_recheck
 from direct_status import DirectReason, DirectStatus, evaluate_direct
 from history_database import HistoryDatabase, connect_history_database
 from history_client import HistoryClient, HistoryRetryLater
 from history_sync import sync_next_page
+from known_sensor_issues import apply_registered_zero_rules, read_registered_zero_rules
 from measurement_quality_store import (
     initialize_quality_path, prepare_quality_storage, store_completed_quality_window,
 )
 from sensor_analysis.history import assess_history, canonical_sensor, history_row_fingerprint
+from worker_lock import HistoryOwnerUnavailable, history_owner
 
 
 KST = timezone(timedelta(hours=9))
@@ -76,7 +79,7 @@ def prepare_storage(db):
     """)
 
 
-def first_assessment(db, row, window_key, page_number, row_index, evaluated_at):
+def first_assessment(db, row, window_key, page_number, row_index, evaluated_at, *, zero_rules=None):
     """Retain the decision made when identical raw data was first ingested."""
     fingerprint = history_row_fingerprint(row)
     saved = db.execute(
@@ -88,6 +91,8 @@ def first_assessment(db, row, window_key, page_number, row_index, evaluated_at):
         return saved
 
     checked = assess_history(row, evaluated_at)
+    if zero_rules:
+        checked = apply_registered_zero_rules(checked, zero_rules)
     measured_at = checked.measured_at.isoformat() if checked.measured_at is not None else None
     errors = json.dumps(checked.input_errors, ensure_ascii=False)
     db.execute(
@@ -213,6 +218,7 @@ def collect_direct_window(
     def store_assessments(db, page_number, rows):
         require_policy(db)
         evaluated_at = utc(clock())
+        zero_rules = read_registered_zero_rules(db, "direct", "mobile")
         (latest,) = db.execute(
             "SELECT last_direct_at FROM direct_history_windows WHERE window_key = ?",
             (window_key,),
@@ -221,6 +227,7 @@ def collect_direct_window(
         for row_index, row in enumerate(rows):
             row_sensor, mode, stamp, errors = first_assessment(
                 db, row, window_key, page_number, row_index, evaluated_at,
+                zero_rules=zero_rules,
             )
             if row_sensor != sensor_id or mode != "direct" or not stamp or json.loads(errors):
                 continue
@@ -286,6 +293,8 @@ def collect_direct_window(
             (checked_at.isoformat(), reason.value if reason is not None else None, window_key),
         )
         db.execute("DELETE FROM direct_history_failures WHERE window_key = ?", (window_key,))
+        enqueue_analysis_recheck(db, sensor_id=sensor_id, kind="DIRECT_HISTORY",
+                                 event_key=window_key, requested_at=checked_at)
     return result
 
 
@@ -304,13 +313,28 @@ def main() -> int:
     if not base_url or not api_key:
         parser.error("Set RESEARCH_BASE_URL and RESEARCH_API_KEY before collecting history.")
 
+    # Use the same persistent cooldown as the worker even for a single sensor.
+    from direct_history_batch import collect_direct_batch
+
     try:
-        result = collect_direct_window(
-            args.db, HistoryClient(base_url, api_key),
-            sensor=args.sensor, start=args.start, end=args.end,
-        )
-    except ValueError as exc:
+        path = args.db.resolve()
+        with history_owner(path):
+            batch = collect_direct_batch(
+                path, HistoryClient(base_url, api_key),
+                sensors=(args.sensor,), start=args.start, end=args.end,
+            )
+    except (ValueError, HistoryOwnerUnavailable) as exc:
         parser.error(str(exc))
+
+    if not batch.results:
+        print(json.dumps({
+            "sensorId": batch.deferred_sensors[0], "complete": False, "latestAvailable": False,
+            "reason": None, "recheckNeed": None, "lastDirectMeasuredAt": None,
+            "checkedAt": None, "ageSeconds": None, "error": "HISTORY_DEFERRED",
+            "retryAfterSeconds": max(0, (batch.retry_at - datetime.now(timezone.utc)).total_seconds()),
+        }))
+        return 1
+    result = batch.results[0]
 
     print(json.dumps({
         "sensorId": result.sensor,

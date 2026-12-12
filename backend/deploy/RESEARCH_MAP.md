@@ -2,7 +2,7 @@
 
 ## 범위 및 운영 경계
 
-- 연구실 API v4 API1의 `GET /sensor/api/map`은 JSON 배열이며 query/API 키가 없다.
+- 연구실 API v4 API1의 `GET /sensor/api/map/`은 JSON 배열이며 query/API 키가 없다.
   기존 `RESEARCH_BASE_URL`에 경로를 붙인다. 자동 리다이렉트와 요청 내부 재시도는 하지 않는다.
 - map은 **팀 전체 60초에 최대 한 번**이다. OCI에서 전용 워커 하나만 시작하며
   기존 Direct/Mobile history 워커와는 별개다. Android, 관리자 요청, 다른 서버/개발 PC에서는
@@ -25,7 +25,8 @@
 
 ## 캐시 데이터 및 내부 읽기 계약
 
-기존 SQLite에 `research_map_state`, `research_map_rows` 두 테이블을 생성한다.
+기존 SQLite에 `research_map_state`, `research_map_rows`, `sensor_coordinate_history`를
+저장한다. 성공 응답에서 설치 좌표나 좌표 상태가 바뀌면 새 버전을 기록한다.
 관측/미션/history 테이블은 수정하지 않는다. 항상 34개의 표준 센서 ID를 반환하고
 opensrc1~5를 각각 sensor 07/15/31/32/33으로 변환한다. 관리 대상 외 행은 제외한다.
 
@@ -43,13 +44,42 @@ HTTP를 호출하지 않는다. Backend/관리자 연동 시 같은 DB에서 이
 - `present_in_latest_success`: 그 행이 가장 최근 성공한 응답에 존재했는지 표시한다.
   이후 실패로 현재 확인할 수 없는지와는 별개다. 빠진 센서/경로 값은 삭제하지 않고
   이전 캐시로 남긴다. 빈 배열 역시 성공 응답이지만 센서 고장이나 유효 측정의 증거가 아니다.
-- `time`은 API v4의 KST 문자열을 UTC로 정규화한다. 시각 오류/미확정 좌표는 null과 경고로
+- `time`은 API v4 예시의 영문 시각(`Tue Nov 10 07:09:55 2026`)과 ISO 형식을 받는다.
+  시간대가 생략되면 KST로 해석하고 UTC로 저장한다. 시각 오류/미확정 좌표는 null과 경고로
   표현하고 원값을 보존한다. 동시 응답의 동일 표준 센서·경로에 서로 다른 행이 있으면
   전체 갱신을 보류한다(임의 선택 금지). map 원본 온도·가스 값은 history 전처리 결과가
   아니며 비교·온도 기준·오류 판정의 입력으로 사용하지 않는다.
 
-이번 변경은 map 수집 및 캐시 계약이다. 공개 미션 API/관리자 웹에 데이터를 적용하거나
-센서 좌표를 검증 완료로 간주하는 기능은 후속 Backend 연동에서 별도 합의한다.
+## 센서 설치 좌표 확인
+
+센서 공용 API v4 1번의 `latitude`, `longitude`는 설치 좌표다. 4번의 `lat`, `lon`은
+업로드한 휴대폰 위치이므로 사용하지 않는다. 좌표는 지도 수집 워커가 저장한 값만 읽는다.
+아래 명령은 기존 DB를 읽기 전용으로 열며 외부 요청이나 워커 시작 없이 동작한다.
+
+```bash
+cd /home/opc/senseloop/backend
+.venv/bin/python -m map_sync_worker --db /home/opc/senseloop-data/senseloop.sqlite3 --inspect-coordinates
+```
+
+`status`와 `lastSuccessAt`을 먼저 확인한다. 전체 조회가 실패하면 마지막 성공 응답을 보존한다.
+`counts`와 `sensors`에는 최근 성공 응답 기준으로 관리 대상 34대만 포함한다.
+
+| coordinateStatus | 의미 |
+|---|---|
+| AVAILABLE | 한 경로에서 유효한 좌표를 얻었거나 두 경로의 유효한 좌표가 일치함 |
+| MISSING | 성공 응답이 없거나 최근 성공 응답에서 해당 센서가 빠짐 |
+| INVALID | 위도·경도 쌍이 없거나 범위를 벗어나거나 두 값이 모두 0임 |
+| CONFLICT | Direct와 Mobile의 설치 좌표가 서로 다름 |
+
+이전 응답에만 있는 경로의 좌표는 보존하되 새 미션의 위치 선정에서 제외한다.
+온도 측정의 `fresh` 값과 좌표 유효성은 별도로 판단한다. 관리자 센서 상세에서 경로별
+원본 좌표와 캐시 출처를 확인할 수 있다.
+
+[등록 예시](../sensor_registry.map.example.json)는 좌표를 비워 두고 `useMapCoordinates`를 켜 둔다.
+부록 B의 sensor 07·15·31·32·33은 설치 장소명으로, 나머지는 센서 ID로 표시한다.
+장소명을 추가할 때는 운영용 사본에서 `locationName`만 편집한다. 예시 응답이나 지도 사진에서
+좌표를 추정하지 않는다. 접근 가능한 센서만 `accessAllowed`를 켠 뒤 API 서비스에
+`SENSELOOP_SENSOR_REGISTRY`로 사본 경로를 지정한다. 기존 세션은 시작 시점의 좌표를 유지한다.
 
 ## OCI 배포 (팀장/배포 담당자만 실행)
 
@@ -93,3 +123,11 @@ py -m unittest discover -s tests -v
 ```
 
 테스트는 모의 HTTP와 임시 DB만 사용하며 실제 연구실 API나 OCI의 DB를 변경하지 않는다.
+
+
+## 관리자 및 미션에서 캐시 사용
+
+관리자는 센서별 마지막 map 확인 시각과 Direct/Mobile 행의 현재·보존 여부를 센서 상세에서 확인한다.
+map에 포함된 좌표만으로 접근을 허용하지 않는다. 팀이 확인한 센서 위치 파일을 API 서비스에 설정하고,
+확인된 센서별로 map 좌표 사용을 지정한다. 조회 실패와 부분 응답은 history 분석 사유와 별도로 표시한다.
+배포 전 연구실에 map/history의 Retry-After 적용 범위를 확인한다.

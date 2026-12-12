@@ -39,6 +39,37 @@ class OciWorkerDeploymentTest(unittest.TestCase):
             *(["--include-mobile"] if include_mobile else []),
         ])
 
+    def test_external_analysis_does_not_run_a_second_checkpoint_writer(self):
+        self.path.touch()
+        with (patch("sys.argv", ["direct_sync_worker", "--db", str(self.path), "--once",
+                                 "--require-existing-db", "--external-analysis"]),
+              patch("direct_sync_worker.run_cycle", return_value=[]) as cycle,
+              patch("direct_sync_worker.refresh_field_ble_checkpoints") as ble,
+              patch("direct_sync_worker.checkpoint_sensor_states") as state,
+              patch("direct_sync_worker.publish_temperature_basis") as basis,
+              redirect_stderr(io.StringIO()) as captured):
+            self.assertEqual(0, main())
+        cycle.assert_called_once()
+        basis.assert_called_once()
+        ble.assert_not_called()
+        state.assert_not_called()
+        self.assertIn("external_analysis", captured.getvalue())
+
+    def test_systemd_delegation_keeps_the_existing_collection_options(self):
+        self.path.touch()
+        with (patch.dict("os.environ", {"SENSELOOP_EXTERNAL_ANALYSIS": "1"}),
+              self.cli(include_mobile=True),
+              patch("direct_sync_worker.run_sync_cycle", return_value=[]) as collect,
+              patch("direct_sync_worker.refresh_field_ble_checkpoints") as ble,
+              patch("direct_sync_worker.checkpoint_sensor_states") as state,
+              patch("direct_sync_worker.publish_temperature_basis") as temperature,
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(0, main())
+        collect.assert_called_once()
+        temperature.assert_called_once()
+        ble.assert_not_called()
+        state.assert_not_called()
+
     @patch("history_client.urlopen")
     def test_missing_database_prevents_collection_and_file_creation(self, request):
         with self.cli(), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
@@ -183,8 +214,9 @@ class OciWorkerDeploymentTest(unittest.TestCase):
             query = parse_qs(urlsplit(req.full_url).query)
             modes.add(query["mode"][0])
             if query["sensor"] == ["sensor 01"]:
-                # Also exercise both pipelines' failure-recording connections.
-                raise HTTPError(req.full_url, 403, "Forbidden", {}, None)
+                # A per-window failure exercises both pipelines. A shared 403
+                # would correctly stop the batch before Mobile could start.
+                raise HTTPError(req.full_url, 400, "Bad Request", {}, None)
             return io.BytesIO(b'{"rows":[],"next_cursor":null}')
 
         request.side_effect = fake_history
@@ -221,3 +253,59 @@ class OciWorkerDeploymentTest(unittest.TestCase):
         with closing(connect_history_database(self.path)) as db, db:
             db.execute("CREATE TABLE dev_test (value TEXT)")
         self.assertTrue(self.path.exists())
+
+    def manual_cli(self, module):
+        return patch("sys.argv", [
+            module, "--db", str(self.path), "--sensor", "sensor 01",
+            "--start", "2026-01-01T00:00:00+09:00", "--end", "2026-01-02T00:00:00+09:00",
+        ])
+
+    @patch("history_client.urlopen")
+    def test_sleeping_worker_blocks_all_history_clis_but_not_analysis_or_map(self, request):
+        from analysis_reevaluation import analysis_owner
+        from direct_history_batch import main as batch
+        from direct_history_pipeline import main as single
+        from map_sync_worker import map_owner
+        from worker_lock import history_owner
+
+        self.path.touch()
+        def during_sleep(_seconds):
+            with analysis_owner(self.path), map_owner(self.path):
+                for cli, entry in ((self.cli(include_mobile=True), main),
+                                   (self.manual_cli("direct_history_batch"), batch),
+                                   (self.manual_cli("direct_history_pipeline"), single)):
+                    with cli, redirect_stderr(io.StringIO()) as output, self.assertRaises(SystemExit) as exc:
+                        entry()
+                    self.assertEqual(2, exc.exception.code)
+                    self.assertIn("history worker", output.getvalue())
+                    self.assertNotIn("test-key", output.getvalue())
+            raise InterruptedError("simulated stop")
+
+        with (self.cli(once=False), patch("direct_sync_worker.run_cycle", return_value=[]) as cycle,
+              patch("direct_sync_worker.sleep", side_effect=during_sleep),
+              redirect_stderr(io.StringIO()), self.assertRaisesRegex(InterruptedError, "simulated stop")):
+            main()
+        cycle.assert_called_once()
+        request.assert_not_called()
+        with history_owner(self.path):
+            self.assertTrue(self.path.exists())
+
+    @patch("history_client.urlopen", side_effect=TimeoutError())
+    def test_single_sensor_timeout_blocks_manual_and_scheduled_retries(self, request):
+        from direct_history_pipeline import main as single
+        from direct_history_batch import main as batch
+
+        with self.manual_cli("direct_history_pipeline"), redirect_stdout(io.StringIO()):
+            self.assertEqual(1, single())
+        request.assert_called_once()
+        with self.manual_cli("direct_history_pipeline"), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(1, single())
+        deferred = json.loads(out.getvalue())
+        self.assertEqual("HISTORY_DEFERRED", deferred["error"])
+        self.assertGreater(deferred["retryAfterSeconds"], 3500)
+        with self.manual_cli("direct_history_batch"), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(1, batch())
+        self.assertEqual(["sensor 01"], json.loads(out.getvalue())["deferredSensors"])
+        with self.cli(include_mobile=True), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(1, main())
+        request.assert_called_once()

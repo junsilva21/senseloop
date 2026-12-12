@@ -4,10 +4,9 @@ The API/collector enqueue an event in the source transaction. One analysis
 worker refreshes BLE and evaluates using the existing shared analysis contract.
 No game, session, operation Gate or reward mutation belongs here.
 """
-import os
 import sqlite3
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,85 +17,26 @@ from field_ble_quality_store import (
     BleCheckpointIncompatible, is_checkpoint_storage_error, refresh_field_ble_checkpoints,
 )
 from history_database import ExistingHistoryDatabase, HistoryDatabaseUnavailable, connect_history_database
-from sensor_analysis.history import SENSORS, canonical_sensor
+from sensor_analysis.history import SENSORS
+from worker_lock import worker_owner
+from analysis_policy import SETTINGS
+from analysis_requests import (
+    AnalysisRequestConflict, enqueue_analysis_recheck, prepare_analysis_queue, stamp, utc,
+)
 
 UTC = timezone.utc
-DEFAULT_INTERVAL_SECONDS = 60
+DEFAULT_INTERVAL_SECONDS = SETTINGS.reevaluation_interval_seconds
 DEFAULT_RETRY_SECONDS = 60
 REQUEST_BATCH_LIMIT = 1000
-KINDS = frozenset({"OBSERVATION", "VERIFIED_NEGATIVE", "FINAL_COMPLETION",
-                   "DIRECT_HISTORY", "MOBILE_HISTORY"})
-BLE_KINDS = frozenset({"OBSERVATION", "VERIFIED_NEGATIVE"})
+BLE_KINDS = frozenset({"OBSERVATION", "VERIFIED_NEGATIVE", "NEGATIVE_RETRACTED"})
 
 
 class AnalysisOwnerUnavailable(RuntimeError):
     pass
 
 
-class AnalysisRequestConflict(ValueError):
-    pass
-
-
-def utc(value):
-    if value.utcoffset() is None:
-        raise ValueError("A timezone-aware timestamp is required.")
-    return value.astimezone(UTC)
-
-
-def stamp(value):
-    return utc(value).isoformat(timespec="microseconds")
-
-
 def now_utc():
     return datetime.now(UTC)
-
-
-def prepare_analysis_queue(db):
-    """No commits: safe to call inside the source transaction."""
-    db.execute("""CREATE TABLE IF NOT EXISTS analysis_recheck_requests (
-        kind TEXT NOT NULL, event_key TEXT NOT NULL, sensor_id TEXT NOT NULL,
-        requested_at TEXT NOT NULL, processed_at TEXT,
-        retry_at TEXT, last_error TEXT,
-        PRIMARY KEY(kind,event_key)
-    )""")
-    db.execute("""CREATE INDEX IF NOT EXISTS analysis_recheck_pending
-        ON analysis_recheck_requests(requested_at,kind,event_key)
-        WHERE processed_at IS NULL""")
-    db.execute("""CREATE TABLE IF NOT EXISTS analysis_recheck_control (
-        id INTEGER PRIMARY KEY CHECK(id=1), last_full_at TEXT
-    )""")
-    db.execute("""CREATE TABLE IF NOT EXISTS analysis_recheck_progress (
-        sensor_id TEXT PRIMARY KEY, evaluated_at TEXT NOT NULL,
-        analysis_rule_version TEXT NOT NULL,
-        ble_checkpoint_at TEXT, ble_checkpoint_error TEXT
-    )""")
-
-
-def enqueue_analysis_recheck(db: sqlite3.Connection, *, sensor_id: str, kind: str,
-                             event_key: str, requested_at: datetime) -> bool:
-    """Request evaluation as part of the transaction persisting verified source.
-
-    event_key is the stable server identity (e.g. session/event pair, session
-    ID for verification/completion, or the complete history window identity).
-    Identical replay is a no-op even after processing. Conflicting sensor
-    ownership is rejected. The caller commits/rolls back, never this function.
-    """
-    sensor = canonical_sensor(sensor_id)
-    if sensor is None or kind not in KINDS or not isinstance(event_key,str) or not event_key.strip() or len(event_key)>2048:
-        raise ValueError("Invalid analysis request identity.")
-    requested = stamp(requested_at)
-    if not db.in_transaction:
-        raise ValueError("Enqueue inside the transaction storing the source event.")
-    prepare_analysis_queue(db)
-    existing = db.execute("""SELECT sensor_id FROM analysis_recheck_requests
-                            WHERE kind=? AND event_key=?""",(kind,event_key)).fetchone()
-    if existing is not None:
-        if existing[0] != sensor:
-            raise AnalysisRequestConflict("Analysis event identity belongs to another sensor.")
-        return False
-    db.execute("""INSERT INTO analysis_recheck_requests(kind,event_key,sensor_id,requested_at)
-                  VALUES(?,?,?,?)""",(kind,event_key,sensor,requested))
-    return True
 
 
 @dataclass(frozen=True)
@@ -134,31 +74,8 @@ class CycleResult:
                 "stateCounts":dict(counts)}
 
 
-@contextmanager
 def analysis_owner(path: Path):
-    """Per-database process lock during a cycle, automatically released on crash."""
-    target=path.resolve()
-    # Different lock from the map worker; both have independent duties.
-    lock_path=target.with_name(target.name+".analysis-worker.lock")
-    try:
-        file=lock_path.open("a+b")
-    except OSError:
-        raise AnalysisOwnerUnavailable("Cannot open analysis worker lock.") from None
-    with file:
-        try:
-            if os.name=="nt":
-                import msvcrt
-                if file.seek(0,os.SEEK_END)==0:
-                    file.write(b"0")
-                    file.flush()
-                file.seek(0)
-                msvcrt.locking(file.fileno(),msvcrt.LK_NBLCK,1)
-            else:
-                import fcntl
-                fcntl.flock(file.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except OSError:
-            raise AnalysisOwnerUnavailable("Another analysis cycle owns the database lock.") from None
-        yield
+    return worker_owner(path, "analysis", AnalysisOwnerUnavailable)
 
 
 def plan_cycle(target, interval_seconds, clock):

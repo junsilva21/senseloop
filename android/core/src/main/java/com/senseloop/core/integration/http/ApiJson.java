@@ -1,6 +1,7 @@
 package com.senseloop.core.integration.http;
 
 import com.senseloop.core.integration.api.CancelRequest;
+import com.senseloop.core.integration.api.GameEconomyDto;
 import com.senseloop.core.integration.api.GameStateDto;
 import com.senseloop.core.integration.api.GpsAuthRequest;
 import com.senseloop.core.integration.api.MissionDto;
@@ -59,7 +60,8 @@ final class ApiJson {
     static String startAttemptBody(StartAttemptRequest r) {
         return "{\"sensorId\":" + quote(r.sensorId)
                 + ",\"requestId\":" + quote(r.requestId)
-                + ",\"coreRuleVersion\":" + quote(r.coreRuleVersion) + "}";
+                + ",\"coreRuleVersion\":" + quote(r.coreRuleVersion)
+                + (r.listId == null ? "" : ",\"listId\":" + quote(r.listId)) + "}";
     }
 
     static String gpsBody(GpsAuthRequest r) {
@@ -151,7 +153,9 @@ final class ApiJson {
     }
 
     static List<MissionDto> missions(String json) {
-        List<Object> items = list(rootObject(json), "items");
+        Map<String, Object> response = rootObject(json);
+        List<Object> items = list(response, "items");
+        String listId = string(response, "listId");
         if (items == null) throw new JsonFormatException("items가 없다");
         List<MissionDto> result = new ArrayList<>(items.size());
         for (Object item : items) {
@@ -164,9 +168,108 @@ final class ApiJson {
             result.add(new MissionDto(requireString(mission, "sensorId"),
                     requireString(mission, "locationName"), requireString(mission, "participationMode"),
                     string(mission, "unavailableReason"), intValue(mission, "recommendationScore"),
-                    eligible, cooldown));
+                    eligible, cooldown, listId));
         }
         return result;
+    }
+
+    static String economyRequest(String requestId, Integer expectedLevel) {
+        String body = "{\"requestId\":" + quote(requestId);
+        if (expectedLevel != null) body += ",\"expectedLevel\":" + expectedLevel;
+        return body + "}";
+    }
+
+    static List<GameEconomyDto.CollectionSlot> collection(String json) {
+        List<Object> entries = list(rootObject(json), "slots");
+        if (entries == null) throw new JsonFormatException("slots가 없다");
+        List<GameEconomyDto.CollectionSlot> slots = new ArrayList<>(entries.size());
+        for (Object entry : entries) {
+            Map<String, Object> slot = asObject(entry, "slots[]");
+            Boolean discovered = bool(slot, "discovered");
+            String visibility = requireString(slot, "visibility");
+            if (discovered == null || discovered != "REVEALED".equals(visibility)) {
+                throw new JsonFormatException("visibility와 discovered가 일치하지 않는다");
+            }
+            slots.add(new GameEconomyDto.CollectionSlot(requireString(slot, "slotId"),
+                    discovered ? requireString(slot, "speciesId") : null, visibility, discovered,
+                    requireValue(intValue(slot, "ownedCount"), "ownedCount"),
+                    discovered ? requireString(slot, "displayName") : null,
+                    discovered ? requireValue(longValue(slot, "productionRateUnitsPerMs"),
+                            "productionRateUnitsPerMs") : null,
+                    discovered ? requireString(slot, "grade") : null,
+                    discovered ? requireString(slot, "element") : null));
+        }
+        return slots;
+    }
+
+    static GameEconomyDto.Inventory inventory(String json) {
+        Map<String, Object> result = rootObject(json);
+        List<Object> entries = list(result, "items");
+        if (entries == null) throw new JsonFormatException("items가 없다");
+        List<GameEconomyDto.Monster> items = new ArrayList<>(entries.size());
+        for (Object entry : entries) {
+            Map<String, Object> item = asObject(entry, "items[]");
+            items.add(new GameEconomyDto.Monster(requireString(item, "instanceId"),
+                    requireString(item, "speciesId"), requireString(item, "grade"),
+                    requireString(item, "element"), requireString(item, "displayName"),
+                    requireValue(longValue(item, "productionRateUnitsPerMs"), "productionRateUnitsPerMs")));
+        }
+        return new GameEconomyDto.Inventory(items, requireValue(intValue(result, "reservedCount"),
+                "reservedCount"), requireValue(intValue(result, "capacity"), "capacity"));
+    }
+
+    static GameEconomyDto.Wallet wallet(String json) {
+        Map<String, Object> result = rootObject(json);
+        return new GameEconomyDto.Wallet(requireValue(longValue(result, "balanceUnits"), "balanceUnits"),
+                requireValue(longValue(result, "estimatedPendingUnits"), "estimatedPendingUnits"),
+                requireString(result, "lastSettledAt"));
+    }
+
+    static GameEconomyDto.Pickaxe pickaxe(String json) {
+        Map<String, Object> result = rootObject(json);
+        if (!result.containsKey("nextUpgradeCostUnits")) {
+            throw new JsonFormatException("nextUpgradeCostUnits가 없다");
+        }
+        return new GameEconomyDto.Pickaxe(requireValue(intValue(result, "level"), "level"),
+                requireValue(intValue(result, "miningDamageUnitsPerMs"), "miningDamageUnitsPerMs"),
+                longValue(result, "nextUpgradeCostUnits"));
+    }
+
+    static boolean releaseResult(String json, String instanceId) {
+        Map<String, Object> result = rootObject(json);
+        if (!instanceId.equals(requireString(result, "instanceId"))) {
+            throw new JsonFormatException("다른 몬스터의 방출 결과");
+        }
+        requireString(result, "releasedAt");
+        requireValue(intValue(result, "ownedCount"), "ownedCount");
+        requireValue(longValue(result, "balanceUnits"), "balanceUnits");
+        requireString(result, "lastSettledAt");
+        return true;
+    }
+
+    static boolean settlementResult(String json) {
+        Map<String, Object> result = rootObject(json);
+        requireValue(longValue(result, "creditedUnits"), "creditedUnits");
+        requireValue(longValue(result, "balanceUnits"), "balanceUnits");
+        requireString(result, "settledAt");
+        return true;
+    }
+
+    static boolean upgradeResult(String json, int expectedLevel) {
+        Map<String, Object> result = rootObject(json);
+        if (requireValue(intValue(result, "level"), "level") != expectedLevel) {
+            throw new JsonFormatException("강화 후 단계가 요청과 다르다");
+        }
+        requireValue(intValue(result, "miningDamageUnitsPerMs"), "miningDamageUnitsPerMs");
+        requireValue(longValue(result, "chargedUnits"), "chargedUnits");
+        requireValue(longValue(result, "balanceUnits"), "balanceUnits");
+        requireString(result, "lastSettledAt");
+        return true;
+    }
+
+    private static <T> T requireValue(T value, String name) {
+        if (value == null) throw new JsonFormatException(name + "가 없다");
+        return value;
     }
 
     /** 관측 A 응답 {"results":[{eventId,status,reasonCode,qualification}, ...]} */

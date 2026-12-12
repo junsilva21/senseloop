@@ -1,0 +1,8 @@
+[Unit]
+Description=SenseLoop game temperature basis review
+
+[Service]
+Type=oneshot
+User=opc
+WorkingDirectory=/home/opc/senseloop/backend
+ExecStart=/home/opc/senseloop/backend/.venv/bin/python -m temperature_review_worker --db /home/opc/senseloop-data/senseloop.sqlite3

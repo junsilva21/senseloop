@@ -15,10 +15,18 @@ import com.senseloop.core.integration.api.StartAttemptRequest;
 import com.senseloop.core.session.CoreRules;
 import com.senseloop.core.session.DeviceState;
 import com.senseloop.core.session.LocationSample;
+import com.senseloop.core.research.InMemoryResearchUploadStore;
+import com.senseloop.core.research.ResearchApi;
+import com.senseloop.core.research.ResearchResult;
+import com.senseloop.core.research.ResearchUpload;
+import com.senseloop.core.research.ResearchUploadQueue;
+import com.senseloop.core.research.ResearchUploader;
 import com.senseloop.core.session.queue.EventResult;
 import com.senseloop.core.session.queue.InMemoryObservationQueueStore;
 import com.senseloop.core.session.queue.ObservationQueue;
+import com.senseloop.core.session.queue.ObservationQueueStore;
 import com.senseloop.core.session.queue.QueuedObservation;
+import com.senseloop.core.session.store.CompletionEvidenceStore;
 import com.senseloop.core.session.store.InMemoryCompletionEvidenceStore;
 
 import org.junit.Before;
@@ -48,11 +56,13 @@ public class CoreSessionControllerTest {
         final Deque<ApiResult<SessionViewDto>> submit = new ArrayDeque<ApiResult<SessionViewDto>>();
         final Deque<ApiResult<SessionViewDto>> attempt = new ArrayDeque<ApiResult<SessionViewDto>>();
         final Deque<ApiResult<SessionViewDto>> cancel = new ArrayDeque<ApiResult<SessionViewDto>>();
+        final Deque<ApiResult<SessionViewDto>> terminate = new ArrayDeque<ApiResult<SessionViewDto>>();
         final List<StartAttemptRequest> startCalls = new ArrayList<StartAttemptRequest>();
         final List<GpsAuthRequest> gpsCalls = new ArrayList<GpsAuthRequest>();
         final List<String> submitCalls = new ArrayList<String>();
         final List<String> attemptCalls = new ArrayList<String>();
         final List<CancelRequest> cancelCalls = new ArrayList<CancelRequest>();
+        final List<String> terminateCalls = new ArrayList<String>();
         final List<String> observationCalls = new ArrayList<String>();
 
         static <T> ApiResult<T> next(Deque<ApiResult<T>> q) {
@@ -65,6 +75,7 @@ public class CoreSessionControllerTest {
         @Override public ApiResult<SessionViewDto> submitCompletion(String id, String json) { submitCalls.add(json); return next(submit); }
         @Override public ApiResult<SessionViewDto> getAttempt(String id) { attemptCalls.add(id); return next(attempt); }
         @Override public ApiResult<SessionViewDto> cancel(String id, CancelRequest r) { cancelCalls.add(r); return next(cancel); }
+        @Override public ApiResult<SessionViewDto> terminate(String id, String json) { terminateCalls.add(json); return next(terminate); }
 
         @Override public ApiResult<List<EventResult>> postObservations(String sessionId, String json) {
             observationCalls.add(json);
@@ -98,7 +109,7 @@ public class CoreSessionControllerTest {
     FieldSessionEngineTest.FakeClock clock;
     FakeServer server;
     InMemoryKeyValueStore kv;
-    InMemoryCompletionEvidenceStore evidence;
+    CompletionEvidenceStore evidence;
     ObservationQueue queue;
     final List<Recorded> sessions = new ArrayList<Recorded>();
     final List<String> startErrors = new ArrayList<String>();
@@ -108,13 +119,23 @@ public class CoreSessionControllerTest {
     CoreSessionController controller;
     ServerTimeTracker tracker;
 
+    /** 시험에 쓸 완료 근거 저장소. Android SQLite 구현을 같은 시험으로 확인할 때 하위 클래스가 바꾼다. */
+    protected CompletionEvidenceStore newEvidenceStore() {
+        return new InMemoryCompletionEvidenceStore();
+    }
+
+    /** 시험에 쓸 관측 큐 저장소. 바꾸는 이유는 newEvidenceStore와 같다. */
+    protected ObservationQueueStore newQueueStore() {
+        return new InMemoryObservationQueueStore();
+    }
+
     @Before
     public void setUp() {
         clock = new FieldSessionEngineTest.FakeClock();
         server = new FakeServer();
         kv = new InMemoryKeyValueStore();
-        evidence = new InMemoryCompletionEvidenceStore();
-        queue = new ObservationQueue(new InMemoryObservationQueueStore(), new ObservationQueue.Clock() {
+        evidence = newEvidenceStore();
+        queue = new ObservationQueue(newQueueStore(), new ObservationQueue.Clock() {
             @Override public long nowElapsedMs() { return clock.nanos / 1_000_000L; }
             @Override public Long nowTrustedEpochMs() { return 1_795_327_200_000L; }
         });
@@ -487,6 +508,7 @@ public class CoreSessionControllerTest {
         assertTrue(lastDisplay.activityEnded);
         assertEquals(1, fieldStops);
         assertTrue(server.submitCalls.isEmpty());
+        assertEquals("완료 근거 대신 종료 보고를 보낸다", 1, server.terminateCalls.size());
         assertEquals(Collections.singletonList("s1"), server.attemptCalls);
         assertNull(controller.getFieldSessionId());
         assertSame(Stage.ACTIVE, last().stage);
@@ -522,6 +544,186 @@ public class CoreSessionControllerTest {
                 new OriginalSessionRegistry(kv).list());
     }
 
+    // ---------------------------------------------------------------- Research 업로드
+
+    /** 현장 대상 측정이 Research 큐에 들어가고, tick에서 보내지고, 동결한 완료 근거 researchUploads[]에 들어간다. */
+    @Test
+    public void research_measurementIsQueuedSentAndFrozenIntoEvidence() {
+        final List<String> labRequests = new ArrayList<String>();
+        ResearchUploadQueue rq = new ResearchUploadQueue(new InMemoryResearchUploadStore(),
+                new ResearchUploadQueue.Clock() {
+                    @Override public long nowElapsedMs() { return clock.nanos / 1_000_000L; }
+                    @Override public Long nowTrustedEpochMs() { return 1_795_327_230_000L; }
+                });
+        ResearchUploader uploader = new ResearchUploader(rq, new ResearchApi() {
+            @Override public ResearchResult send(ResearchUpload e, String sender) {
+                labRequests.add(e.getMeasurementId() + " " + sender);
+                return ResearchResult.stored("42");
+            }
+        }, "sender-1", new java.util.concurrent.Executor() {
+            @Override public void execute(Runnable r) { r.run(); }
+        });
+        controller.setResearchUploader(uploader);
+        startAndActivate();
+        for (int t = 15; t <= 60; t += 15) {
+            clock.advanceMs(15_000);
+            controller.onLocation(fix(35));
+            if (t == 30) {
+                controller.onAdvertisement(ad());
+                controller.onAdvertisement(ad()); // 같은 측정의 반복 광고
+            }
+            controller.tick();
+        }
+        assertEquals("반복 광고는 한 번만 보낸다", 1, labRequests.size());
+        assertTrue(labRequests.get(0), labRequests.get(0).endsWith("@1795327229 sender-1"));
+        ResearchUpload stored = rq.all().get(0);
+        assertEquals(ResearchUpload.State.SUCCEEDED, stored.getState());
+        assertEquals("s1", stored.getSessionId());
+
+        server.submit.add(ApiResult.success(202, view("COMPLETION_PENDING")));
+        clock.advanceMs(15_000);
+        controller.tick();
+        clock.advanceMs(FieldSessionEngine.BLE_CALLBACK_SETTLE_MS);
+        controller.tick();
+        assertEquals(1, server.submitCalls.size());
+        String json = server.submitCalls.get(0);
+        assertTrue(json, json.contains("\"researchUploads\":[{\"clientUploadId\":\"" + stored.getClientUploadId() + "\""));
+        assertTrue(json, json.contains("\"status\":\"SUCCEEDED\""));
+        assertTrue(json, json.contains("\"recordId\":\"42\""));
+    }
+
+    @Test
+    public void researchOff_evidenceHasEmptyResearchUploads() {
+        startAndActivate();
+        for (int t = 15; t <= 60; t += 15) {
+            clock.advanceMs(15_000);
+            controller.onLocation(fix(35));
+            if (t == 30) controller.onAdvertisement(ad());
+            controller.tick();
+        }
+        server.submit.add(ApiResult.success(202, view("COMPLETION_PENDING")));
+        clock.advanceMs(15_000);
+        controller.tick();
+        clock.advanceMs(FieldSessionEngine.BLE_CALLBACK_SETTLE_MS);
+        controller.tick();
+        assertTrue(server.submitCalls.get(0), server.submitCalls.get(0).contains("\"researchUploads\":[]"));
+    }
+
+    // ---------------------------------------------------------------- 처리 중 자동 조회
+
+    SessionViewDto s9(String status) {
+        SessionViewDto v = view(status);
+        v.sessionId = "s9";
+        return v;
+    }
+
+    /** 재실행 복원으로 s9의 COMPLETION_PENDING을 받은 상태를 만든다. 조회 기록은 비운다. */
+    void restorePending() {
+        new OriginalSessionRegistry(kv).add("s9");
+        server.game.add(ApiResult.success(200, new GameStateDto()));
+        server.attempt.add(ApiResult.success(200, s9("COMPLETION_PENDING")));
+        controller.restore();
+        assertSame(Stage.COMPLETION_PENDING, last().stage);
+        server.attemptCalls.clear();
+    }
+
+    @Test
+    public void pendingCompletion_isRefreshedAutomaticallyUntilReward() {
+        restorePending();
+        clock.advanceMs(1_999);
+        controller.tick();
+        assertTrue("첫 조회는 2초 뒤", server.attemptCalls.isEmpty());
+
+        server.attempt.add(ApiResult.success(200, s9("REWARD_PENDING")));
+        clock.advanceMs(1);
+        controller.tick();
+        assertEquals(Collections.singletonList("s9"), server.attemptCalls);
+        assertSame(Stage.REWARD_PENDING, last().stage);
+
+        SessionViewDto done = s9("COMPLETED");
+        done.reward = new RewardDto();
+        server.attempt.add(ApiResult.success(200, done));
+        GameStateDto g = new GameStateDto();
+        g.balanceUnits = 7_000_000L;
+        server.game.add(ApiResult.success(200, g));
+        clock.advanceMs(2_000); // 단계가 바뀌었으므로 다시 2초 간격
+        controller.tick();
+        assertEquals(2, server.attemptCalls.size());
+        assertSame(Stage.COMPLETED, last().stage);
+        assertEquals("버튼을 누르지 않아도 보상이 화면에 간다", Collections.singletonList(7_000_000L), rewards);
+
+        clock.advanceMs(600_000);
+        controller.tick();
+        assertEquals("최종 상태 뒤에는 더 묻지 않는다", 2, server.attemptCalls.size());
+    }
+
+    @Test
+    public void pendingRefresh_backsOffWhileTheSameStageContinues() {
+        restorePending();
+        long[] expected = {2_000L, 3_000L, 5_000L, 10_000L, 30_000L, 60_000L, 60_000L};
+        for (int i = 0; i < expected.length; i++) {
+            server.attempt.add(ApiResult.success(200, s9("COMPLETION_PENDING")));
+            clock.advanceMs(expected[i] - 1);
+            controller.tick();
+            assertEquals("조회 " + (i + 1) + "은 " + expected[i] + "ms 전에 하지 않는다", i, server.attemptCalls.size());
+            clock.advanceMs(1);
+            controller.tick();
+            assertEquals("조회 " + (i + 1) + "은 " + expected[i] + "ms에 한다", i + 1, server.attemptCalls.size());
+        }
+    }
+
+    @Test
+    public void pendingRefresh_keepsAskingAfterTransportFailure() {
+        restorePending();
+        clock.advanceMs(2_000);
+        controller.tick(); // 응답 없음(가짜 서버 큐가 비어 있으면 통신 실패)
+        assertEquals(1, server.attemptCalls.size());
+        assertSame("실패해도 화면 단계는 그대로", Stage.COMPLETION_PENDING, last().stage);
+
+        SessionViewDto failed = s9("FAILED");
+        failed.reasonCode = "OBSERVATION_EVIDENCE_INCOMPLETE";
+        server.attempt.add(ApiResult.success(200, failed));
+        clock.advanceMs(2_999);
+        controller.tick();
+        assertEquals("실패 뒤에도 다음 간격(3초)을 지킨다", 1, server.attemptCalls.size());
+        clock.advanceMs(1);
+        controller.tick();
+        assertEquals(2, server.attemptCalls.size());
+        assertSame(Stage.FAILED, last().stage);
+        clock.advanceMs(600_000);
+        controller.tick();
+        assertEquals(2, server.attemptCalls.size());
+    }
+
+    @Test
+    public void activeOrGraceSessions_areNotPolled() {
+        new OriginalSessionRegistry(kv).add("s9");
+        server.game.add(ApiResult.success(200, new GameStateDto()));
+        server.attempt.add(ApiResult.success(200, s9("SUBMISSION_GRACE")));
+        controller.restore();
+        server.attemptCalls.clear();
+        clock.advanceMs(600_000);
+        controller.tick();
+        assertTrue("제출 유예는 단말이 할 일이 있는 단계라 자동 조회하지 않는다", server.attemptCalls.isEmpty());
+    }
+
+    @Test
+    public void pendingRefresh_waitsWhileSubmissionResultIsUnknown() {
+        new OriginalSessionRegistry(kv).add("s9");
+        evidence.saveSealed("s9", "{\"sealed\":true}");
+        evidence.saveFrozen("s9", "{\"frozen\":true}", 59_000L);
+        restorePending();
+        // 사용자가 기존 근거 제출을 눌렀는데 결과를 모른다(503). 이 동안은 제출 재시도가 상태를 가져온다
+        SessionViewDto grace = s9("SUBMISSION_GRACE");
+        server.attempt.add(ApiResult.success(200, grace));
+        server.submit.add(ApiResult.<SessionViewDto>httpError(503, "SUBMISSION_UNCONFIRMED", null));
+        controller.submitOriginal("s9");
+        int afterSubmit = server.attemptCalls.size();
+        clock.advanceMs(4_999); // 제출 재시도(5초) 전, 처리 중 조회 간격(2초)은 지났다
+        controller.tick();
+        assertEquals("제출 결과를 모르는 동안에는 처리 중 조회를 하지 않는다", afterSubmit, server.attemptCalls.size());
+    }
+
     @Test
     public void restore_waitsForCommittedRewardWithoutResubmitting() {
         new OriginalSessionRegistry(kv).add("s9");
@@ -555,6 +757,43 @@ public class CoreSessionControllerTest {
         assertEquals(Collections.singletonList(5_000_000L), rewards);
         assertTrue(server.submitCalls.isEmpty());
         assertEquals(0, fieldStarts);
+    }
+
+    @Test
+    public void restore_retriesOriginalBodyWhenServerOnlySavedReceipt() {
+        String body = "{\"frozen\":true}";
+        new OriginalSessionRegistry(kv).add("s9");
+        evidence.saveSealed("s9", "{\"sealed\":true}");
+        evidence.saveFrozen("s9", body, 59_000L);
+        server.game.add(ApiResult.success(200, new GameStateDto()));
+
+        SessionViewDto receiving = view("SUBMISSION_GRACE");
+        receiving.sessionId = "s9";
+        receiving.processingPhase = "RECEIVING";
+        receiving.receivedAt = "2026-11-22T06:01:04Z";
+        server.attempt.add(ApiResult.success(200, receiving));
+        server.submit.add(ApiResult.httpError(503, "SUBMISSION_UNCONFIRMED", null));
+        server.attempt.add(ApiResult.success(200, receiving));
+
+        CoreSessionController restarted = newController();
+        restarted.restore();
+        assertEquals(Collections.singletonList(body), server.submitCalls);
+        assertSame(Stage.RECEIVING, last().stage);
+        assertSame(Storage.UNKNOWN, last().storage);
+        assertEquals(0, fieldStarts);
+
+        SessionViewDto stored = view("COMPLETION_PENDING");
+        stored.sessionId = "s9";
+        stored.receivedAt = receiving.receivedAt;
+        stored.storedAt = "2026-11-22T06:01:09Z";
+        server.submit.add(ApiResult.success(202, stored));
+        clock.advanceMs(5_000);
+        restarted.tick();
+        assertEquals(java.util.Arrays.asList(body, body), server.submitCalls);
+        assertSame(Storage.CONFIRMED_STORED, last().storage);
+        clock.advanceMs(60_000);
+        restarted.tick();
+        assertEquals(2, server.submitCalls.size());
     }
 
     @Test
@@ -639,6 +878,7 @@ public class CoreSessionControllerTest {
                 sessions.get(sessions.size() - 2).stage);
         assertSame("서버의 접수·저장 상태가 오면 그 값을 쓴다", Stage.COMPLETION_PENDING, last().stage);
         assertSame(Storage.CONFIRMED_STORED, last().storage);
+        assertTrue("완료 근거를 제출하면 종료 보고는 보내지 않는다", server.terminateCalls.isEmpty());
     }
 
     @Test
@@ -675,5 +915,112 @@ public class CoreSessionControllerTest {
         server.attempt.add(ApiResult.success(200, view("ACTIVE")));
         restarted.refresh("s1");
         assertFalse("다시 조회해도 현장 엔진 없음", last().live);
+    }
+
+    // ---------------------------------------------------------------- 비정상 종료 보고 (/terminations)
+
+    static SessionViewDto failed(String reason) {
+        SessionViewDto v = view("FAILED");
+        v.reasonCode = reason;
+        return v;
+    }
+
+    @Test
+    public void bluetoothOff_reportsTerminationAtStopOffset() {
+        startAndActivate();
+        clock.advanceMs(10_000);
+        controller.onDeviceState(new DeviceState(true, true, false, true, true, true)); // Bluetooth 꺼짐
+        server.terminate.add(ApiResult.success(200, failed("BLUETOOTH_OFF")));
+        controller.tick();
+
+        assertEquals(1, server.terminateCalls.size());
+        String json = server.terminateCalls.get(0);
+        assertTrue(json, json.startsWith("{\"requestId\":\"u"));
+        assertTrue(json, json.contains("\"reasonCode\":\"BLUETOOTH_OFF\""));
+        assertTrue(json, json.contains("\"occurredAt\":\"2026-11-22T06:00:10Z\""));
+        assertTrue(json, json.contains("\"phase\":\"ACTIVE\""));
+        assertTrue(json, json.contains("\"phaseAnchorAt\":\"2026-11-22T06:00:00Z\""));
+        assertTrue(json, json.contains("\"offsetMs\":10000,\"deviceEvent\":{\"offsetMs\":10000,"
+                + "\"observedAt\":\"2026-11-22T06:00:10Z\""));
+        assertTrue("서버는 사유와 같은 기기 신호를 대조한다", json.contains("\"bluetoothEnabled\":false"));
+        assertTrue("원 표본 시각이 없는 표본은 보내지 않는다", json.endsWith("\"gpsFix\":null}"));
+
+        assertSame("서버가 닫은 결과를 바로 보여 준다", Stage.FAILED, last().stage);
+        assertTrue("성공하면 따로 조회하지 않는다", server.attemptCalls.isEmpty());
+        assertTrue(server.submitCalls.isEmpty());
+        assertEquals(1, fieldStops);
+        assertNull(controller.getFieldSessionId());
+    }
+
+    @Test
+    public void terminationOutcomeUnknown_resendsSameBodyUntilAnswered() {
+        startAndActivate();
+        clock.advanceMs(10_000);
+        controller.onDeviceState(new DeviceState(true, true, true, true, true, false)); // 스캔 중단
+        server.attempt.add(ApiResult.success(200, view("ACTIVE")));
+        controller.tick(); // 응답 없음(가짜 서버 기본값: 통신 실패)
+        assertEquals(1, server.terminateCalls.size());
+        assertEquals("결과를 모르면 서버 상태를 조회해 보여 준다", 1, server.attemptCalls.size());
+
+        clock.advanceMs(CoreSessionController.RETRY_DELAYS_MS[0] - 1);
+        controller.tick();
+        assertEquals("재시도 간격 전에는 보내지 않는다", 1, server.terminateCalls.size());
+
+        server.terminate.add(ApiResult.success(200, failed("SCAN_INTERRUPTED")));
+        clock.advanceMs(1);
+        controller.tick();
+        assertEquals(2, server.terminateCalls.size());
+        assertEquals("같은 requestId·같은 본문", server.terminateCalls.get(0), server.terminateCalls.get(1));
+        assertSame(Stage.FAILED, last().stage);
+
+        clock.advanceMs(600_000);
+        controller.tick();
+        assertEquals("확정된 뒤에는 다시 보내지 않는다", 2, server.terminateCalls.size());
+    }
+
+    @Test
+    public void terminationRejected_isNotResent() {
+        startAndActivate();
+        clock.advanceMs(10_000);
+        controller.onDeviceState(new DeviceState(false, true, true, true, true, true)); // 전경 이탈
+        server.terminate.add(ApiResult.<SessionViewDto>httpError(422, "TERMINATION_EVIDENCE_INVALID", null));
+        server.attempt.add(ApiResult.success(200, view("ACTIVE")));
+        controller.tick();
+        assertTrue(server.terminateCalls.get(0).contains("\"reasonCode\":\"FOREGROUND_EXIT\""));
+        assertEquals("거절되면 서버 상태를 조회한다", Collections.singletonList("s1"), server.attemptCalls);
+
+        clock.advanceMs(600_000);
+        controller.tick();
+        assertEquals("거절된 본문은 다시 보내지 않는다", 1, server.terminateCalls.size());
+        assertFalse("활동이 끝났으므로 채굴 화면을 열지 않는다", last().live);
+    }
+
+    @Test
+    public void outOfRange_reportsExitFix() {
+        startAndActivate();
+        clock.advanceMs(5_000);
+        // 1초 전에 찍힌 정확한 표본(10m)인데 거리가 52m: 실제 이탈(테스트 거리 계산은 위도 차이를 미터로 쓴다)
+        controller.onLocation(new LocationSample(FieldSessionEngineTest.LAT + 52, FieldSessionEngineTest.LON, 10,
+                clock.nanos - 1_000_000_000L, 1_795_327_204_000L));
+        server.terminate.add(ApiResult.success(200, failed("OUT_OF_RANGE")));
+        controller.tick();
+
+        String json = server.terminateCalls.get(0);
+        assertTrue(json, json.contains("\"reasonCode\":\"OUT_OF_RANGE\""));
+        assertTrue(json, json.contains("\"offsetMs\":5000,"));
+        assertTrue("이탈을 판정한 표본을 같은 오프셋으로 보낸다",
+                json.contains("\"gpsFix\":{\"fixId\":\"f1\",\"sampledOffsetMs\":5000,\"distanceMeters\":52,"
+                        + "\"accuracyMeters\":10,\"fixAgeMs\":1000,\"sampledAt\":\"2026-11-22T06:00:04Z\"}"));
+        assertSame(Stage.FAILED, last().stage);
+    }
+
+    @Test
+    public void deviceOffDuringGpsPending_doesNotReportTermination() {
+        server.start.add(ApiResult.success(201, FieldSessionEngineTest.startView(CoreRules.DEFAULT_VERSION)));
+        controller.startMission("sensor 01", "ui-1");
+        clock.advanceMs(5_000);
+        controller.onDeviceState(new DeviceState(true, true, false, true, true, true));
+        controller.tick();
+        assertTrue("GPS 대기 중 정지는 Core가 판단하지 않는다(서버 180초 기한)", server.terminateCalls.isEmpty());
     }
 }

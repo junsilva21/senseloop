@@ -15,7 +15,7 @@ Direct/Mobile 설정은 그대로 유지한다. 성능 측정 때문에 두 번�
 |---|---|
 | runId, cycle | 한 실행 프로세스와 주기 순서 (재시작하면 runId 변경) |
 | startedAt, finishedAt | UTC 서버 벽시계 시각; 다른 서버 로그와 비교 |
-| elapsedMs | BLE 갱신 + Research 수집 + 기존 결과 출력에 소요된 monotonic 시간 |
+| elapsedMs | BLE 갱신·Research 수집·분석 이력과 온도 기준 갱신·결과 출력에 소요된 monotonic 시간 |
 | intervalSeconds, cycleStartIntervalMs, overrunMs | 설정 목표 주기, 동일 실행 내 실제 주기 시작 간격, 목표 초과 소요 시간 |
 | ble.elapsedMs, ble.status | 체크포인트 갱신 시도 소요 시간 및 결과 (실패/동시 갱신 건너뜀도 구분) |
 | cutoffAt, publicationAt | 분석 기준 시각 및 DB 커밋 성공 직후 서버 시각 |
@@ -71,7 +71,11 @@ python -m benchmarks.operational_performance summarize \
   --worker-log "$WORKER_LOG" --admin-log "$ADMIN_LOG" > "$SUMMARY"
 ```
 
-- 기존 운영 계정의 인증을 사용한 두 GET만 호출한다. 관리자 응답 본문은 파일에
+관리자 세션 로그인을 적용한 배포에서는 `--base-url`에 인증서를 검증할 수 있는 운영
+HTTPS 주소를 지정하고 `--auth session`을 추가한다. 실행 시작 때 로그인 폼으로 세션을
+발급받고, 이후 측정 구간에서는 그 세션으로 기존 두 GET을 호출한다.
+
+- 관리자 응답 본문과 로그인 쿠키는 파일에
   저장하지 않으며, 측정 상태/소요 시간/대상 센서만 기록한다. 인증 실패 또는
   리다이렉트 시 반복 조회를 종료한다. 파일명 충돌 시 덮어쓰지 않는다.
 - 스크립트는 1~240회, 10초 이상의 요청 쌍 간격, 1~30초의 네트워크 타임아웃을

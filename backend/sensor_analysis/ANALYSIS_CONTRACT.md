@@ -9,9 +9,9 @@
 history 수집 결과는 변경하지 않는다.
 
 별도 HTTP endpoint, 게임 점수 계산, 추첨, 보상, 세션 변경, DB 쓰기 및 외부
-Research API 호출을 추가하지 않았다. Backend가 기존 미션 경로를 연동하는
-후속 PR에서 이 함수를 호출한다. 플레이어에게 아래 내부 dict 전체를 직접
-반환하지 않는다.
+Research API 호출은 이 함수의 책임에 포함되지 않는다. 게임 미션과 관리자 조회는
+`read_analysis_inputs`와 `evaluate_sensor`를 공유하며, 운영 상태와 접근 허용 여부는
+별도 Backend 정책으로 적용한다. 플레이어 응답에는 내부 스냅샷 전체를 반환하지 않는다.
 
 예시(Backend에서 실제 사용하는 기존 DB 연결, 사용자 인증/권한 처리 이후):
 

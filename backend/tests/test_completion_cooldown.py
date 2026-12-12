@@ -1,7 +1,6 @@
 """완료 쿨타임: 같은 사용자·센서는 최종 완료 시각부터 30분 동안 다시 시작할 수 없다."""
 import sqlite3
 import unittest
-from contextlib import closing
 
 import main
 
@@ -41,6 +40,30 @@ class CompletionCooldownTest(unittest.TestCase):
     def test_remaining_time_reported_right_after_completion(self):
         item = self.availability(0)
         self.assertEqual(item.cooldownRemainingMs, 30 * 60 * 1000)
+
+    def test_remaining_is_exact_at_interior_milliseconds(self):
+        cutoff_in_ms = 30 * 60 * 1000
+        self.assertEqual(2007, self.availability(cutoff_in_ms - 2007).cooldownRemainingMs)
+
+    def test_preserve_preexisting_six_hour_deadline(self):
+        legacy_ms = 6 * 60 * 60 * 1000
+        self.db.execute("UPDATE mission_monsters SET cooldown_until=? WHERE session_id='s1'",
+                        (main.add_ms(COMPLETED, legacy_ms),))
+        after_half_hour = self.availability(30 * 60 * 1000)
+        self.assertFalse(after_half_hour.eligible)
+        self.assertEqual(legacy_ms - 30 * 60 * 1000, after_half_hour.cooldownRemainingMs)
+        self.assertTrue(self.availability(legacy_ms).eligible)
+
+    def test_gps_timeout_still_has_a_five_minute_limit(self):
+        self.db.execute("DELETE FROM mission_monsters")
+        self.db.execute(
+            """INSERT INTO attempts
+               (session_id,user_id,sensor_id,request_id,core_version,status,reason,started_at,gps_deadline,snapshot)
+               VALUES ('gps-session','u1','sensor 07','request','core','FAILED','GPS_EXPIRED',?,?,'{}')""",
+            (main.add_ms(COMPLETED, -180_000), COMPLETED),
+        )
+        self.assertEqual(1, self.availability(299_999).cooldownRemainingMs)
+        self.assertTrue(self.availability(300_000).eligible)
 
     def test_other_user_and_other_sensor_are_not_blocked(self):
         self.assertTrue(self.availability(0, user="u2").eligible)

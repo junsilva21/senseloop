@@ -9,10 +9,18 @@ public final class MissionDto {
     public final Integer recommendationScore;
     public final boolean eligible;
     public final long cooldownRemainingMs;
+    public final String listId;
 
     public MissionDto(String sensorId, String locationName, String participationMode,
                       String unavailableReason, Integer recommendationScore, boolean eligible,
                       long cooldownRemainingMs) {
+        this(sensorId, locationName, participationMode, unavailableReason, recommendationScore,
+                eligible, cooldownRemainingMs, null);
+    }
+
+    public MissionDto(String sensorId, String locationName, String participationMode,
+                      String unavailableReason, Integer recommendationScore, boolean eligible,
+                      long cooldownRemainingMs, String listId) {
         this.sensorId = sensorId;
         this.locationName = locationName;
         this.participationMode = participationMode;
@@ -20,5 +28,6 @@ public final class MissionDto {
         this.recommendationScore = recommendationScore;
         this.eligible = eligible;
         this.cooldownRemainingMs = cooldownRemainingMs;
+        this.listId = listId;
     }
 }

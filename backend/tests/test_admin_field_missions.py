@@ -72,7 +72,7 @@ class AdminFieldMissionsTest(unittest.TestCase):
             result.update(verifiedAt=stamp(60.300003),completedAt=stamp(60.400004),
                           reward={"monster":{"grade":"NORMAL","element":"EARTH","instanceId":"PRIVATE_INSTANCE"},
                                   "grants":[{"type":"COLLECTION_SUCCESS","amountUnits":5000000}],
-                                  "cooldownUntil":stamp(21660)})
+                                  "cooldownUntil":stamp(60.400004 + 30 * 60)})
         return result
 
     def details(self, sensor=SENSOR):

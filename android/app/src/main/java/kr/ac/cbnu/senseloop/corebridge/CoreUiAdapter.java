@@ -14,6 +14,7 @@ import com.senseloop.core.integration.SessionStageMapper;
 import com.senseloop.core.integration.api.CoreServerApi;
 import com.senseloop.core.integration.api.RewardDto;
 import com.senseloop.core.integration.api.SessionViewDto;
+import com.senseloop.core.research.ResearchUploader;
 import com.senseloop.core.session.CoreRules;
 import com.senseloop.core.session.DeviceState;
 import com.senseloop.core.session.DistanceCalculator;
@@ -81,7 +82,7 @@ public final class CoreUiAdapter implements UiIntegrationContract, CoreSessionCo
      */
     CoreUiAdapter(MainActivity activity, CoreServerApi api, UiIntegrationContract backendDelegate,
                   ObservationQueue queue, CompletionEvidenceStore evidence, KeyValueStore keyValues,
-                  MonotonicClock clock, ServerTimeTracker serverTime) {
+                  MonotonicClock clock, ServerTimeTracker serverTime, ResearchUploader research) {
         this.activity = activity;
         this.backendDelegate = backendDelegate;
         this.thread = new HandlerThread("senseloop-core");
@@ -108,6 +109,7 @@ public final class CoreUiAdapter implements UiIntegrationContract, CoreSessionCo
             @Override public String newUuid() { return UUID.randomUUID().toString(); }
         }, clock, CoreRules.defaults(), DistanceCalculator.HAVERSINE, queue, evidence, keyValues, serverTime,
                 observationSender);
+        controller.setResearchUploader(research); // null이면 Research 업로드 꺼짐
     }
 
     void start() {
@@ -145,7 +147,7 @@ public final class CoreUiAdapter implements UiIntegrationContract, CoreSessionCo
                 if (!readyToStart()) return;
                 final String requestId = request.requestId == null ? UUID.randomUUID().toString() : request.requestId;
                 post(new Runnable() {
-                    @Override public void run() { controller.startMission(request.identifier, requestId); }
+                    @Override public void run() { controller.startMission(request.identifier, requestId, request.listId); }
                 });
                 return;
             case REQUEST_GPS_AUTH:

@@ -15,10 +15,12 @@ from analysis_snapshot import (
 from direct_history_pipeline import saved_result, utc
 from sensor_read_model import ANALYSIS_RULE_VERSION, has_table, managed_sensors
 from field_ble_quality_store import observation_rows
+from known_sensor_issues import active_issue_scopes
 from measurement_quality_store import _evidence_list
 from sensor_analysis.history import SENSORS, RULE_VERSION as INPUT_VERSION
 from sensor_analysis.ble_quality import BLE_INPUT_RULE_VERSION
 from sensor_analysis.ble_timestamp import BLE_STALE_AFTER
+from sensor_analysis.negative_evidence import match_legacy_negative_sources, read_negative_retractions
 from sensor_analysis.quality import ERROR_WINDOW, REQUIRED_SAMPLES, QualityScope
 
 class ReasonHistorySnapshotChanged(RuntimeError):
@@ -30,6 +32,7 @@ _CONFIGURED_LAG = object()
 DIRECT_CODES = {"DIRECT_DELAYED", "DIRECT_STALE"}
 NEGATIVE_CODES = {"BLE_NO_OBSERVATION_SINGLE", "BLE_NO_OBSERVATION_REPEATED"}
 QUALITY_CODES = {"MEASUREMENT_ERROR", "PERSISTENT_MEASUREMENT_ERROR", "TIMESTAMP_ERROR"}
+LEGACY_SOURCE_UNIDENTIFIED = "LEGACY_NEGATIVE_SOURCE_UNIDENTIFIED"
 
 
 def _json(value):
@@ -77,8 +80,7 @@ def _prepare(db):
 
 
 def _config(max_sync_lag):
-    # Snapshot the same immutable settings as the shared classifier. Never
-    # record a second editable set of thresholds or reinterpret older episodes.
+    # Record the applied constants, not an editable second set of parameters.
     return {"analysis_rule_version": ANALYSIS_RULE_VERSION,
             "input_rule_version": INPUT_VERSION, "ble_input_rule_version": BLE_INPUT_RULE_VERSION,
             "direct_max_sync_lag_seconds": max_sync_lag.total_seconds() if max_sync_lag else None,
@@ -179,18 +181,17 @@ def _reason_inputs(sensor, row, direct_proof, field_proof, quality, field, confi
         payload = {**reason, "config_version": version, "config": config}
         if code in DIRECT_CODES:
             payload["evidence"] = {**direct_proof,
-                                   "threshold_seconds": config["direct_stale_seconds"]
-                                   if code == "DIRECT_STALE" else config["direct_delayed_seconds"]}
+                                   "threshold_seconds": config[code.lower() + "_seconds"]}
             payload["confirmed_at"] = direct_proof["checked_at"]
         elif code in NEGATIVE_CODES:
             payload["evidence"] = {key: field_proof[key] for key in (
                 "observed_at", "negative_count", "last_negative_performed_at", "last_negative_confirmed_at")}
-            payload["evidence"]["threshold"] = {"window_seconds": config["negative_window_seconds"],
-                                                "events": config["negative_required_events"],
-                                                "same_user_interval_seconds": config["negative_independent_seconds"]}
-            # The shared reader currently exports a summary, not the individual
-            # admitted sessions. Do not infer session IDs from unrelated missions.
-            payload["evidence"]["source_refs"] = "SUMMARY_ONLY"
+            payload["evidence"]["threshold"] = {
+                "window_seconds": config["negative_window_seconds"],
+                "events": config["negative_required_events"],
+                "same_user_interval_seconds": config["negative_independent_seconds"],
+            }
+            payload["evidence"].update(field.negative_proof or {"source_refs": "SUMMARY_ONLY"})
             payload["confirmed_at"] = field_proof["last_negative_confirmed_at"]
         elif code == "BLE_DATA_STALE":
             payload["evidence"] = {**field_proof["measurement"], "threshold_seconds": BLE_STALE_AFTER.total_seconds()}
@@ -279,14 +280,6 @@ def _recovery(old, reasons, direct, field, quality, sensor, ble_ok, refs):
             return {"cause": "NEW_VALID_DIRECT", "evidence": direct}
         return None
     if code in NEGATIVE_CODES:
-        # Recovery is independent of today's negative reason code. A trusted
-        # positive observation can close the old episode even if a later
-        # negative has already opened a new SINGLE or REPEATED reason.
-        if (prior["last_negative_performed_at"] is not None
-                and _later(field["observed_at"], prior["last_negative_performed_at"])
-                and _later(field["observed_at"], prior["observed_at"])):
-            return {"cause": "NEW_QUALIFIED_OBSERVATION",
-                    "source_recovered_at": field["observed_at"], "evidence": field}
         repeated = reasons.get("ble:BLE_NO_OBSERVATION_REPEATED")
         if code == "BLE_NO_OBSERVATION_SINGLE" and repeated is not None:
             return {"cause": "PROMOTED_TO_REPEATED", "evidence": repeated["evidence"]}
@@ -345,12 +338,20 @@ def _record_sensor(db, sensor, now, row, direct, field, quality, ble_ok, config)
     for key, episode in previous.items():
         old = json.loads(episode["confirmed_json"])
         current = reasons.pop(key, None)
-        source_trusted = current is not None and _trusted(current, direct, proof, quality, sensor, ble_ok)
-        trusted = source_trusted
-        # A delayed or incompatible source must never move confirmation time back.
+        trusted = current is not None and _trusted(current, direct, proof, quality, sensor, ble_ok)
+        # A delayed source cannot move confirmation time back. When an
+        # unrelated third negative is withdrawn, the original independent
+        # pair remains confirmed even though its last verification is older.
+        retracted = {}
+        if ble_ok and old["code"] in NEGATIVE_CODES:
+            retracted = read_negative_retractions(db, sensors=(sensor,), as_of=_stamp(now))
         if trusted and old["confirmed_at"] is not None:
-            trusted = current["confirmed_at"] is not None and _stamp(current["confirmed_at"]) >= _stamp(old["confirmed_at"])
+            trusted = current["confirmed_at"] is not None and (
+                _stamp(current["confirmed_at"]) >= _stamp(old["confirmed_at"])
+                or old["evidence"].get("last_verified_session_id") in retracted)
         recovery = None
+        hold_reason = None
+        block_fallback = False
         # A recovery and second activation may occur between two ticks. Use
         # the source lifecycle or a new positive observation boundary, not
         # only equality of the final reason code.
@@ -360,9 +361,47 @@ def _record_sensor(db, sensor, now, row, direct, field, quality, ble_ok, config)
                                    and old["confirmed_at"] is not None):
                 recovery = _quality_clear_event(db,sensor,old,quality,field,_stamp(now),
                                                 current["activated_at"] if current else None)
-        # Check all previous negative episodes, including changed or recurring
-        # reasons. _recovery rejects BLE refresh errors and stale observations.
-        if recovery is None and (current is None or old["code"] in NEGATIVE_CODES):
+        if ble_ok and old["code"] in NEGATIVE_CODES:
+            # Retraction and genuine positive recovery are distinct reasons
+            # to close an episode, even if the resulting code stays the same.
+            prior = old["evidence"]
+            withdrawn = next((retracted[s["session_id"]] for s in prior.get("sessions", ())
+                              if s["session_id"] in retracted), None)
+            legacy = prior.get("source_refs") == "SUMMARY_ONLY" and not prior.get("sessions")
+            matched = None
+            if legacy and retracted:
+                matched = match_legacy_negative_sources(
+                    db, sensor=sensor, code=old["code"], summary=prior,
+                    evaluated_at=_stamp(episode["last_confirmed_at"]), retractions=retracted)
+                if matched:
+                    conflict = next((retracted[e.session_id] for e in matched if e.session_id in retracted), None)
+                    if conflict:
+                        withdrawn = {**conflict, "source_refs": "RECONSTRUCTED_LEGACY_SUMMARY",
+                                     "sessions": [{"session_id": e.session_id,
+                                                   "performed_at": iso(e.performed_at),
+                                                   "stored_at": iso(e.stored_at),
+                                                   "verified_at": iso(e.verified_at),
+                                                   "qualified_scan_ms": e.qualified_scan_ms,
+                                                   "required_scan_ms": e.required_scan_ms} for e in matched]}
+                else:
+                    # With a possible contradiction and no uniquely evidenced
+                    # original session, do not replace the former proof with an
+                    # unrelated currently active reason of the same code.
+                    hold_reason = LEGACY_SOURCE_UNIDENTIFIED
+                    block_fallback = True
+                    trusted = False
+            elif legacy and not trusted:
+                hold_reason = LEGACY_SOURCE_UNIDENTIFIED
+            if withdrawn:
+                # Close only the episode supported by the withdrawn proof.
+                # A remaining single or independent pair opens on its own proof.
+                recovery = {"cause": "NEGATIVE_RETRACTED", "evidence": withdrawn}
+            elif (prior["last_negative_performed_at"] is not None
+                    and _later(proof["observed_at"], prior["last_negative_performed_at"])
+                    and _later(proof["observed_at"], prior["observed_at"])):
+                recovery = {"cause": "NEW_QUALIFIED_OBSERVATION",
+                            "source_recovered_at": proof["observed_at"], "evidence": proof}
+        if recovery is None and current is None and not block_fallback:
             recovery = _recovery(old, all_reasons, direct, proof, quality, sensor, ble_ok,
                                  field.ble_quality.references if field.ble_quality else {})
         if recovery is not None:
@@ -379,10 +418,22 @@ def _record_sensor(db, sensor, now, row, direct, field, quality, ble_ok, config)
             db.execute("""UPDATE analysis_reason_episodes SET last_evaluated_at=?,last_confirmed_at=?,
                 certainty=?,confirmed_json=? WHERE episode_id=?""",
                 (now, now if trusted else episode["last_confirmed_at"], certainty, _json(confirmed), episode["episode_id"]))
-            if certainty != episode["certainty"] or (trusted and current != old):
+            last_hold = None
+            if not trusted and episode["certainty"] == "UNCONFIRMED":
+                last = db.execute("""SELECT after_json FROM analysis_reason_events WHERE episode_id=? AND sensor_id=?
+                    ORDER BY evaluated_at DESC,event_id DESC LIMIT 1""", (episode["episode_id"],sensor)).fetchone()
+                if last and last[0]:
+                    last_hold = json.loads(last[0]).get("unconfirmed_reason")
+                if not ble_ok and last_hold == LEGACY_SOURCE_UNIDENTIFIED:
+                    hold_reason = last_hold
+            if (certainty != episode["certainty"] or (trusted and current != old)
+                    or (not trusted and hold_reason != last_hold)):
+                unconfirmed = {"certainty": certainty}
+                if hold_reason is not None:
+                    unconfirmed["unconfirmed_reason"] = hold_reason
                 _event(db, episode["episode_id"], sensor, now,
                        "RECONFIRMED" if trusted else "UNCONFIRMED", old,
-                       confirmed if trusted else {"certainty": certainty}, assessment)
+                       confirmed if trusted else unconfirmed, assessment)
     for key, reason in reasons.items():
         trusted = _trusted(reason, direct, proof, quality, sensor, ble_ok)
         # During a failed refresh a source may expose a stale/fallback reason.
@@ -400,7 +451,7 @@ def _record_sensor(db, sensor, now, row, direct, field, quality, ble_ok, config)
 
 
 def record_reason_history(db, *, as_of, sensors=SENSORS, max_sync_lag=_CONFIGURED_LAG,
-                          ble_refresh_ok=True, expected_snapshot=None):
+                          ble_refresh_ok=True, expected_snapshot=None, publish_states=None):
     """Write episodes/events from one consistent shared evaluation.
 
     Caller holds BEGIN IMMEDIATE and owns commit/rollback. An optional expected
@@ -417,8 +468,10 @@ def record_reason_history(db, *, as_of, sensors=SENSORS, max_sync_lag=_CONFIGURE
     now = iso(as_of)
     config = _config(lag)
     direct, fields, quality = read_analysis_inputs(db, as_of=as_of, sensors=ids, max_sync_lag=lag)
+    known_issues = active_issue_scopes(db, as_of=as_of)
     rows = {s: export_sensor(s, direct[s], fields[s], quality,
-                            evaluate_sensor(s, direct[s], fields[s], quality)) for s in ids}
+                            evaluate_sensor(s, direct[s], fields[s], quality),
+                            known_issues=known_issues.get(s, ())) for s in ids}
     if expected_snapshot is not None and rows != expected_snapshot["sensors"]:
         raise ReasonHistorySnapshotChanged("Analysis source changed before history publication; retry evaluation.")
     _prepare(db)
@@ -435,10 +488,13 @@ def record_reason_history(db, *, as_of, sensors=SENSORS, max_sync_lag=_CONFIGURE
         db.execute("""INSERT INTO analysis_reason_evaluations(sensor_id,evaluated_at,store_version)
             VALUES(?,?,?) ON CONFLICT(sensor_id) DO UPDATE SET evaluated_at=excluded.evaluated_at""",
             (sensor,now,STORE_VERSION))
+    if publish_states is not None and ble_refresh_ok:
+        # Do not drop an active recheck campaign on an unreliable BLE refresh.
+        publish_states(db, as_of, direct, fields, quality)
     return rows
 
 
-def publish_reason_history(db, snapshot, *, ble_refresh_ok, ble_refresh_error):
+def publish_reason_history(db, snapshot, *, ble_refresh_ok, ble_refresh_error, publish_states=None):
     """Optional callback for run_analysis_cycle(..., publish=...).
 
     Comparison and writes occur in the worker's acknowledgement transaction.
@@ -449,7 +505,7 @@ def publish_reason_history(db, snapshot, *, ble_refresh_ok, ble_refresh_error):
                           sensors=tuple(snapshot["sensors"]),
                           max_sync_lag=timedelta(seconds=seconds) if seconds is not None else None,
                           ble_refresh_ok=ble_refresh_ok and ble_refresh_error is None,
-                          expected_snapshot=snapshot)
+                          expected_snapshot=snapshot, publish_states=publish_states)
 
 
 def _read_reason_history(db, sensor, *, as_of, since=None, limit=200):

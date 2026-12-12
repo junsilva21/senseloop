@@ -1,4 +1,4 @@
-"""Scoped known-issue register is independent of live decisions and raw evidence."""
+"""Scoped known-issue lifecycle and its effect on new analysis inputs."""
 import io
 import json
 import sqlite3
@@ -11,12 +11,14 @@ from unittest.mock import patch
 
 from direct_history_pipeline import collect_direct_window
 from direct_temperature_dataset import read_temperature_dataset, DATASET_RULE_VERSION
+from analysis_snapshot import read_analysis_snapshot
 from known_sensor_issues import (
     KnownIssueConflict, builtin_issue_references, main, read_known_issues,
     register_known_issue, resolve_known_issue,
 )
 from sensor_analysis.history import assess_history, RULE_VERSION
 from sensor_analysis.ble_quality import assess_ble_quality, BLE_INPUT_RULE_VERSION
+from mobile_history_pipeline import collect_mobile_window
 from test_ble_measurement_time import event
 from test_sensor_read_model import HistorySource
 
@@ -49,9 +51,10 @@ class KnownSensorIssuesTest(unittest.TestCase):
 
     def test_builtin_scope_differs_between_input_and_dataset(self):
         refs = builtin_issue_references()
-        self.assertEqual(6, len(refs))
+        self.assertEqual(8, len(refs))
         self.assertEqual({"sensor 31","sensor 32"}, {x["sensor_id"] for x in refs})
-        self.assertEqual({"TEMP"}, {x["metric"] for x in refs})
+        self.assertEqual({"TEMP","HUMIDITY"}, {x["metric"] for x in refs})
+        self.assertEqual({"ble"}, {x["mode"] for x in refs if x["metric"] == "HUMIDITY"})
         self.assertTrue(all(not x["can_resolve_in_register"] for x in refs))
         for ref in refs:
             expected = {"direct":("DIRECT_TEMPERATURE_DATASET",DATASET_RULE_VERSION),
@@ -227,8 +230,6 @@ class KnownSensorIssuesTest(unittest.TestCase):
         self.assertEqual({"sensor 31":0,"sensor 01":1},data.counts_by_sensor)
 
     def test_registered_metadata_leaves_existing_assessments_and_shared_decision_intact(self):
-        from analysis_snapshot import read_analysis_snapshot
-
         sensor = "sensor 31"
         raw = {"sensor":sensor,"mode":"direct","timestamp":(NOW-timedelta(minutes=1)).timestamp(),
                "temp":20,"co2":500}
@@ -243,9 +244,59 @@ class KnownSensorIssuesTest(unittest.TestCase):
             self.register(mode="direct",issue_code="REPORTED_TEMP_PROBLEM")
             self.resolve()
         self.assertEqual(before,{table:self.db.execute(f"SELECT * FROM {table}").fetchall() for table in tables})
-        self.assertEqual(snapshot,read_analysis_snapshot(self.db,sensors=(sensor,),clock=lambda:NOW))
-        self.assertIn("KNOWN_PROBLEM_SETTINGS_NOT_INTEGRATED",
-                      [x["code"] for x in snapshot["sensors"][sensor]["missing_inputs"]])
+        current = read_analysis_snapshot(self.db,sensors=(sensor,),clock=lambda:NOW)
+        scopes = current["sensors"][sensor].pop("known_issues")
+        self.assertEqual("REGISTER_ONLY", scopes[0]["effect"])
+        self.assertEqual([], snapshot["sensors"][sensor].pop("known_issues"))
+        self.assertEqual(snapshot,current)
+
+    def test_registered_zero_applies_only_during_effective_sensor_and_path(self):
+        sensor = "sensor 01"
+
+        def collect(sensor_id, mode, at):
+            raw = {"sensor": sensor_id, "mode": mode,
+                   "timestamp": (at - timedelta(seconds=30)).timestamp(), "temp": 0, "co2": 500}
+            collector = collect_direct_window if mode == "direct" else collect_mobile_window
+            result = collector(self.path, HistorySource([raw]), sensor=sensor_id,
+                               start=at-timedelta(minutes=1), end=at, clock=lambda:at)
+            self.assertTrue(result.complete)
+
+        collect(sensor, "direct", NOW-timedelta(minutes=1))
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.register(sensor_id=sensor, mode="direct")
+            self.register(issue_id="scope-unknown", sensor_id="sensor 02", mode="unconfirmed")
+            self.register(issue_id="mobile-only", sensor_id="sensor 03", mode="mobile")
+        self.assertTrue(self.report(as_of=NOW, sensor_id=sensor)["runtime_policy_changed"])
+        self.assertFalse(self.report(as_of=NOW, sensor_id="sensor 02")["runtime_policy_changed"])
+        for owner, mode in ((sensor,"direct"),(sensor,"mobile"),("sensor 02","direct"),("sensor 03","mobile")):
+            collect(owner, mode, NOW)
+
+        active = read_analysis_snapshot(self.db,sensors=(sensor,),clock=lambda:NOW)["sensors"][sensor]
+        self.assertEqual("TEMPERATURE_ZERO_EXCLUSION", active["known_issues"][0]["effect"])
+        self.assertEqual("test-rule-1", active["known_issues"][0]["rule_version"])
+        self.assertTrue(any(r["mode"]=="direct" and r["metric"]=="TEMP"
+                            and any("KNOWN_ZERO" in e["errors"] for e in r["evidence"])
+                            for r in active["active_reasons"]))
+
+        end = NOW+timedelta(minutes=5)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.resolve(at=end)
+        collect(sensor, "direct", end)
+        self.assertFalse(self.report(as_of=end, sensor_id=sensor)["runtime_policy_changed"])
+        current = read_analysis_snapshot(self.db,sensors=(sensor,),clock=lambda:end)["sensors"][sensor]
+        self.assertEqual([], current["known_issues"])
+        rows = self.db.execute("""SELECT sensor,mode,json_extract(temperature,'$.error'),
+            json_extract(gas,'$.error') FROM direct_history_assessments ORDER BY sensor,mode,measured_at""").fetchall()
+        self.assertEqual([
+            (sensor, "direct", None, None),
+            (sensor, "direct", "KNOWN_ZERO", None),
+            (sensor, "direct", None, None),
+            (sensor, "mobile", None, None),
+            ("sensor 02", "direct", None, None),
+            ("sensor 03", "mobile", "KNOWN_ZERO", None),
+        ],rows)
 
 
 if __name__ == "__main__":

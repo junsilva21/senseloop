@@ -1,4 +1,4 @@
-# 알려진 센서 문제 등록·해제 이력 (FR-19 1단계)
+# 알려진 센서 문제 등록·해제 이력 (FR-19)
 
 ## 목적과 적용 범위
 
@@ -6,12 +6,17 @@
 `known_sensor_issues` 테이블에 센서 ID, 수집 경로, 측정 항목, 문제 코드, 확인 근거,
 등록 주체·시각·규칙 버전과 해제 근거·주체·시각·규칙 버전을 보관한다.
 
-이번 PR은 **등록부와 조회 계약**을 구현한다. 기존 판단을 바꾸는 설정 편집기가
-아니며 전처리·품질 체크포인트·이상 사유·공백 해소·게임 보상·운영 Gate는 변경하지
-않는다. 등록부가 생겼어도 기존 공통 판정의
-`KNOWN_PROBLEM_SETTINGS_NOT_INTEGRATED`는 아직 해제하지 않는다. 등록한 기록에는
-`effect=REGISTER_ONLY`가 표시된다. 등록부 해제만으로 기존 오류를 정상화하지 않는다.
-실제 분석 규칙 연동, 권한이 검증된 관리자 쓰기 API와 UI는 별도 팀 합의가 필요하다.
+확인된 Direct·Mobile·현장 BLE의 `TEMP/KNOWN_ZERO` 등록은
+`effect=TEMPERATURE_ZERO_EXCLUSION`으로 표시한다. 같은 센서·경로에 해당하고
+등록 시각 이상, 해제 시각 미만에 처음 판정한 0℃를 제외한다. Direct와 Mobile은
+전처리 시각, BLE는 검증된 광고의 관측 시각을 적용한다. 기존 판정과 Raw 원본을
+보존하며, 등록 해제 이후의 새 판정은 기존 범위 검사와 코드 수준 규칙을 따른다.
+
+분석 결과와 관리자 조회는 현재 열린 등록 범위와 규칙 버전을 함께 표시한다.
+주의·점검 필요도는 저장된 개별·반복 오류 근거에 따라 결정한다. 명확히 등록된 현장
+BLE의 `HUMIDITY/KNOWN_ZERO`는 `effect=HUMIDITY_ZERO_EXCLUSION`으로 표시하고
+OPENSRC 패킷의 해당 0%를 별도로 기록한다. 다른 습도 수치의 유효성은 미확인으로
+표시한다. 미확인 경로와 판정 조건이 정의되지 않은 문제는 `REGISTER_ONLY`로 표시한다.
 
 ## 현재 코드에 이미 적용된 0값 제외
 
@@ -19,6 +24,7 @@
 |---|---|
 | sensor 31/32의 Mobile TEMP | history 전처리에서 0℃만 KNOWN_ZERO |
 | sensor 31/32의 현장 BLE TEMP | 해당 opensrc3/4 명칭·OPENSRC 패킷의 0℃만 KNOWN_ZERO |
+| sensor 31/32의 현장 BLE HUMIDITY | 같은 패킷의 0%를 KNOWN_ZERO로 기록. 온도·가스·광고 사실은 각 항목의 판정을 유지 |
 | sensor 31/32의 Direct TEMP | 전날 게임용 온도 데이터셋에서만 0℃ 제외, Direct 전체 전처리로 확대하지 않음 |
 
 `builtin_policy_references`는 현재 코드의 제외 조건·적용 모듈·규칙 버전을 표시하는
@@ -33,14 +39,19 @@
 Backend의 권한 검증을 거친 서버 코드가 호출자 소유의 `BEGIN IMMEDIATE` 트랜잭션에서
 호출한다. 신뢰된 서버가 실제 주체 식별자, 시각 및 근거를 설정해야 한다.
 임의 플레이어 제출로 호출하지 않으며 비밀번호/토큰/API 키/원시 개인정보를 근거 필드에
-넣지 않는다. 내부 함수는 스키마와 기록만 저장하고 커밋하지 않는다.
+넣지 않는다. 내부 함수는 등록·해제 기록을 저장하며 호출자가 커밋한다.
 
-향후 관리자 쓰기 API 연동 시 같은 등록·해제 요청의 재시도에는 서버가 새 `at`을
-생성하지 않고 최초 저장된 작업별 `registered_at` / `resolved_at`과 당시 규칙 버전을
-재사용해야 한다. 인증된 주체·멱등 키·요청 내용의 동일성을 먼저 확인하고, 첫 저장 후
-응답 유실 시 기존 결과를 반환할 수 있도록 최초 요청 식별/시각/결과를 저장하는
-계약을 Backend와 정한다. 다른 내용의 재시도는 충돌로 유지한다. 현재 내부 함수는
-동일 시각을 포함한 동일 입력의 재전송만 보장하며 API 멱등 저장은 아직 미연동이다.
+관리자 인증과 기존 CSRF 검사를 사용하는 API로 운영 설정을 변경할 수 있다.
+
+| API | 요청과 결과 |
+|---|---|
+| `GET /admin/sensors/{sensorId}/known-issues` | 등록·해제 이력과 내장 규칙을 조회한다. |
+| `POST /admin/sensors/{sensorId}/known-issues` | `requestId`(UUID), `mode`, `metric`, `issueCode`, `evidence`를 받아 등록한다. |
+| `POST /admin/sensors/{sensorId}/known-issues/{issueId}/resolve` | `requestId`(UUID), `evidence`를 받아 해당 센서의 문제만 해제한다. |
+
+쓰기에는 `X-CSRF-Token`이 필요하다. 등록·해제 시점 및 주체는 서버에서 기록한다.
+동일한 요청을 재시도하면 최초 결과를 반환하며, 요청 ID가 같은 상태에서 내용을
+바꾸면 충돌로 처리한다.
 
 - `register_known_issue(db, issue_id=..., sensor_id=..., mode=..., metric=...,
   issue_code=..., evidence=..., actor=..., at=..., rule_version=...)`

@@ -130,6 +130,7 @@ class TimestampRepairTest(unittest.TestCase):
         self.assertEqual(original_dump, self.dump())
         result = self.apply()
         self.assertEqual(1, result["timestampReassessed"])
+        self.assertEqual([("2026-11-15", 1)], self.rows("SELECT day, revision FROM temperature_dataset_recheck_requests"))
         self.assertEqual(original, self.rows("SELECT * FROM direct_history_assessments", path=self.backup))
         self.assertEqual(raw_pages, self.rows("SELECT * FROM history_sync_pages"))
         repaired = self.rows("SELECT * FROM direct_history_assessments")[0]
@@ -206,6 +207,7 @@ class TimestampRepairTest(unittest.TestCase):
         row = raw(mode="mobile")
         self.collect(([row], "next"), TimeoutError(), mode="mobile")
         self.apply()
+        self.assertEqual([], self.rows("SELECT name FROM sqlite_master WHERE name='temperature_dataset_recheck_requests'"))
         self.assertEqual([(AT.isoformat(), None)], self.rows("SELECT last_mobile_at,checked_at FROM mobile_history_windows"))
         self.assertEqual([("next",)], self.rows("SELECT next_cursor FROM history_sync_pages"))
         result, cursors = self.collect(([row], None), mode="mobile", now=NOW+timedelta(seconds=1), legacy=False)

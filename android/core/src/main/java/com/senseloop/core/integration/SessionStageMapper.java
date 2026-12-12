@@ -69,11 +69,27 @@ public final class SessionStageMapper {
         return s == Stage.COMPLETED || s == Stage.FAILED || s == Stage.CANCELLED || s == Stage.EXPIRED;
     }
 
+    /**
+     * 서버가 근거를 받아 처리하는 중인가(접수·검증·관측 대조·보상 대기).
+     * 이 단계에서는 단말이 할 일이 없고, 서버가 다음 단계로 넘어갔는지 조회만 하면 된다.
+     */
+    public static boolean isServerProcessing(Stage s) {
+        return s == Stage.RECEIVING || s == Stage.COMPLETION_PENDING
+                || s == Stage.OBSERVATION_RECONCILIATION_PENDING || s == Stage.REWARD_PENDING;
+    }
+
     /** 단말이 정시 근거를 제출해도 되는 서버 상태인가(아직 최초 수신 전). */
     public static boolean acceptsFirstSubmission(SessionViewDto v) {
         Stage s = stageOf(v);
         return s != null && v.receivedAt == null && v.processingPhase == null
                 && (s == Stage.ACTIVE || s == Stage.HP_ZERO_VERIFYING || s == Stage.SUBMISSION_GRACE);
+    }
+
+    /** Whether a locally frozen body can be sent while the server has no saved completion. */
+    public static boolean canRetryFrozenSubmission(SessionViewDto v) {
+        return v != null && v.storedAt == null && (acceptsFirstSubmission(v)
+                || (stageOf(v) == Stage.RECEIVING && v.receivedAt != null
+                    && ("ACTIVE".equals(v.status) || "SUBMISSION_GRACE".equals(v.status))));
     }
 
     private static boolean isActivityOrGrace(Stage s) {

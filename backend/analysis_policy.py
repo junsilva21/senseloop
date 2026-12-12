@@ -30,7 +30,7 @@ class AnalysisSettings:
     negative_independent_seconds: int = 21600
     comparison_tolerance_seconds: int = 60
     direct_max_sync_lag_seconds: int | None = None
-    history_interval_seconds: int = 300
+    history_interval_seconds: int = 3600
     map_interval_seconds: int = 60
     reevaluation_interval_seconds: int = 60
     raw_retention_days: int = 7

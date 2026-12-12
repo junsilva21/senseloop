@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
+from admin_read_model import analysis_views
 from admin_sensor_view import LEVEL_NAMES, STATE_NAMES, create_admin_router
 from analysis_snapshot import read_analysis_snapshot
 from direct_history_pipeline import collect_direct_window
@@ -101,8 +102,13 @@ class AnalysisSnapshotTest(unittest.TestCase):
             clock.now.return_value = NOW
             html = endpoint(_=None).body.decode()
         rows = filter_tests.AdminSensorFiltersTest.rows(html)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN")
+            game_views = analysis_views(db, NOW, tuple(data["sensors"]))
         self.assertEqual(list(data["sensors"]), list(rows))
         for sensor, record in data["sensors"].items():
+            self.assertEqual((record["state"], record["recheck_need"]),
+                             (game_views[sensor].state, game_views[sensor].need))
             self.assertIn(f'<span class="state {record["state"].lower()}">{STATE_NAMES[record["state"]]}', rows[sensor])
             self.assertIn(f'<td>{LEVEL_NAMES[record["recheck_need"]]}</td>', rows[sensor])
         self.assertEqual("2026-12-10T12:00:00.000000+00:00", data["evaluated_at"])

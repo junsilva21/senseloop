@@ -1,0 +1,18 @@
+[Unit]
+Description=SenseLoop sensor re-evaluation (shared SQLite)
+After=local-fs.target
+ConditionPathExists=/home/opc/senseloop-data/senseloop.sqlite3
+
+[Service]
+User=opc
+WorkingDirectory=/home/opc/senseloop/backend
+UMask=0077
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/bin/bash -c 'exec /home/opc/senseloop/backend/.venv/bin/python -m analysis_recheck_worker --db /home/opc/senseloop-data/senseloop.sqlite3'
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

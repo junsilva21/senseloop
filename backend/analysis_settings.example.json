@@ -8,7 +8,7 @@
   "negative_independent_seconds": 21600,
   "comparison_tolerance_seconds": 60,
   "direct_max_sync_lag_seconds": null,
-  "history_interval_seconds": 300,
+  "history_interval_seconds": 3600,
   "map_interval_seconds": 60,
   "reevaluation_interval_seconds": 60,
   "raw_retention_days": 7

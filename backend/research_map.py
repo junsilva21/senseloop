@@ -15,6 +15,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
 from history_database import HistoryDatabase, connect_history_database
+from map_read_model import coordinate_info
+from sensor_coordinates import prepare as prepare_coordinates, record_coordinates
 from sensor_analysis.history import SENSORS, canonical_sensor, number
 
 UTC = timezone.utc
@@ -70,7 +72,7 @@ class MapClient:
                 or parsed.username is not None or parsed.password is not None
                 or parsed.query or parsed.fragment or timeout <= 0):
             raise ValueError("Set a valid Research base URL and positive timeout.")
-        self.url = base_url.rstrip("/") + "/sensor/api/map"
+        self.url = base_url.rstrip("/") + "/sensor/api/map/"
         self.timeout = timeout
         self.opener = opener if opener is not None else build_opener(NoRedirect()).open
 
@@ -117,10 +119,16 @@ def coordinate(raw, lower, upper):
 
 def parse_time(raw, received_at):
     # V4 map time is a KST wall-clock string, not history's Unix timestamp.
-    if not isinstance(raw, str) or not re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", raw):
+    if not isinstance(raw, str):
         return None
     try:
-        value = datetime.fromisoformat(raw)
+        if re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", raw):
+            value = datetime.fromisoformat(raw)
+        elif re.fullmatch(r"[A-Za-z]{3} [A-Za-z]{3} +\d{1,2} \d{2}:\d{2}:\d{2} \d{4}", raw):
+            # V4 example: Tue Nov 10 07:09:55 2026. Parse English names regardless of server locale.
+            value = parsedate_to_datetime(raw)
+        else:
+            return None
         if value.utcoffset() is None:
             value = value.replace(tzinfo=KST)
         value = utc(value)
@@ -159,7 +167,7 @@ def normalize_map(payload, *, received_at: datetime):
         warnings = []
         if measured_at is None:
             warnings.append("MAP_TIME_UNCONFIRMED")
-        if lat is None or lon is None:
+        if lat is None or lon is None or (lat, lon) == (0, 0):
             lat = lon = None
             warnings.append("MAP_COORDINATES_UNCONFIRMED")
         if fresh is None:
@@ -190,6 +198,14 @@ def prepare(db):
         seen_attempt_id TEXT NOT NULL, cached_at TEXT NOT NULL,
         record_json TEXT NOT NULL, PRIMARY KEY(sensor,mode)
     )""")
+    prepare_coordinates(db)
+
+
+def record_map_coordinates(db, snapshot, at):
+    for sensor in SENSORS:
+        info = coordinate_info(snapshot, sensor)
+        record_coordinates(db, sensor, "MAP_CACHE", "RESEARCH_MAP", info["coordinateStatus"],
+                           info["latitude"], info["longitude"], at)
 
 
 @dataclass(frozen=True)
@@ -270,6 +286,10 @@ def sync_map(db_path: HistoryDatabase, client: MapClient, *, interval_seconds: i
                           last_finished_at=?,next_request_at=? WHERE id=1""",
                        (failure.code, stamp(finished), stamp(next_at)))
             return MapCycle("FAILED", next_at, error=failure.code)
+        if not db.execute("SELECT 1 FROM sensor_coordinate_history WHERE purpose='MAP_CACHE' LIMIT 1").fetchone():
+            previous = read_map_snapshot(db)
+            if previous["last_success_at"] is not None:
+                record_map_coordinates(db, previous, previous["last_success_at"])
         for (sensor, mode), row in rows.items():
             db.execute("""INSERT INTO research_map_rows VALUES(?,?,?,?,?)
                           ON CONFLICT(sensor,mode) DO UPDATE SET
@@ -280,6 +300,7 @@ def sync_map(db_path: HistoryDatabase, client: MapClient, *, interval_seconds: i
         db.execute("""UPDATE research_map_state SET status='SUCCESS',error=NULL,
                       last_finished_at=?,last_success_at=?,last_success_id=?,next_request_at=? WHERE id=1""",
                    (stamp(finished), stamp(finished), attempt, stamp(next_at)))
+        record_map_coordinates(db, read_map_snapshot(db), stamp(finished))
         return MapCycle("SUCCESS", next_at, len(rows), ignored)
 
 
