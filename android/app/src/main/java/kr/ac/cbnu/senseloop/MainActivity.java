@@ -192,6 +192,7 @@ public class MainActivity extends Activity {
         if (summary == null) return;
         runOnUiThread(() -> {
             liveGame = summary;
+            bindGameHud();
             gameLoadFailed = false;
             if (screen == Screen.MISSIONS) bindMissions();
             if (screen == Screen.DETAIL) bindDetail();
@@ -239,6 +240,7 @@ public class MainActivity extends Activity {
         if (summary == null) return;
         runOnUiThread(() -> {
             liveWallet = summary;
+            bindGameHud();
             settlementPending = false;
             if (screen == Screen.SHOP) bindShop();
         });
@@ -257,6 +259,7 @@ public class MainActivity extends Activity {
         if (snapshot == null) return;
         runOnUiThread(() -> {
             liveCollection = snapshot;
+            bindGameHud();
             hideSurfaceState(UiIntegrationContract.Surface.COLLECTION);
             if (screen == Screen.COLLECTION && !inventoryTab) populateCollection();
         });
@@ -266,6 +269,7 @@ public class MainActivity extends Activity {
         if (snapshot == null) return;
         runOnUiThread(() -> {
             liveInventory = snapshot;
+            bindGameHud();
             hideSurfaceState(UiIntegrationContract.Surface.INVENTORY);
             if (screen == Screen.COLLECTION && inventoryTab) populateCollection();
         });
@@ -506,6 +510,7 @@ public class MainActivity extends Activity {
                 (next == Screen.VERIFY && stage == UiSessionPolicy.Stage.HP_ZERO_VERIFYING);
         bottomBar.setVisibility(missionForeground || next == Screen.DEVELOPER ? View.GONE : View.VISIBLE);
         updateBottomNavigation(next);
+        bindGameHud();
         switch (next) {
             case MISSIONS: bindMissions(); break;
             case DETAIL: bindDetail(); break;
@@ -520,8 +525,38 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Presentation of already received server data; does not fetch or award anything. */
+    private void bindGameHud() {
+        TextView coins = findViewById(R.id.txtHudCoins);
+        if (coins == null) return;
+        coins.setText(liveWallet != null ? formatCoins(liveWallet.balanceUnits) + " 코인"
+                : liveGame != null ? formatCoins(liveGame.balanceUnits) + " 코인"
+                : integrations == null ? "미리보기 · 코인 —" : "코인 확인 중…");
+        android.widget.ProgressBar collection = findViewById(R.id.progressHudCollection);
+        if (liveCollection != null && !liveCollection.slots.isEmpty()) {
+            int discovered = 0;
+            for (UiIntegrationContract.CollectionSlot slot : liveCollection.slots) {
+                if (slot.discovered) discovered++;
+            }
+            setText(R.id.txtHudCollection, "도감  " + discovered + " / " + liveCollection.slots.size());
+            collection.setMax(liveCollection.slots.size());
+            collection.setProgress(discovered);
+            collection.setVisibility(View.VISIBLE);
+        } else {
+            setText(R.id.txtHudCollection, "도감  —");
+            collection.setVisibility(View.INVISIBLE);
+        }
+        android.widget.ProgressBar inventory = findViewById(R.id.progressHudInventory);
+        int owned = liveInventory != null ? liveInventory.instances.size() : liveGame != null ? liveGame.ownedCount : -1;
+        int capacity = liveInventory != null ? liveInventory.capacity : 20;
+        setText(R.id.txtHudInventory, owned >= 0 ? "보관함  " + owned + " / " + capacity : "보관함  —");
+        inventory.setVisibility(owned >= 0 && capacity > 0 ? View.VISIBLE : View.INVISIBLE);
+        inventory.setMax(Math.max(1, capacity));
+        inventory.setProgress(Math.max(0, owned));
+    }
+
     private void bindMissions() {
-        visibility(R.id.txtWalletSummary, liveGame != null);
+        visibility(R.id.txtWalletSummary, false);
         if (liveGame != null) {
             setText(R.id.txtWalletSummary, formatCoins(liveGame.balanceUnits)
                     + " 코인 · 몬스터 " + liveGame.ownedCount + "마리");
@@ -1339,7 +1374,7 @@ public class MainActivity extends Activity {
     private void styleNavigationTab(Button button, boolean selected) {
         if (button == null) return;
         button.setSelected(selected);
-        button.setTypeface(button.getTypeface(), selected
+        button.setTypeface(android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL), selected
                 ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
     }
 

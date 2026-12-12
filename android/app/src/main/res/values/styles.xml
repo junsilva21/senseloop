@@ -77,10 +77,10 @@
     <item name="android:textColor">@color/soft</item>
     <item name="android:textAllCaps">false</item>
     <item name="android:textSize">13sp</item>
-    <item name="android:fontFamily">sans-serif-medium</item>
+    <item name="android:fontFamily">sans-serif</item>
     <item name="android:letterSpacing">0</item>
     <item name="android:minHeight">56dp</item>
-    <item name="android:textStyle">bold</item>
+    <item name="android:textStyle">normal</item>
   </style>
   <style name="UiStatusLabel">
     <item name="android:textSize">14sp</item>

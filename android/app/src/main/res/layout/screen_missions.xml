@@ -4,8 +4,9 @@
       <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="top" android:orientation="horizontal" android:padding="16dp" android:background="@color/navy_deep">
         <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
           <TextView style="@style/PlayHeading" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="캠퍼스 탐험" android:drawablePadding="6dp" android:padding="0dp" android:gravity="start" android:textColor="@color/white" />
-          <TextView style="@style/PlayCaption" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:text="캠퍼스 곳곳에서 알을 찾아 몬스터를 모아 보세요." android:padding="10dp" android:textColor="@color/white" />
+          <TextView style="@style/PlayCaption" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:text="캠퍼스 곳곳에서 알을 찾아 몬스터를 모아 보세요." android:padding="0dp" android:textColor="@color/white" />
           <TextView android:id="@+id/txtWalletSummary" style="@style/PlayCaption" android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="start" android:padding="10dp" android:visibility="gone" android:background="@android:color/transparent" android:textColor="@color/white" android:fontFamily="sans-serif-rounded" android:textStyle="bold" />
+          <include layout="@layout/view_game_hud" />
         </LinearLayout>
         <ImageView android:layout_width="82dp" android:layout_height="93dp" android:layout_marginStart="6dp" android:importantForAccessibility="no" android:scaleType="fitCenter" android:src="@drawable/egg_0" android:visibility="gone" />
       </LinearLayout>
