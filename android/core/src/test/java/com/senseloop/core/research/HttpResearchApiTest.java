@@ -9,14 +9,18 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
 import static org.junit.Assert.assertEquals;
@@ -157,6 +161,89 @@ public class HttpResearchApiTest {
         assertEquals("abc", HttpResearchApi.interpret(200, "{\"status\":\"success\",\"id\":\"abc\"}").getRecordId());
         assertEquals(ResearchResult.Kind.UNKNOWN,
                 HttpResearchApi.interpret(200, "{\"status\":\"success\",\"id\":\"\"}").getKind());
+    }
+
+    // ---------------------------------------------------------------- 전송 계층 재시도 없음
+
+    /**
+     * 요청 줄을 받을 때마다 count를 올리고 reply(빈 문자열이면 응답 없이)를 보낸 뒤 연결을 닫는 원시 TCP 서버.
+     * HttpServer와 달리 응답 유실·잘린 응답을 그대로 만들 수 있다.
+     */
+    static final class RawServer implements AutoCloseable {
+        final ServerSocket ss;
+        final AtomicInteger requests = new AtomicInteger();
+        final Thread thread;
+
+        RawServer(final String reply) throws IOException {
+            ss = new ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"));
+            thread = new Thread(new Runnable() {
+                @Override public void run() {
+                    while (!ss.isClosed()) {
+                        try (Socket c = ss.accept()) {
+                            BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(),
+                                    StandardCharsets.US_ASCII));
+                            String line = r.readLine();
+                            if (line == null) continue;
+                            requests.incrementAndGet();
+                            while ((line = r.readLine()) != null && !line.isEmpty()) { }
+                            if (!reply.isEmpty()) {
+                                c.getOutputStream().write(reply.getBytes(StandardCharsets.UTF_8));
+                                c.getOutputStream().flush();
+                            }
+                        } catch (IOException ignored) {
+                            // 닫힘
+                        }
+                    }
+                }
+            });
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        String base() { return "http://127.0.0.1:" + ss.getLocalPort(); }
+
+        @Override public void close() throws IOException { ss.close(); }
+    }
+
+    @Test
+    public void responseLost_afterRequest_isUnknown_andSentExactlyOnce() throws Exception {
+        try (RawServer raw = new RawServer("")) {
+            ResearchResult r = new HttpResearchApi(raw.base(), 1_000, 1_000).send(entry(-71), SENDER);
+            assertEquals(ResearchResult.Kind.UNKNOWN, r.getKind());
+            assertTrue(r.getDetail(), r.getDetail().startsWith("RESPONSE"));
+            Thread.sleep(300); // 재시도가 있었다면 도착할 시간을 준다
+            assertEquals("전송 계층이 GET을 다시 보내면 안 된다", 1, raw.requests.get());
+        }
+    }
+
+    @Test
+    public void truncatedBody_isUnknown_andSentOnce() throws Exception {
+        try (RawServer raw = new RawServer("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"status\":")) {
+            ResearchResult r = new HttpResearchApi(raw.base(), 1_000, 1_000).send(entry(-71), SENDER);
+            assertEquals(ResearchResult.Kind.UNKNOWN, r.getKind());
+            Thread.sleep(300);
+            assertEquals(1, raw.requests.get());
+        }
+    }
+
+    @Test
+    public void chunkedAndUntilCloseBodies_areRead() throws Exception {
+        String chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                + "10\r\n{\"status\": \"succ\r\n11\r\ness\", \"id\": 4567}\r\n0\r\n\r\n";
+        try (RawServer raw = new RawServer(chunked)) {
+            ResearchResult r = new HttpResearchApi(raw.base()).send(entry(-71), SENDER);
+            assertEquals(ResearchResult.Kind.STORED, r.getKind());
+            assertEquals("4567", r.getRecordId());
+        }
+        String untilClose = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.0 200 OK\r\n\r\n{\"status\":\"success\",\"id\":8}";
+        try (RawServer raw = new RawServer(untilClose)) {
+            assertEquals("8", new HttpResearchApi(raw.base()).send(entry(-71), SENDER).getRecordId());
+        }
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void unsupportedScheme_isRejectedAtConstruction() {
+        new HttpResearchApi("ftp://127.0.0.1:21");
     }
 
     @Test

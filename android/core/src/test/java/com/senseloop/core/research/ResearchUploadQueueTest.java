@@ -277,11 +277,32 @@ public class ResearchUploadQueueTest {
     }
 
     @Test
-    public void withoutTrustedTime_nothingExpires() {
-        q.offer(ok(TS), MAC, -71, null);
+    public void withoutTrustedTime_holdsSending_thenExpiresOldAfterRecovery() {
+        long day = 24L * 60 * 60 * 1000;
+        q.offer(ok(TS), MAC, -71, null);                        // 복구 시점에 7일을 넘는다
+        q.offer(ok(TS + 29L * 24 * 60 * 60), MAC, -71, null);   // 복구 시점에 하루 전 측정
+        String old = "sensor 07@" + TS;
+        String fresh = "sensor 07@" + (TS + 29L * 24 * 60 * 60);
+
+        // 재실행 직후: 서버 시각이 없으므로 30일이 지나도 보내지도 만료하지도 않는다
         clock.epoch = null;
-        clock.advance(30L * 24 * 60 * 60 * 1000);
-        assertNotNull(q.next());
+        clock.advance(30L * day);
+        ResearchUploadQueue restarted = new ResearchUploadQueue(store, clock);
+        clock.advance(60_000);
+        assertNull("신뢰 시각 전에는 보내지 않는다", restarted.next());
+        assertEquals(ResearchUpload.State.PENDING, restarted.get(old).getState());
+        assertEquals(ResearchUpload.State.PENDING, restarted.get(fresh).getState());
+        assertEquals(0, restarted.get(old).getFailedAttempts());
+
+        // 서버 시각 복구: 7일 넘은 항목은 보내지 않고 EXPIRED, 나머지만 보낸다
+        clock.epoch = TS * 1000L + 30L * day;
+        ResearchUpload sent = restarted.next();
+        assertEquals(ResearchUpload.State.EXPIRED, restarted.get(old).getState());
+        for (ResearchUpload e : store.loadAll()) {
+            if (e.getMeasurementId().equals(old)) assertEquals("저장소에도 반영", ResearchUpload.State.EXPIRED, e.getState());
+        }
+        assertNotNull(sent);
+        assertEquals(fresh, sent.getMeasurementId());
     }
 
     // ---------------------------------------------------------------- 완료 근거 스냅샷

@@ -33,7 +33,9 @@ import java.util.UUID;
  *    이 시도는 1초·10초 간격 계산에 넣지 않는다.
  * 4. 재실행: SENDING으로 남은 항목은 보냈는지 모르므로 UNKNOWN으로 바꾼다. 이전 실행에서 큐에 있던 센서는
  *    직전 전송 시각을 모르므로 시작 시각을 마지막 전송 시각으로 보고 10초를 기다린다.
- * 5. 7일: 원측정 시각부터 7일이 지난 PENDING은 자동 전송하지 않고 EXPIRED로 바꾼다(신뢰 시각이 있을 때만 판정).
+ * 5. 7일: 원측정 시각부터 7일이 지난 PENDING은 자동 전송하지 않고 EXPIRED로 바꾼다.
+ *    7일 판정에는 신뢰 시각이 필요하다. 그래서 신뢰 시각이 없으면(재실행 직후 서버 응답 전) 전송 자체를 보류하고,
+ *    서버 시각을 얻은 뒤 먼저 만료를 판정한 다음 보낸다. 보류는 재시도 횟수·간격 계산에 넣지 않는다.
  *
  * 스레드: 한 스레드(Core 스레드)에서만 부른다고 가정한다. 메서드는 synchronized다.
  */
@@ -135,7 +137,9 @@ public final class ResearchUploadQueue {
         if (inFlight != null) return null;
         long now = clock.nowElapsedMs();
         if (lastSendMs != null && now - lastSendMs < GLOBAL_INTERVAL_MS) return null;
-        expireOld();
+        Long nowEpoch = clock.nowTrustedEpochMs();
+        if (nowEpoch == null) return null; // 7일 경과를 판정할 수 없으므로 서버 시각을 얻을 때까지 보내지 않는다
+        expireOld(nowEpoch);
         for (ResearchUpload e : pendingInSendOrder()) {
             Long due = dueElapsedMs.get(e.getMeasurementId());
             if (due == null || due > now) continue;
@@ -192,7 +196,10 @@ public final class ResearchUploadQueue {
         put(next);
     }
 
-    /** 다음에 next()가 무언가를 돌려줄 수 있는 가장 이른 단조 시각. 결과 대기 중이거나 보낼 것이 없으면 null. */
+    /**
+     * 다음에 next()가 무언가를 돌려줄 수 있는 가장 이른 단조 시각. 결과 대기 중이거나 보낼 것이 없으면 null.
+     * 신뢰 시각이 없어 보류 중일 때도 이 계산값을 돌려준다(그 시각에 깨어나도 next()는 시각을 얻기 전까지 null이다).
+     */
     public synchronized Long nextWakeElapsedMs() {
         if (inFlight != null) return null;
         Long earliest = null;
@@ -254,9 +261,7 @@ public final class ResearchUploadQueue {
 
     // ---------------------------------------------------------------- 내부
 
-    private void expireOld() {
-        Long nowEpoch = clock.nowTrustedEpochMs();
-        if (nowEpoch == null) return;
+    private void expireOld(long nowEpoch) {
         for (ResearchUpload e : new ArrayList<ResearchUpload>(entries.values())) {
             if (e.getState() != ResearchUpload.State.PENDING) continue;
             if (nowEpoch - e.getMeasuredAtEpochMs() <= RETENTION_MS) continue;

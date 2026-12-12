@@ -6,6 +6,10 @@
     python android/tools/mock_research_server.py            # 0.0.0.0:10021
     python android/tools/mock_research_server.py --mode timeout   # 응답을 늦춰 UNKNOWN 시험
     python android/tools/mock_research_server.py --mode 400       # 모든 요청을 400으로 거절
+    python android/tools/mock_research_server.py --mode drop      # 요청을 다 읽고 응답 없이 연결을 끊음(응답 유실 시험)
+
+응답 유실 시험(--mode drop): 앱이 한 건을 보내면 "수신 #1"이 한 번만 찍혀야 한다.
+같은 측정이 다시 오면 DUPLICATE가 붙는다. 앱의 큐에는 그 항목이 UNKNOWN으로 남아야 한다.
 
 폰 연결(USB 디버깅):
     adb reverse tcp:10021 tcp:10021
@@ -27,6 +31,7 @@ REQUIRED_VALUE = ("temp", "co2", "time")
 
 class State:
     next_id = 1
+    received = 0
     seen = {}
     last_by_sensor = {}
     last_any = None
@@ -75,8 +80,10 @@ class Handler(BaseHTTPRequestHandler):
         key = (sensor, q.get("time"))
         dup = key in State.seen
         State.seen[key] = True
+        State.received += 1
         print(
             time.strftime("%H:%M:%S"),
+            "수신 #%d" % State.received,
             "GET", parts.query,
             "| 앱전체 간격=%s 같은센서 간격=%s" % (
                 "-" if gap_any is None else "%.1fs" % gap_any,
@@ -87,6 +94,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Authorization"):
             print("  경고: Authorization 헤더가 왔다(연구실로 토큰을 보내면 안 된다)", flush=True)
 
+        if State.mode == "drop":
+            # 응답을 한 바이트도 쓰지 않고 연결을 닫는다. 클라이언트는 응답 유실(UNKNOWN)로 봐야 한다.
+            self.close_connection = True
+            print("  drop: 응답 없이 연결을 닫음", flush=True)
+            return
         if State.mode == "timeout":
             time.sleep(State.delay)
         if State.mode == "400":
@@ -123,7 +135,7 @@ def main():
     p = argparse.ArgumentParser(description="연구실 API2 Mock 서버")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=10021)
-    p.add_argument("--mode", choices=["ok", "timeout", "400", "500"], default="ok")
+    p.add_argument("--mode", choices=["ok", "timeout", "400", "500", "drop"], default="ok")
     p.add_argument("--delay", type=float, default=15.0, help="timeout 모드에서 응답을 늦출 초")
     a = p.parse_args()
     State.mode = a.mode
