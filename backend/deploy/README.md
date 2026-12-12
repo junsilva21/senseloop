@@ -162,6 +162,11 @@ curl -sS --connect-timeout 5 --max-time 15 --retry 0 -o /dev/null -w 'dashboard 
 후속 배포는 진행 중인 세션과 미확정 보상을 확인하고 DB 온라인 백업 후 기존 서비스 구성을
 유지한다. 외부 연결이 복구되기 전에는 API·분석만 갱신하고 기존 수집 중지 상태를 보존한다.
 
+메인 SQLite 잠금으로 완료 접수를 기록하지 못하면 API는 같은 데이터 디렉터리의
+`senseloop.sqlite3.receipts/pending.sqlite3`에 접수 시각과 해시를 저장한다. API 계정에
+이 디렉터리를 생성하고 쓸 권한이 필요하다. 재시작과 코드 배포 중에도 같은 경로를 사용한다.
+DB를 복원할 때는 API를 중지한 상태의 동일 시점 메인 DB와 접수 저널을 함께 복원한다.
+
 ## 현장 BLE 체크포인트 운영 확인
 
 최신 워커는 Direct/Mobile 수집 주기 시작 전 같은 SQLite에 BLE 판정 체크포인트도

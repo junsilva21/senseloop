@@ -3,6 +3,8 @@
 import json
 import re
 import sqlite3
+import subprocess
+import sys
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -575,6 +577,73 @@ class SessionAndAdminApiTest(TestCase):
         self.clock = deadline + timedelta(milliseconds=offset_ms)
         return f"/api/v1/attempts/{session['sessionId']}", deadline, self.gps_payload()
 
+    def test_rejected_start_reuses_original_result_after_slot_is_released(self):
+        active = self.start(sensor="sensor 02")["sessionId"]
+        request = {"requestId": str(uuid4()), "sensorId": "sensor 03", "coreRuleVersion": "ghost-core-v2"}
+        denied = self.client.post("/api/v1/attempts", headers=self.player, json=request)
+        self.assertEqual(409, denied.status_code, denied.text)
+        self.assertEqual("SESSION_ALREADY_OCCUPIED", denied.json()["error"]["code"])
+        cancelled = self.client.post(f"/api/v1/attempts/{active}/cancel", headers=self.player, json={
+            "requestId": str(uuid4()), "reasonCode": "USER_CANCELLED",
+        })
+        self.assertEqual(200, cancelled.status_code, cancelled.text)
+        with TestClient(app) as restarted:
+            same = restarted.post("/api/v1/attempts", headers=self.player, json=request)
+            changed = restarted.post("/api/v1/attempts", headers=self.player, json={**request, "sensorId": "sensor 04"})
+            new = restarted.post("/api/v1/attempts", headers=self.player, json={**request, "requestId": str(uuid4())})
+        self.assertEqual((409, denied.json()), (same.status_code, same.json()))
+        self.assertEqual((409, "IDEMPOTENCY_CONFLICT"), (changed.status_code, changed.json()["error"]["code"]))
+        self.assertEqual(201, new.status_code, new.text)
+
+    def test_rejected_gps_replays_and_requires_a_new_id_for_a_new_fix(self):
+        session = self.start(sensor="sensor 02")["sessionId"]
+        url = f"/api/v1/attempts/{session}/gps"
+        invalid = {**self.gps_payload(), "accuracyMeters": 100}
+        denied = self.client.post(url, headers=self.player, json=invalid)
+        self.assertEqual(422, denied.status_code, denied.text)
+        self.assertEqual("GPS_FIX_INVALID", denied.json()["error"]["code"])
+        valid = self.gps_payload()
+        accepted = self.client.post(url, headers=self.player, json=valid)
+        self.assertEqual((200, "ACTIVE"), (accepted.status_code, accepted.json()["status"]))
+        self.clock += timedelta(seconds=1)
+        with TestClient(app) as restarted:
+            same = restarted.post(url, headers=self.player, json=invalid)
+            changed = restarted.post(url, headers=self.player, json={**invalid, "accuracyMeters": 5})
+            replay = restarted.post(url, headers=self.player, json=valid)
+        self.assertEqual((422, denied.json()), (same.status_code, same.json()))
+        self.assertEqual((409, "IDEMPOTENCY_CONFLICT"), (changed.status_code, changed.json()["error"]["code"]))
+        self.assertEqual(200, replay.status_code, replay.text)
+        for field in ("sessionId", "activeAt", "activeDeadlineAt", "submissionDeadlineAt"):
+            self.assertEqual(accepted.json()[field], replay.json()[field])
+        self.assertGreater(replay.json()["serverNow"], accepted.json()["serverNow"])
+
+    def test_legacy_approved_request_ids_replay_and_gps_id_is_bound_to_its_session(self):
+        request = {"requestId": str(uuid4()), "sensorId": "sensor 02", "coreRuleVersion": "ghost-core-v2"}
+        started = self.client.post("/api/v1/attempts", headers=self.player, json=request).json()
+        uri = f"/api/v1/attempts/{started['sessionId']}"
+        gps = self.gps_payload()
+        first = self.client.post(uri + "/gps", headers=self.player, json=gps)
+        self.assertEqual((200, "ACTIVE"), (first.status_code, first.json()["status"]))
+        with closing(open_database()) as db, db:
+            db.execute("DELETE FROM attempt_request_outcomes")  # An existing DB has only the attempt row.
+        wrong = self.client.post("/api/v1/attempts", headers=self.player, json={**request, "sensorId": "sensor 03"})
+        self.assertEqual((409, "IDEMPOTENCY_CONFLICT"), (wrong.status_code, wrong.json()["error"]["code"]))
+        replay = self.client.post("/api/v1/attempts", headers=self.player, json=request)
+        self.assertEqual((201, started["sessionId"], "ACTIVE"),
+                         (replay.status_code, replay.json()["sessionId"], replay.json()["status"]))
+        cancelled = self.client.post(uri + "/cancel", headers=self.player, json={
+            "requestId": str(uuid4()), "reasonCode": "USER_CANCELLED",
+        })
+        self.assertEqual(200, cancelled.status_code, cancelled.text)
+        next_session = self.start(sensor="sensor 03")["sessionId"]
+        new_uri = f"/api/v1/attempts/{next_session}/gps"
+        wrong = self.client.post(new_uri, headers=self.player, json=gps)
+        self.assertEqual((409, "IDEMPOTENCY_CONFLICT"), (wrong.status_code, wrong.json()["error"]["code"]))
+        replay = self.client.post(uri + "/gps", headers=self.player, json=gps)
+        self.assertEqual((200, "CANCELLED"), (replay.status_code, replay.json()["status"]))
+        changed = self.client.post(new_uri, headers=self.player, json=gps)
+        self.assertEqual((409, "IDEMPOTENCY_CONFLICT"), (changed.status_code, changed.json()["error"]["code"]))
+
     def test_gps_received_before_deadline_survives_expiry_and_new_start(self):
         self.check_gps_expiry_race(offset_ms=-1)
 
@@ -886,18 +955,49 @@ class SessionAndAdminApiTest(TestCase):
             self.assertEqual(503, refused.status_code, refused.text)
             writer.rollback()
         self.clock += timedelta(seconds=1)
-        stopped = self.client.post(uri + "/terminations", headers=self.player, json=self.bluetooth_stop(anchor, 76000))
-        self.assertEqual(409, stopped.status_code, stopped.text)
-        self.assertEqual("SESSION_CLOSED", stopped.json()["error"]["code"])
-        state = self.client.get(uri, headers=self.player).json()
+        # A primary DB rollback must leave the journal entry available to the fresh process.
+        with closing(open_database()) as db:
+            prepare_attempts(db)
+            main.advance_attempts(db, main.now())
+            db.rollback()
+
+        stopped, state, altered, restored, replay = self.requests_in_fresh_process([
+            ["POST", uri + "/terminations", self.bluetooth_stop(anchor, 76000)],
+            ["GET", uri, None],
+            ["POST", uri + "/submissions", {**payload, "bonusHits": []}],
+            ["POST", uri + "/submissions", payload],
+            ["POST", uri + "/submissions", payload],
+        ])
+        self.assertEqual((409, "SESSION_CLOSED"), (stopped[0], stopped[1]["error"]["code"]))
+        self.assertEqual(200, state[0])
+        state = state[1]
         self.assertEqual((deadline, "RECEIVING", None),
                          (state["receivedAt"], state["processingPhase"], state["storedAt"]))
-        with patch.dict(main._deferred_completion_receipts, clear=True):
-            altered = self.client.post(uri + "/submissions", headers=self.player, json={**payload, "bonusHits": []})
-            self.assertEqual("IDEMPOTENCY_CONFLICT", altered.json()["error"]["code"])
-            restored = self.client.post(uri + "/submissions", headers=self.player, json=payload)
-        self.assertEqual(200, restored.status_code, restored.text)
-        self.assertEqual((deadline, "COMPLETED"), (restored.json()["receivedAt"], restored.json()["status"]))
+        self.assertEqual((409, "IDEMPOTENCY_CONFLICT"), (altered[0], altered[1]["error"]["code"]))
+        self.assertEqual((200, deadline, "COMPLETED"), (restored[0], restored[1]["receivedAt"], restored[1]["status"]))
+        self.assertEqual(restored, replay)
+        self.assertEqual([], main.completion_receipt_journal.pending(database_path()))
+        self.assertEqual(1, self.client.get("/api/v1/me/game", headers=self.player).json()["ownedCount"])
+
+    def requests_in_fresh_process(self, requests):
+        script = """
+import json
+import sys
+from fastapi.testclient import TestClient
+import main
+
+stamp, auth, requests = json.load(sys.stdin)
+main.now = lambda: stamp
+with TestClient(main.app) as client:
+    responses = [client.request(method, path, headers=auth, json=body) for method, path, body in requests]
+print(json.dumps([[response.status_code, response.json()] for response in responses]))
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script], cwd=Path(main.__file__).parent,
+            input=json.dumps([self.clock.isoformat(timespec="microseconds"), self.player, requests]),
+            capture_output=True, text=True, timeout=15, check=True,
+        )
+        return json.loads(result.stdout)
 
     def test_receipt_survives_exclusive_lock_during_fallback_read(self):
         uri, anchor = self.activate_general_sensor()
@@ -932,19 +1032,64 @@ class SessionAndAdminApiTest(TestCase):
                     writer.rollback()
                     writer.execute("BEGIN EXCLUSIVE")
                     read_locked.set()
-                    try:
-                        pending.result(timeout=0.15)
-                    except TimeoutError:
-                        pass
+                    refused = pending.result(timeout=5)
                 finally:
                     writer.rollback()
                     read_locked.set()
-                refused = pending.result(timeout=5)
         self.assertEqual(503, refused.status_code, refused.text)
         self.clock = deadline + timedelta(seconds=1)
         restored = submit()
         self.assertEqual(200, restored.status_code, restored.text)
         self.assertEqual((arrival, "COMPLETED"), (restored.json()["receivedAt"], restored.json()["status"]))
+
+    def test_deferred_receipt_survives_when_even_account_lookup_is_locked(self):
+        uri, anchor = self.activate_general_sensor()
+        deadline = self.client.get(uri, headers=self.player).json()["submissionDeadlineAt"]
+        self.clock = datetime.fromisoformat(deadline)
+        payload = self.ghost_payload(anchor)
+
+        def fail_fast():
+            db = sqlite3.connect(database_path(), timeout=0)
+            db.row_factory = sqlite3.Row
+            return db
+
+        with closing(sqlite3.connect(database_path())) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            with patch("main.open_database", side_effect=fail_fast):
+                refused = self.client.post(uri + "/submissions", headers=self.player, json=payload)
+            self.assertEqual(503, refused.status_code, refused.text)
+            writer.rollback()
+        self.clock += timedelta(seconds=1)
+        (restored,) = self.requests_in_fresh_process([["POST", uri + "/submissions", payload]])
+        self.assertEqual((200, deadline, "COMPLETED"), (restored[0], restored[1]["receivedAt"], restored[1]["status"]))
+
+    def test_deferred_receipt_rechecks_owner_version_and_deadline(self):
+        other = self.register()
+        uri, anchor = self.activate_general_sensor()
+        deadline = self.client.get(uri, headers=self.player).json()["submissionDeadlineAt"]
+        self.clock = datetime.fromisoformat(deadline)
+        payload = self.ghost_payload(anchor)
+
+        def fail_fast():
+            db = sqlite3.connect(database_path(), timeout=0)
+            db.row_factory = sqlite3.Row
+            return db
+
+        with closing(sqlite3.connect(database_path())) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            with patch("main.open_database", side_effect=fail_fast):
+                wrong_owner = self.client.post(uri + "/submissions", headers=other, json=payload)
+                wrong_version = self.client.post(uri + "/submissions", headers=self.player,
+                                                 json={**payload, "ruleVersion": "old-rule"})
+                self.clock += timedelta(milliseconds=1)
+                too_late = self.client.post(uri + "/submissions", headers=self.player, json=payload)
+            self.assertEqual([503, 503, 503], [r.status_code for r in (wrong_owner, wrong_version, too_late)])
+            writer.rollback()
+        view = self.client.get(uri, headers=self.player).json()
+        self.assertEqual(("EXPIRED", "SUBMISSION_EXPIRED", None, None),
+                         (view["status"], view["reasonCode"], view["receivedAt"], view["reward"]))
+        self.client.get(uri, headers=self.player)
+        self.assertEqual([], main.completion_receipt_journal.pending(database_path()))
 
     def test_user_can_cancel_after_receipt_but_before_proof_storage(self):
         uri, anchor = self.activate_general_sensor()
@@ -1447,8 +1592,8 @@ class SessionAndAdminApiTest(TestCase):
                 "accuracyMeters": 5, "measuredAt": self.clock.isoformat(), "fixAgeMs": 0,
             }
             self.assertEqual(422, self.client.post(assert_uri + "/gps", headers=self.player, json=gps).status_code)
-            gps["latitude"] = 36.62
-            accepted = self.client.post(assert_uri + "/gps", headers=self.player, json=gps)
+            accepted = self.client.post(assert_uri + "/gps", headers=self.player,
+                                        json={**gps, "requestId": str(uuid4()), "latitude": 36.62})
             self.assertEqual(200, accepted.status_code, accepted.text)
             proof = self.client.get("/admin/attempts/" + started["sessionId"]).json()["gpsValidation"]["coordinateProof"]
             self.assertEqual((version, "HAVERSINE", 0.0),

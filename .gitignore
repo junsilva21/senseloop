@@ -17,6 +17,7 @@ backend/analysis_settings.local.json
 *.db
 *.sqlite
 *.sqlite3
+*.receipts/
 
 # OS
 .DS_Store

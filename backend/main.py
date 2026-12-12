@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import math
 import secrets
 import os
@@ -18,6 +19,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+import completion_receipt_journal
 import game_economy as economy
 import game_temperature as temperature_basis
 import mission_audit
@@ -42,6 +44,7 @@ from sensor_read_model import ANALYSIS_RULE_VERSION
 app = FastAPI(title="SenseLoop Day 1")
 bearer = HTTPBearer(auto_error=False)
 View = Literal["recommended", "manual", "all"]
+logger = logging.getLogger(__name__)
 
 
 class Registration(BaseModel):
@@ -429,10 +432,18 @@ OBSERVATION_RECONCILIATION_MS = 3_600_000
 
 
 def prepare_attempts(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS attempt_request_outcomes (
+        user_id TEXT NOT NULL, operation TEXT NOT NULL, request_id TEXT NOT NULL,
+        payload_hash TEXT NOT NULL, session_id TEXT, error_status INTEGER, error_response TEXT,
+        PRIMARY KEY (user_id, operation, request_id)
+    )""")
     db.execute("""CREATE TABLE IF NOT EXISTS attempt_cancellations (
         user_id TEXT NOT NULL, request_id TEXT NOT NULL,
         session_id TEXT NOT NULL, reason TEXT NOT NULL,
         PRIMARY KEY (user_id, request_id)
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS completion_receipt_journal_applied (
+        receipt_id TEXT PRIMARY KEY
     )""")
     db.execute("""CREATE TABLE IF NOT EXISTS mission_field_gap_grants (
         session_id TEXT PRIMARY KEY, user_id TEXT NOT NULL,
@@ -484,7 +495,7 @@ def prepare_attempts(db):
     prepare_operations(db)
     economy.prepare_economy(db)
     db.execute("BEGIN IMMEDIATE")
-    flush_deferred_completion_receipts(db)
+    discard_applied_completion_receipts(db)
 
 
 def add_ms(stamp, ms):
@@ -494,7 +505,6 @@ def add_ms(stamp, ms):
 _attempt_arrivals_changed = Condition()
 _gps_arrivals = {}
 _completion_and_termination_arrivals = {}
-_deferred_completion_receipts = {}
 
 
 @contextmanager
@@ -524,12 +534,10 @@ def advance_attempts(db, stamp):
         gps_arrivals = json.dumps([arrival[:3] for arrival in _gps_arrivals.values()])
         protected = [(session, token, received) for session, token, received, protects_deadline
                      in _completion_and_termination_arrivals.values() if protects_deadline]
-        if _deferred_completion_receipts:
-            path = database_path().resolve()
-            protected.extend((session, token, receipt["receivedAt"])
-                             for (target, session, _), (token, receipt) in _deferred_completion_receipts.items()
-                             if target == path)
         submission_arrivals = json.dumps(protected)
+    # A submission stays in the arrival queue until its fallback write finishes.
+    # Capture arrivals first so a handoff during expiration cannot be missed.
+    restore_deferred_completion_receipts(db)
     db.execute("""UPDATE attempts SET status='FAILED', reason='GPS_EXPIRED'
         WHERE status='GPS_PENDING' AND gps_deadline < ?
           AND NOT EXISTS (
@@ -654,6 +662,37 @@ def find_attempt(db, user_id, session_id):
                       (user_id, session_id)).fetchone()
 
 
+def decide_attempt_request(db, user_id, operation, request_id, payload, decide):
+    """Remember the first decision in the same transaction as the session change."""
+    key = (user_id, operation, str(request_id))
+    fingerprint = digest(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+    prior = db.execute("""SELECT * FROM attempt_request_outcomes
+        WHERE user_id=? AND operation=? AND request_id=?""", key).fetchone()
+    if prior:
+        if prior["payload_hash"] != fingerprint:
+            return error(409, "IDEMPOTENCY_CONFLICT", "요청 ID의 내용이 달라졌습니다.")
+        if prior["error_status"] is not None:
+            return JSONResponse(status_code=prior["error_status"], content=json.loads(prior["error_response"]))
+        # Match the existing resume protocol: the original session with its current state and server clock.
+        row = find_attempt(db, user_id, prior["session_id"])
+        if row is None:
+            return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
+        return session_view(db, row, now())
+
+    result = decide()
+    if isinstance(result, JSONResponse):
+        # Prior releases recorded successful requests in the attempt row itself.
+        if result.status_code >= 500 or json.loads(result.body)["error"]["code"] == "IDEMPOTENCY_CONFLICT":
+            return result
+        outcome = (None, result.status_code, result.body.decode("utf-8"))
+    else:
+        outcome = (result["sessionId"], None, None)
+    db.execute("""INSERT INTO attempt_request_outcomes
+        (user_id, operation, request_id, payload_hash, session_id, error_status, error_response)
+        VALUES (?, ?, ?, ?, ?, ?, ?)""", (*key, fingerprint, *outcome))
+    return result
+
+
 @app.post("/api/v1/attempts", status_code=201)
 def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
     account = get_account(credentials)
@@ -664,111 +703,118 @@ def start_attempt(body: AttemptRequest, credentials=Depends(bearer)):
         prepare_attempts(db)
         stamp = now()
         advance_attempts(db, stamp)
-        mission_audit.prepare(db)
-        request_id = str(body.requestId)
-        actor = mission_audit.actor_ref(user_id)
-        sensor_id = body.sensorId if body.sensorId in SENSORS else None
-        list_id = str(body.listId) if body.listId else None
-        selection = mission_audit.selected_list(db, actor, sensor_id, stamp, list_id)
-
-        def deny(code, message="미션을 시작할 수 없습니다.", details=None):
-            mission_audit.record_start(db, actor, request_id, sensor_id, stamp, code, selection)
-            return error(409, code, message, details)
-
-        prior = db.execute("SELECT * FROM attempts WHERE user_id=? AND request_id=?",
-                           (user_id, request_id)).fetchone()
-        if prior:
-            prior_list = json.loads(prior["snapshot"]).get("requestedListId")
-            if (prior["sensor_id"], prior["core_version"], prior_list) != (body.sensorId, body.coreRuleVersion, list_id):
-                return deny("IDEMPOTENCY_CONFLICT", "요청 ID의 내용이 달라졌습니다.")
-            return session_view(db, prior, stamp)
-        if body.coreRuleVersion != os.environ.get("SENSELOOP_CORE_RULE_VERSION", CORE_VERSION):
-            return deny("CONFIG_VERSION_MISMATCH", "Core 규칙 버전을 확인하세요.")
-        sensor = next((s for s in mission_items(db) if s.sensorId == body.sensorId), None)
-        coordinate_version = None
-        if sensor is not None:
-            sensor_coordinates.prepare(db)
-            coordinate_version = record_mission_coordinates(db, sensor, stamp)
-        if not sensor or not sensor.eligible:
-            return deny("MISSION_UNAVAILABLE")
-        view = analysis_views(db, datetime.fromisoformat(stamp), [sensor.sensorId])[sensor.sensorId]
-        state = read_operation(db, sensor.sensorId)[0]
-        eligible_rechecks = view.high_reasons & view.field_recheck_codes if state not in ("INSPECTION_PENDING", "UNAVAILABLE") else set()
-        campaigns = reconcile_campaigns(db, sensor.sensorId, eligible_rechecks, ANALYSIS_RULE_VERSION, stamp)
-        sensor = apply_operation(db, sensor, view)
-        occupied = occupied_attempt(db, user_id)
-        sensor = apply_availability(db, sensor, user_id, stamp, occupied)
-        if not sensor.eligible:
-            details = (
-                {"sessionId": occupied["session_id"]}
-                if occupied is not None and sensor.unavailableReason == "SESSION_ALREADY_OCCUPIED"
-                else None
-            )
-            return deny(sensor.unavailableReason, details=details)
-        session_id = str(uuid4())
-        score = sensor.recommendationScore or 0
-        fixed_normal = sensor.participationMode == "MANUAL_ONLY"
-        grade = "NORMAL"
-        if not fixed_normal:
-            draw = secrets.randbelow(1000)
-            if draw >= 990 - score:
-                grade = "LEGEND"
-            elif draw >= 850 - 2 * score:
-                grade = "EPIC"
-        normal, epic, legend = (100, 0, 0) if fixed_normal else (
-            (850 - 2 * score) / 10, (140 + score) / 10, (10 + score) / 10,
+        return decide_attempt_request(
+            db, user_id, "START", body.requestId, body.model_dump(mode="json"),
+            lambda: decide_start_request(db, user_id, body, stamp),
         )
-        state, _, _, version, _ = read_operation(db, sensor.sensorId)
-        effective = effective_state(db, sensor.sensorId, state, view.high_reasons, view.field_recheck_codes)
-        version = operation_version(db, sensor.sensorId, state, effective, version, view.high_reasons)
-        gap_score, need_score = (None, None) if fixed_normal else recommendation_scores(view)
-        basis = temperature_basis.current_basis(db, stamp)
-        opensrc_id = {"sensor 07": "opensrc1", "sensor 15": "opensrc2", "sensor 31": "opensrc3",
-                      "sensor 32": "opensrc4", "sensor 33": "opensrc5"}.get(sensor.sensorId)
-        equipped_level, _ = economy.wallet_state(db, user_id)
-        snapshot = {
-            "grade": grade, "recommendationScore": score,
-            "gapPolicyVersion": FIELD_GAP_POLICY_VERSION,
-            "requestedListId": list_id,
-            "startAudit": {
-                "selection": selection,
-                "recommendationScore": sensor.recommendationScore, "gapScore": gap_score,
-                "needLevel": view.need, "needBonusScore": need_score,
-                "operationState": effective,
-                "analysisRuleVersion": ANALYSIS_RULE_VERSION, "operationVersion": version,
-                "settingsVersion": "cfg-1", "ruleVersion": "rule-1", "coreRuleVersion": body.coreRuleVersion,
-                "gapPolicyVersion": FIELD_GAP_POLICY_VERSION, "pickaxeLevel": equipped_level,
-                "initialHp": 75, "miningDamageUnitsPerMs": MINING_DAMAGE_UNITS_PER_MS[equipped_level],
-                "temperatureBasisMode": "BASIS" if basis is not None else "EARTH_FALLBACK",
-            },
-            "drawResult": {
-                "grade": grade, "probabilities": {
-                    "normalPercent": normal, "epicPercent": epic, "legendPercent": legend,
-                }, "drawMode": "NORMAL_FIXED" if fixed_normal else "SCORED", "drawnAt": stamp,
-                "drawRuleVersion": "rule-1",
-            },
-            "ghostScanRequiredMs": GHOST_SCAN_REQUIRED_MS,
-            "recheckCampaigns": campaigns if not fixed_normal else {},
-            "temperatureBasis": basis,
-            "temperatureBasisVersion": basis["version"] if basis else None,
-            "sensorBinding": {"labId": sensor.sensorId, "bleName": opensrc_id or sensor.sensorId,
-                              "packetType": "OPENSRC" if opensrc_id else "GENERAL", "latitude": sensor.latitude,
-                              "longitude": sensor.longitude, "coordinateVersion": coordinate_version},
-            "settings": {"version": "cfg-1", "ruleVersion": "rule-1", "gpsDeadlineMs": GPS_MS,
-                         "activeLimitMs": ACTIVE_MS, "submissionGraceMs": GRACE_MS,
-                         "startRadiusMeters": 50, "startAccuracyMeters": 30,
-                         "maxFixAgeMs": FIX_AGE_MS, "minScanMs": 30_000, "initialHp": 75,
-                         "pickaxeLevel": equipped_level,
-                         "miningDamageUnitsPerMs": MINING_DAMAGE_UNITS_PER_MS[equipped_level],
-                         "minBleAnimationIntervalMs": MIN_BLE_ANIMATION_INTERVAL_MS},
-        }
-        db.execute("""INSERT INTO attempts (
-            session_id,user_id,sensor_id,request_id,core_version,status,started_at,
-            gps_deadline,snapshot) VALUES (?,?,?,?,?,'GPS_PENDING',?,?,?)""",
-            (session_id, user_id, body.sensorId, request_id, body.coreRuleVersion,
-             stamp, add_ms(stamp, GPS_MS), json.dumps(snapshot)))
-        mission_audit.record_start(db, actor, request_id, sensor_id, stamp, "APPROVED", selection, session_id)
-        return session_view(db, find_attempt(db, user_id, session_id), stamp)
+
+
+def decide_start_request(db, user_id, body, stamp):
+    mission_audit.prepare(db)
+    request_id = str(body.requestId)
+    actor = mission_audit.actor_ref(user_id)
+    sensor_id = body.sensorId if body.sensorId in SENSORS else None
+    list_id = str(body.listId) if body.listId else None
+    selection = mission_audit.selected_list(db, actor, sensor_id, stamp, list_id)
+
+    def deny(code, message="미션을 시작할 수 없습니다.", details=None):
+        mission_audit.record_start(db, actor, request_id, sensor_id, stamp, code, selection)
+        return error(409, code, message, details)
+
+    prior = db.execute("SELECT * FROM attempts WHERE user_id=? AND request_id=?",
+                       (user_id, request_id)).fetchone()
+    if prior:
+        prior_list = json.loads(prior["snapshot"]).get("requestedListId")
+        if (prior["sensor_id"], prior["core_version"], prior_list) != (body.sensorId, body.coreRuleVersion, list_id):
+            return deny("IDEMPOTENCY_CONFLICT", "요청 ID의 내용이 달라졌습니다.")
+        return session_view(db, prior, stamp)
+    if body.coreRuleVersion != os.environ.get("SENSELOOP_CORE_RULE_VERSION", CORE_VERSION):
+        return deny("CONFIG_VERSION_MISMATCH", "Core 규칙 버전을 확인하세요.")
+    sensor = next((s for s in mission_items(db) if s.sensorId == body.sensorId), None)
+    coordinate_version = None
+    if sensor is not None:
+        sensor_coordinates.prepare(db)
+        coordinate_version = record_mission_coordinates(db, sensor, stamp)
+    if not sensor or not sensor.eligible:
+        return deny("MISSION_UNAVAILABLE")
+    view = analysis_views(db, datetime.fromisoformat(stamp), [sensor.sensorId])[sensor.sensorId]
+    state = read_operation(db, sensor.sensorId)[0]
+    eligible_rechecks = view.high_reasons & view.field_recheck_codes if state not in ("INSPECTION_PENDING", "UNAVAILABLE") else set()
+    campaigns = reconcile_campaigns(db, sensor.sensorId, eligible_rechecks, ANALYSIS_RULE_VERSION, stamp)
+    sensor = apply_operation(db, sensor, view)
+    occupied = occupied_attempt(db, user_id)
+    sensor = apply_availability(db, sensor, user_id, stamp, occupied)
+    if not sensor.eligible:
+        details = (
+            {"sessionId": occupied["session_id"]}
+            if occupied is not None and sensor.unavailableReason == "SESSION_ALREADY_OCCUPIED"
+            else None
+        )
+        return deny(sensor.unavailableReason, details=details)
+    session_id = str(uuid4())
+    score = sensor.recommendationScore or 0
+    fixed_normal = sensor.participationMode == "MANUAL_ONLY"
+    grade = "NORMAL"
+    if not fixed_normal:
+        draw = secrets.randbelow(1000)
+        if draw >= 990 - score:
+            grade = "LEGEND"
+        elif draw >= 850 - 2 * score:
+            grade = "EPIC"
+    normal, epic, legend = (100, 0, 0) if fixed_normal else (
+        (850 - 2 * score) / 10, (140 + score) / 10, (10 + score) / 10,
+    )
+    state, _, _, version, _ = read_operation(db, sensor.sensorId)
+    effective = effective_state(db, sensor.sensorId, state, view.high_reasons, view.field_recheck_codes)
+    version = operation_version(db, sensor.sensorId, state, effective, version, view.high_reasons)
+    gap_score, need_score = (None, None) if fixed_normal else recommendation_scores(view)
+    basis = temperature_basis.current_basis(db, stamp)
+    opensrc_id = {"sensor 07": "opensrc1", "sensor 15": "opensrc2", "sensor 31": "opensrc3",
+                  "sensor 32": "opensrc4", "sensor 33": "opensrc5"}.get(sensor.sensorId)
+    equipped_level, _ = economy.wallet_state(db, user_id)
+    snapshot = {
+        "grade": grade, "recommendationScore": score,
+        "gapPolicyVersion": FIELD_GAP_POLICY_VERSION,
+        "requestedListId": list_id,
+        "startAudit": {
+            "selection": selection,
+            "recommendationScore": sensor.recommendationScore, "gapScore": gap_score,
+            "needLevel": view.need, "needBonusScore": need_score,
+            "operationState": effective,
+            "analysisRuleVersion": ANALYSIS_RULE_VERSION, "operationVersion": version,
+            "settingsVersion": "cfg-1", "ruleVersion": "rule-1", "coreRuleVersion": body.coreRuleVersion,
+            "gapPolicyVersion": FIELD_GAP_POLICY_VERSION, "pickaxeLevel": equipped_level,
+            "initialHp": 75, "miningDamageUnitsPerMs": MINING_DAMAGE_UNITS_PER_MS[equipped_level],
+            "temperatureBasisMode": "BASIS" if basis is not None else "EARTH_FALLBACK",
+        },
+        "drawResult": {
+            "grade": grade, "probabilities": {
+                "normalPercent": normal, "epicPercent": epic, "legendPercent": legend,
+            }, "drawMode": "NORMAL_FIXED" if fixed_normal else "SCORED", "drawnAt": stamp,
+            "drawRuleVersion": "rule-1",
+        },
+        "ghostScanRequiredMs": GHOST_SCAN_REQUIRED_MS,
+        "recheckCampaigns": campaigns if not fixed_normal else {},
+        "temperatureBasis": basis,
+        "temperatureBasisVersion": basis["version"] if basis else None,
+        "sensorBinding": {"labId": sensor.sensorId, "bleName": opensrc_id or sensor.sensorId,
+                          "packetType": "OPENSRC" if opensrc_id else "GENERAL", "latitude": sensor.latitude,
+                          "longitude": sensor.longitude, "coordinateVersion": coordinate_version},
+        "settings": {"version": "cfg-1", "ruleVersion": "rule-1", "gpsDeadlineMs": GPS_MS,
+                     "activeLimitMs": ACTIVE_MS, "submissionGraceMs": GRACE_MS,
+                     "startRadiusMeters": 50, "startAccuracyMeters": 30,
+                     "maxFixAgeMs": FIX_AGE_MS, "minScanMs": 30_000, "initialHp": 75,
+                     "pickaxeLevel": equipped_level,
+                     "miningDamageUnitsPerMs": MINING_DAMAGE_UNITS_PER_MS[equipped_level],
+                     "minBleAnimationIntervalMs": MIN_BLE_ANIMATION_INTERVAL_MS},
+    }
+    db.execute("""INSERT INTO attempts (
+        session_id,user_id,sensor_id,request_id,core_version,status,started_at,
+        gps_deadline,snapshot) VALUES (?,?,?,?,?,'GPS_PENDING',?,?,?)""",
+        (session_id, user_id, body.sensorId, request_id, body.coreRuleVersion,
+         stamp, add_ms(stamp, GPS_MS), json.dumps(snapshot)))
+    mission_audit.record_start(db, actor, request_id, sensor_id, stamp, "APPROVED", selection, session_id)
+    return session_view(db, find_attempt(db, user_id, session_id), stamp)
 
 
 @app.get("/api/v1/attempts/{sessionId}")
@@ -810,37 +856,47 @@ def accept_gps(session_id, user_id, body, received):
     with closing(open_database()) as db, db:
         prepare_attempts(db)
         advance_attempts(db, received)
-        row = find_attempt(db, user_id, session_id)
-        if row is None:
-            return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
-        canonical = body.model_dump_json()
-        if row["gps_request"]:
-            if row["gps_request"] == canonical:
-                return session_view(db, row, now())
-            if json.loads(row["gps_request"])["requestId"] == str(body.requestId):
-                return error(409, "IDEMPOTENCY_CONFLICT", "요청 ID의 내용이 달라졌습니다.")
-        if row["reason"] == "GPS_EXPIRED":
-            return session_view(db, row, now())
-        if row["status"] != "GPS_PENDING":
-            return error(409, "SESSION_CLOSED", "GPS 인증 대기 상태가 아닙니다.")
-        snapshot = json.loads(row["snapshot"])
-        settings = snapshot["settings"]
-        age_ms = (datetime.fromisoformat(received) - body.measuredAt).total_seconds() * 1000
-        distance = distance_m(body, snapshot["sensorBinding"])
-        if (body.fixAgeMs > settings["maxFixAgeMs"] or not 0 <= age_ms <= settings["maxFixAgeMs"]
-                or body.accuracyMeters > settings["startAccuracyMeters"]
-                or distance > settings["startRadiusMeters"]):
-            return error(422, "GPS_FIX_INVALID", "위치 거리, 정확도 또는 측정 시각을 확인하세요.")
-        snapshot["gpsCoordinateProof"] = {
-            "coordinateVersion": snapshot["sensorBinding"].get("coordinateVersion"),
-            "distanceMeters": distance, "method": "HAVERSINE", "earthRadiusMeters": EARTH_RADIUS_M,
-        }
-        active_deadline = add_ms(received, settings["activeLimitMs"])
-        db.execute("""UPDATE attempts SET status='ACTIVE',gps_at=?,active_deadline=?,
-            submission_deadline=?,gps_request=?,snapshot=? WHERE session_id=?""",
-            (received, active_deadline, add_ms(active_deadline, settings["submissionGraceMs"]),
-             canonical, json.dumps(snapshot), session_id))
-        return session_view(db, find_attempt(db, user_id, session_id), now())
+        return decide_attempt_request(
+            db, user_id, "GPS", body.requestId, {"sessionId": session_id, **body.model_dump(mode="json")},
+            lambda: decide_gps_request(db, session_id, user_id, body, received),
+        )
+
+
+def decide_gps_request(db, session_id, user_id, body, received):
+    canonical = body.model_dump_json()
+    legacy = db.execute("""SELECT * FROM attempts
+        WHERE user_id=? AND json_extract(gps_request,'$.requestId')=?
+        ORDER BY (session_id=?) DESC, started_at, session_id LIMIT 1""",
+        (user_id, str(body.requestId), session_id)).fetchone()
+    if legacy:
+        if legacy["session_id"] == session_id and legacy["gps_request"] == canonical:
+            return session_view(db, legacy, now())
+        return error(409, "IDEMPOTENCY_CONFLICT", "요청 ID의 내용이 달라졌습니다.")
+    row = find_attempt(db, user_id, session_id)
+    if row is None:
+        return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
+    if row["reason"] == "GPS_EXPIRED":
+        return session_view(db, row, now())
+    if row["status"] != "GPS_PENDING":
+        return error(409, "SESSION_CLOSED", "GPS 인증 대기 상태가 아닙니다.")
+    snapshot = json.loads(row["snapshot"])
+    settings = snapshot["settings"]
+    age_ms = (datetime.fromisoformat(received) - body.measuredAt).total_seconds() * 1000
+    distance = distance_m(body, snapshot["sensorBinding"])
+    if (body.fixAgeMs > settings["maxFixAgeMs"] or not 0 <= age_ms <= settings["maxFixAgeMs"]
+            or body.accuracyMeters > settings["startAccuracyMeters"]
+            or distance > settings["startRadiusMeters"]):
+        return error(422, "GPS_FIX_INVALID", "위치 거리, 정확도 또는 측정 시각을 확인하세요.")
+    snapshot["gpsCoordinateProof"] = {
+        "coordinateVersion": snapshot["sensorBinding"].get("coordinateVersion"),
+        "distanceMeters": distance, "method": "HAVERSINE", "earthRadiusMeters": EARTH_RADIUS_M,
+    }
+    active_deadline = add_ms(received, settings["activeLimitMs"])
+    db.execute("""UPDATE attempts SET status='ACTIVE',gps_at=?,active_deadline=?,
+        submission_deadline=?,gps_request=?,snapshot=? WHERE session_id=?""",
+        (received, active_deadline, add_ms(active_deadline, settings["submissionGraceMs"]),
+         canonical, json.dumps(snapshot), session_id))
+    return session_view(db, find_attempt(db, user_id, session_id), now())
 
 
 class ObservationFix(BaseModel):
@@ -1263,15 +1319,15 @@ def submit_completion(sessionId: str, body: CompletionSubmission, credentials=De
         return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
     try:
         with attempt_arrival(_completion_and_termination_arrivals, sessionId, credentials) as received:
-            account = get_account(credentials)
-            if account is None:
-                return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
-            user_id = account["user_id"]
             try:
+                account = get_account(credentials)
+                if account is None:
+                    return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
+                user_id = account["user_id"]
                 rejected = record_completion_receipt(sessionId, user_id, body, received)
             except sqlite3.OperationalError as exc:
                 if retryable_storage_failure(exc):
-                    defer_completion_receipt(sessionId, user_id, body, received, credentials)
+                    defer_completion_receipt(sessionId, body, received, credentials)
                 raise
             if rejected is not None:
                 return rejected
@@ -1303,49 +1359,49 @@ def completion_receipt(body, received):
     return {"receivedAt": received, "payloadHash": completion_payload_hash(body)}
 
 
-def defer_completion_receipt(session_id, user_id, body, received, credentials):
-    """Keep one authenticated arrival per open session while its DB cannot write."""
-    path = database_path().resolve()
+def completion_versions_hash(core_version, settings_version, rule_version):
+    return digest(json.dumps([core_version, settings_version, rule_version]))
+
+
+def defer_completion_receipt(session_id, body, received, credentials):
+    """Stage receipt metadata even when the main DB cannot authenticate a read."""
     try:
-        # In rollback-journal mode a writer's commit can briefly block readers too.
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-            db.row_factory = sqlite3.Row
-            row = find_attempt(db, user_id, session_id)
-    except sqlite3.OperationalError as exc:
-        if not retryable_storage_failure(exc):
-            raise
-        return
-    if row is None or row["status"] not in ("ACTIVE", "SUBMISSION_GRACE") or received > row["submission_deadline"]:
-        return
-    snapshot = json.loads(row["snapshot"])
-    if snapshot.get("completionReceipt") or snapshot.get("completion") or not completion_versions_match(row, snapshot, body):
-        return
-    with _attempt_arrivals_changed:
-        _deferred_completion_receipts.setdefault(
-            (path, session_id, user_id), (digest(credentials.credentials), completion_receipt(body, received)),
+        completion_receipt_journal.save(
+            database_path(), session_id, digest(credentials.credentials),
+            completion_versions_hash(body.coreRuleVersion, body.settingsVersion, body.ruleVersion),
+            received, completion_payload_hash(body),
         )
+    except (OSError, sqlite3.Error):
+        logger.exception("Could not persist a deferred completion receipt")
 
 
-def flush_deferred_completion_receipts(db):
-    """Run first under the write lock. Retain each receipt until a later transaction sees it committed."""
-    with _attempt_arrivals_changed:
-        pending = tuple(_deferred_completion_receipts.items())
-    if not pending:
-        return
-    path = database_path().resolve()
-    for key, (_, receipt) in pending:
-        target, session_id, user_id = key
-        if target != path:
+def discard_applied_completion_receipts(db):
+    # At BEGIN IMMEDIATE, these acknowledgements are from committed transactions.
+    ids = db.execute("SELECT receipt_id FROM completion_receipt_journal_applied").fetchall()
+    if ids:
+        completion_receipt_journal.discard(database_path(), ids)
+        db.executemany("DELETE FROM completion_receipt_journal_applied WHERE receipt_id=?", ids)
+
+
+def restore_deferred_completion_receipts(db):
+    for pending in completion_receipt_journal.pending(database_path()):
+        applied = db.execute("""INSERT OR IGNORE INTO completion_receipt_journal_applied (receipt_id)
+            VALUES (?)""", (pending["receipt_id"],))
+        if not applied.rowcount:
             continue
-        row = find_attempt(db, user_id, session_id)
-        if row is not None and row["status"] in ("ACTIVE", "SUBMISSION_GRACE"):
-            snapshot = json.loads(row["snapshot"])
-            if not snapshot.get("completionReceipt") and not snapshot.get("completion"):
-                snapshot["completionReceipt"] = receipt
-                db.execute("UPDATE attempts SET snapshot=? WHERE session_id=?", (json.dumps(snapshot), session_id))
-                continue
-        with _attempt_arrivals_changed:
-            _deferred_completion_receipts.pop(key, None)
+        # Ownership, versions and the original deadline must be checked under the main DB lock.
+        row = db.execute("""SELECT a.* FROM attempts AS a JOIN accounts AS u ON u.user_id=a.user_id
+            WHERE a.session_id=? AND u.token_hash=?""", (pending["session_id"], pending["token_hash"])).fetchone()
+        if (row is None or row["status"] not in ("ACTIVE", "SUBMISSION_GRACE")
+                or pending["received_at"] > row["submission_deadline"]):
+            continue
+        snapshot = json.loads(row["snapshot"])
+        settings = snapshot["settings"]
+        versions = completion_versions_hash(row["core_version"], settings["version"], settings["ruleVersion"])
+        if snapshot.get("completionReceipt") or snapshot.get("completion") or pending["versions_hash"] != versions:
+            continue
+        snapshot["completionReceipt"] = {"receivedAt": pending["received_at"], "payloadHash": pending["payload_hash"]}
+        db.execute("UPDATE attempts SET snapshot=? WHERE session_id=?", (json.dumps(snapshot), row["session_id"]))
 
 
 def completion_closed(row):
