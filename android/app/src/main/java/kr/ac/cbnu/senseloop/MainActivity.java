@@ -105,6 +105,7 @@ public class MainActivity extends Activity {
     private UiIntegrationContract.MissionItem liveSelectedMission;
     private List<UiIntegrationContract.MissionItem> liveRecommended;
     private List<UiIntegrationContract.MissionItem> liveManual;
+    private AlertDialog cooldownDialog;
     private boolean gameLoadFailed;
     private boolean recommendedLoadFailed;
     private boolean manualLoadFailed;
@@ -124,10 +125,7 @@ public class MainActivity extends Activity {
             resetMiningDisplay();
             pendingStartRequestId = null;
             show(Screen.MISSIONS);
-            dispatch(UiIntegrationContract.Event.LOAD_GAME, "");
             dispatch(UiIntegrationContract.Event.RESTORE_SESSIONS, "");
-            dispatch(UiIntegrationContract.Event.LOAD_RECOMMENDED, "");
-            dispatch(UiIntegrationContract.Event.LOAD_MANUAL, "");
         }
     }
 
@@ -219,6 +217,10 @@ public class MainActivity extends Activity {
                     }
                 }
                 bindDetail();
+                if (cooldownDialog != null && liveSelectedMission != null
+                        && liveSelectedMission.cooldownRemainingMs > 0) {
+                    cooldownDialog.setMessage(missionAvailability(liveSelectedMission));
+                }
             }
         });
     }
@@ -374,11 +376,27 @@ public class MainActivity extends Activity {
                 case "MONSTER_CAPACITY_REACHED": notice = "보관함이 가득 찼어요. 빈자리를 만들어 주세요."; break;
                 case "CONFIG_VERSION_MISMATCH": notice = "앱을 업데이트한 뒤 다시 시도해 주세요."; break;
                 case "MISSION_COOLDOWN":
+                    notice = liveSelectedMission != null && liveSelectedMission.cooldownRemainingMs > 0
+                            ? missionAvailability(liveSelectedMission)
+                            : "이곳은 다음 탐험을 준비 중이에요. 목록에서 남은 대기 시간을 확인해 주세요.";
+                    break;
                 case "MISSION_UNAVAILABLE": notice = "지금은 이곳을 탐험할 수 없어요. 다른 장소를 골라 보세요."; break;
                 default: notice = "탐험을 시작하지 못했어요. 잠시 후 다시 시도해 주세요.";
             }
-            new AlertDialog.Builder(this).setTitle("탐험을 시작할 수 없어요").setMessage(notice)
-                    .setPositiveButton("확인", null).show();
+            AlertDialog dialog = new AlertDialog.Builder(this).setTitle("탐험을 시작할 수 없어요")
+                    .setMessage(notice).setPositiveButton("확인", null).create();
+            if ("MISSION_COOLDOWN".equals(backendErrorCode)) {
+                cooldownDialog = dialog;
+                dialog.setOnDismissListener(ignored -> {
+                    if (cooldownDialog == dialog) cooldownDialog = null;
+                });
+            }
+            dialog.show();
+            if ("MISSION_COOLDOWN".equals(backendErrorCode) || "MISSION_UNAVAILABLE".equals(backendErrorCode)) {
+                liveSelectedMission = null;
+                bindDetail();
+                reloadExplorationLists();
+            }
         });
     }
 
@@ -512,7 +530,10 @@ public class MainActivity extends Activity {
         updateBottomNavigation(next);
         bindGameHud();
         switch (next) {
-            case MISSIONS: bindMissions(); break;
+            case MISSIONS:
+                reloadExplorationLists();
+                bindMissions();
+                break;
             case DETAIL: bindDetail(); break;
             case GPS: bindGps(); break;
             case MINING: bindMining(); break;
@@ -568,12 +589,26 @@ public class MainActivity extends Activity {
         renderMissionList();
     }
 
+    /** Refresh only on navigation, never from data-binding callbacks. */
+    private void reloadExplorationLists() {
+        if (integrations == null) return;
+        liveRecommended = null;
+        liveManual = null;
+        liveSelectedMission = null;
+        dispatch(UiIntegrationContract.Event.LOAD_GAME, "");
+        dispatch(UiIntegrationContract.Event.LOAD_RECOMMENDED, "");
+        dispatch(UiIntegrationContract.Event.LOAD_MANUAL, "");
+    }
+
     private void selectMissionTab(boolean manual) {
         manualTab = manual;
-        renderMissionList();
-        if (integrations != null && (manual ? liveManual : liveRecommended) == null) {
+        if (integrations != null) {
+            if (manual) liveManual = null;
+            else liveRecommended = null;
+            dispatch(UiIntegrationContract.Event.LOAD_GAME, "");
             dispatch(manual ? UiIntegrationContract.Event.LOAD_MANUAL : UiIntegrationContract.Event.LOAD_RECOMMENDED, "");
         }
+        renderMissionList();
     }
 
     private void renderMissionList() {
@@ -646,11 +681,12 @@ public class MainActivity extends Activity {
     }
 
     private String missionAvailability(UiIntegrationContract.MissionItem item) {
-        if (item.eligible) return "이곳에서 알을 찾아보세요.";
         if (item.cooldownRemainingMs > 0) {
             long minutes = (item.cooldownRemainingMs + 59_999) / 60_000;
             return "약 " + minutes + "분 후에 다시 탐험할 수 있어요.";
         }
+        if ("MISSION_COOLDOWN".equals(item.unavailableReason)) return "다음 탐험을 준비 중이에요. 잠시 후 다시 확인해 주세요.";
+        if (UiMissionPolicy.canSelect(item)) return "이곳에서 알을 찾아보세요.";
         if ("SESSION_ALREADY_OCCUPIED".equals(item.unavailableReason)) return "진행 중인 탐험을 먼저 확인해 주세요.";
         if ("MONSTER_CAPACITY_REACHED".equals(item.unavailableReason)) return "몬스터 보관함이 가득 찼어요.";
         return "지금은 이곳을 탐험할 수 없어요.";
@@ -663,14 +699,16 @@ public class MainActivity extends Activity {
             start.setText("탐험 미리보기");
         } else {
             UiIntegrationContract.MissionItem item = liveSelectedMission;
-            boolean ready = item != null && item.eligible && liveGame != null
+            boolean ready = UiMissionPolicy.canSelect(item) && liveGame != null
                     && liveGame.activeSessionId == null && liveGame.ownedCount + liveGame.reservedCount < 20
                     && pendingStartRequestId == null && !explorationLoadFailed();
             start.setEnabled(ready);
             start.setText(pendingStartRequestId == null ? "탐험 시작" : "탐험 준비 중…");
             if (explorationLoadFailed()) {
                 setText(R.id.txtExploreDirections, "탐험 목록으로 돌아가 연결을 다시 시도해 주세요.");
-            } else if (item != null && !item.eligible) {
+            } else if (item == null) {
+                setText(R.id.txtExploreDirections, "탐험 가능 여부를 확인하고 있어요.");
+            } else if (!UiMissionPolicy.canSelect(item)) {
                 setText(R.id.txtExploreDirections, missionAvailability(item));
             } else if (liveGame != null && liveGame.activeSessionId != null) {
                 setText(R.id.txtExploreDirections, "진행 중인 탐험을 먼저 확인해 주세요.");
@@ -694,7 +732,10 @@ public class MainActivity extends Activity {
             show(Screen.GPS);
             return;
         }
-        if (pendingStartRequestId != null || selectedSensor == null) return;
+        if (pendingStartRequestId != null || selectedSensor == null
+                || !UiMissionPolicy.canSelect(liveSelectedMission) || explorationLoadFailed()
+                || liveGame == null || liveGame.activeSessionId != null
+                || liveGame.ownedCount + liveGame.reservedCount >= 20) return;
         if (!CorePermissions.granted(this)) {
             new AlertDialog.Builder(this)
                     .setTitle("탐험에 필요한 권한")
@@ -923,11 +964,6 @@ public class MainActivity extends Activity {
 
     private void exploreAgain() {
         show(Screen.MISSIONS);
-        if (integrations != null) {
-            dispatch(UiIntegrationContract.Event.LOAD_GAME, "");
-            dispatch(UiIntegrationContract.Event.LOAD_RECOMMENDED, "");
-            if (manualTab) dispatch(UiIntegrationContract.Event.LOAD_MANUAL, "");
-        }
     }
 
     private boolean debugBuild() {
@@ -1420,23 +1456,39 @@ public class MainActivity extends Activity {
             egg.setScaleY(1f);
         }
         View pickaxe = findViewById(R.id.imgMiningPickaxe);
-        if (pickaxe != null) pickaxe.setRotation(0f);
+        if (pickaxe != null) {
+            pickaxe.setRotation(0f);
+            pickaxe.setTranslationX(0f);
+            pickaxe.setTranslationY(0f);
+        }
     }
 
     private void animateEggImpact() {
         ImageView egg = findViewById(R.id.imgEgg);
         if (egg == null) return;
         if (impactAnimation != null) impactAnimation.cancel();
-        ObjectAnimator left = ObjectAnimator.ofFloat(egg, View.TRANSLATION_X, 0f, -dp(8), dp(8), 0f);
+        View pickaxe = findViewById(R.id.imgMiningPickaxe);
+        if (pickaxe == null) return;
+        egg.setTranslationX(0f);
+        egg.setScaleX(1f);
+        egg.setScaleY(1f);
+        // The tool rests beside the egg; its head moves into the shell before it shakes.
+        ObjectAnimator left = ObjectAnimator.ofFloat(egg, View.TRANSLATION_X, 0f, -dp(6), dp(6), 0f);
         ObjectAnimator scaleX = ObjectAnimator.ofFloat(egg, View.SCALE_X, 1f, .94f, 1f);
         ObjectAnimator scaleY = ObjectAnimator.ofFloat(egg, View.SCALE_Y, 1f, .94f, 1f);
-        AnimatorSet set = new AnimatorSet();
-        impactAnimation = set;
-        View pickaxe = findViewById(R.id.imgMiningPickaxe);
-        set.playTogether(left, scaleX, scaleY,
-                ObjectAnimator.ofFloat(pickaxe, View.ROTATION, 0f, -35f, 12f, 0f));
-        set.setDuration(260L);
-        set.start();
+        AnimatorSet shake = new AnimatorSet();
+        shake.playTogether(left, scaleX, scaleY);
+        shake.setStartDelay(110L);
+        shake.setDuration(150L);
+        AnimatorSet swing = new AnimatorSet();
+        swing.playTogether(
+                ObjectAnimator.ofFloat(pickaxe, View.ROTATION, 0f, -22f, 0f),
+                ObjectAnimator.ofFloat(pickaxe, View.TRANSLATION_X, 0f, -dp(36), 0f),
+                ObjectAnimator.ofFloat(pickaxe, View.TRANSLATION_Y, 0f, dp(12), 0f));
+        swing.setDuration(260L);
+        impactAnimation = new AnimatorSet();
+        impactAnimation.playTogether(swing, shake);
+        impactAnimation.start();
     }
 
     private void animateRewardReveal() {
@@ -1473,7 +1525,7 @@ public class MainActivity extends Activity {
         }
         new AlertDialog.Builder(this).setTitle("탐험을 그만둘까요?")
                 .setMessage("지금 그만두면 이 알을 부화시킬 수 없어요.")
-                .setNegativeButton("계속하기", null)
+                .setNegativeButton("닫기", null)
                 .setPositiveButton("그만두기", (dialog, button) -> {
                     if (integrations != null) {
                         dispatch(UiIntegrationContract.Event.CANCEL_ORIGINAL_SESSION, activeSessionId);
