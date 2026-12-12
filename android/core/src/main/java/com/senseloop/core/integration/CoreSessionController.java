@@ -54,7 +54,7 @@ import java.util.concurrent.RejectedExecutionException;
  *   2·3·5·10·30·60초 간격으로 다시 조회한다(PENDING_REFRESH_DELAYS_MS). 최종 상태를 받으면 멈춘다.
  *
  * Research 업로드: setResearchUploader로 켠 빌드에서만 현장 세션의 대상 측정을 연구실 큐에 넣고 tick마다 보낸다.
- *   항목 상태를 SenseLoop 서버에 따로 보고하는 /research-upload-status는 아직 하지 않는다.
+ *   항목 상태의 별도 SenseLoop 보고는 앱의 ResearchStatusReporter가 처리한다.
  * 하지 않는 일: 진행 중 세션의 자동 채굴 재개(금지, FR-68).
  */
 public final class CoreSessionController {

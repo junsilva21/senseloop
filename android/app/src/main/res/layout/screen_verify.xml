@@ -1,59 +1,16 @@
-<?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent" android:layout_height="match_parent"
-    android:fillViewport="true">
-
-    <LinearLayout
-        android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:orientation="vertical" android:padding="20dp">
-
-        <TextView
-            android:id="@+id/txtVerifyHeading" style="@style/PlayHeading"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:layout_marginTop="10dp" android:gravity="center" />
-
-        <FrameLayout
-            android:id="@+id/waitingEggPanel"
-            android:layout_width="match_parent" android:layout_height="212dp"
-            android:layout_marginTop="14dp" android:background="@drawable/bg_explore_hero">
-
-            <ImageView
-                android:id="@+id/imgWaitingEgg" android:layout_width="170dp"
-                android:layout_height="170dp" android:layout_gravity="center"
-                android:background="@drawable/bg_egg_glow" android:contentDescription="금이 간 알"
-                android:padding="12dp" android:scaleType="fitCenter" android:src="@drawable/egg_3" />
-        </FrameLayout>
-
-        <ProgressBar
-            android:id="@+id/progressSubmitting"
-            android:layout_width="42dp" android:layout_height="42dp"
-            android:layout_gravity="center_horizontal" android:layout_marginTop="16dp"
-            android:importantForAccessibility="no" android:visibility="gone" />
-
-        <TextView
-            android:id="@+id/txtVerifyGuidance" style="@style/UiText"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:layout_marginTop="16dp" android:gravity="center"
-            android:accessibilityLiveRegion="polite" />
-
-        <Button
-            android:id="@+id/btnRefresh" style="@style/UiPrimaryButton"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:layout_marginTop="14dp" android:text="결과 확인" />
-
-        <Button
-            android:id="@+id/btnSubmitProof" style="@style/UiSecondaryButton"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="탐험 결과 다시 보내기" android:visibility="gone" />
-
-        <Button
-            android:id="@+id/btnCancelVerify" style="@style/UiSecondaryButton"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="탐험 그만두기" android:visibility="gone" />
-
-        <Button
-            android:id="@+id/btnVerifyMissions" style="@style/UiSecondaryButton"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="탐험 목록" android:visibility="gone" />
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:background="@color/background">
+  <ScrollView android:layout_width="match_parent" android:layout_height="match_parent" android:fillViewport="true">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
+      <TextView android:id="@+id/txtVerifyHeading" style="@style/PlayHeading" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:gravity="start" android:padding="0dp" />
+      <FrameLayout android:id="@+id/waitingEggPanel" android:layout_width="match_parent" android:layout_height="290dp" android:layout_marginTop="14dp">
+        <ImageView android:id="@+id/imgWaitingEgg" android:layout_width="224dp" android:layout_height="224dp" android:layout_gravity="center|bottom" android:background="@drawable/bg_egg_glow" android:contentDescription="금이 간 알" android:padding="12dp" android:scaleType="fitCenter" android:src="@drawable/egg_3" android:layout_marginBottom="12dp" />
+      </FrameLayout>
+      <ProgressBar android:id="@+id/progressSubmitting" android:layout_width="42dp" android:layout_height="42dp" android:layout_gravity="center_horizontal" android:layout_marginTop="16dp" android:importantForAccessibility="no" android:visibility="gone" />
+      <TextView android:id="@+id/txtVerifyGuidance" style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="16dp" android:gravity="center" android:accessibilityLiveRegion="polite" android:background="@drawable/bg_panel" android:padding="10dp" />
+      <Button android:id="@+id/btnRefresh" style="@style/UiPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp" android:text="결과 확인" />
+      <Button android:id="@+id/btnSubmitProof" style="@style/UiSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="탐험 결과 다시 보내기" android:visibility="gone" />
+      <Button android:id="@+id/btnCancelVerify" style="@style/UiSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="탐험 그만두기" android:visibility="gone" />
+      <Button android:id="@+id/btnVerifyMissions" style="@style/UiSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="탐험 목록" android:visibility="gone" />
     </LinearLayout>
-</ScrollView>
+  </ScrollView>
+</FrameLayout>

@@ -11,7 +11,7 @@ from html import escape
 from urllib.parse import urlencode
 
 from admin_field_missions import aware_time, column_names, dl, local_stamp, text
-from sensor_analysis.history import history_row_fingerprint
+from history_page_payload import RETAINED_PREFIX, page_members
 from sensor_read_model import has_table
 
 STORE_VERSION = "analysis-reason-history-1"
@@ -257,6 +257,10 @@ class SourceCheck:
                 return "원세션 기록 있음"
             if not self.has("observations",("session_id","event_id")):
                 return "관측 원본 저장 구조 미확인"
+            if self.has("observation_raw_retention",("session_id","event_id")) and db.execute(
+                "SELECT 1 FROM observation_raw_retention WHERE session_id=? AND event_id=?", (session,keys[1]),
+            ).fetchone():
+                return "Raw 보존 만료 · 관측 요약 유지"
             exists=db.execute("SELECT 1 FROM observations WHERE session_id=? AND event_id=?",
                               (session,keys[1])).fetchone()
             return "관측 원본 행 있음" if exists else "참조 관측 원본 없음 · 미보존/누락 여부 미확인"
@@ -273,6 +277,12 @@ class SourceCheck:
             if not count:
                 return "참조 수집창 원본 페이지 없음 · 미보존/누락 여부 미확인"
             if lo==1 and hi==count and finals==1 and last==hi:
+                if self.has("history_sync_pages",("rows_json",)) and db.execute(
+                    """SELECT 1 FROM history_sync_pages
+                       WHERE window_key=? AND substr(rows_json,1,?)=? LIMIT 1""",
+                    (window,len(RETAINED_PREFIX),RETAINED_PREFIX),
+                ).fetchone():
+                    return "수집창 커서 연결 확인 · Raw 보존 만료"
                 return "참조 수집창 원본 페이지 연결 확인"
             return "참조 수집창 원본 페이지 일부만 확인"
         if kind=="fingerprint":
@@ -294,10 +304,9 @@ class SourceCheck:
                 return "최초 저장 원본 페이지 없음 · 미보존/누락 여부 미확인"
             if page[0] is None:
                 return "원본 페이지 크기 제한으로 확인 보류"
-            entries=json.loads(page[0])
-            if isinstance(entries,list) and any(isinstance(item,dict) and history_row_fingerprint(item)==fp
-                                                for item in entries):
-                return "최초 저장 원본 측정 확인"
+            retained, entries=page_members(page[0])
+            if fp in entries:
+                return "Raw 보존 만료 · 최초 평가 참조 유지" if retained else "최초 저장 원본 측정 확인"
             return "최초 저장 페이지에서 원본 측정 미확인"
         return "원본 참조 미확인"
 

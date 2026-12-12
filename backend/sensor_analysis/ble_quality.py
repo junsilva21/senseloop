@@ -7,10 +7,11 @@ timestamp-invalid packet can warn, but cannot contribute independent samples.
 
 from dataclasses import dataclass
 from decimal import Decimal
+from hashlib import sha256
 
 from known_sensor_issues import apply_registered_zero_rules
 from sensor_analysis.ble_timestamp import aware_timestamp, measurement_time_evidence, service_data
-from sensor_analysis.history import Field, HistoryRow, SENSORS, check_value, history_row_fingerprint
+from sensor_analysis.history import Field, HistoryRow, SENSORS, check_value
 from sensor_analysis.quality import QualityReport, evaluate_measurement_quality
 
 BLE_INPUT_RULE_VERSION = "field-ble-input-2026-11-24"
@@ -85,11 +86,17 @@ class BleQualityReplay:
     references: dict[str, tuple[str, str]]
 
 
+def ble_frame_fingerprint(raw):
+    if "serviceDataHash" in raw:
+        return raw["serviceDataHash"]
+    return sha256(raw["serviceData"].encode("ascii")).hexdigest()
+
+
 def _identity(row):
     # Same actual sample, irrespective of which device/session advertised it.
     # Keep contradictory data at the same timestamp for ambiguity evaluation.
     if row.measured_at is None:
-        return (row.sensor, row.gas_kind, row.raw["serviceData"],
+        return (row.sensor, row.gas_kind, ble_frame_fingerprint(row.raw),
                 row.raw["measuredAt"], row.input_errors)
     return (row.sensor, row.gas_kind, row.measured_at,
             row.temperature, row.gas)
@@ -115,6 +122,6 @@ def replay_ble_quality(rows, *, as_of):
     report = evaluate_measurement_quality(
         accepted, as_of=max(row.evaluated_at for row in accepted),
     )
-    references = {history_row_fingerprint(row.raw): (row.raw["sessionId"], row.raw["eventId"])
+    references = {row.fingerprint: (row.raw["sessionId"], row.raw["eventId"])
                   for row in accepted}
     return BleQualityReplay(report, references)

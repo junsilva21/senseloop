@@ -5,6 +5,7 @@ import android.database.SQLException;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteStatement;
 
+import com.senseloop.core.research.ResearchStatusReporter;
 import com.senseloop.core.research.ResearchUpload;
 import com.senseloop.core.research.ResearchUploadStore;
 
@@ -18,7 +19,7 @@ import java.util.List;
  * - update는 상태 관련 열만 바꾼다. 요청 값·clientUploadId·seq·세션·원측정 시각이 저장된 값과 다르면 바꾸지 않고 예외를 던진다.
  * - 각 메서드는 SQL 문 하나를 실행하고 커밋 뒤에 돌아온다. 그래서 SENDING 표시는 요청을 보내기 전에 파일에 남는다.
  */
-public final class SqliteResearchUploadStore implements ResearchUploadStore {
+public final class SqliteResearchUploadStore implements ResearchUploadStore, ResearchStatusReporter.Store {
     private static final String COLUMNS = "measurement_id, client_upload_id, seq, session_id, sensor, mac, temp, co2, "
             + "time_unix, rssi, measured_at_epoch_ms, state, failed_attempts, status_revision, status_at_epoch_ms, "
             + "record_id, error_detail";
@@ -36,16 +37,46 @@ public final class SqliteResearchUploadStore implements ResearchUploadStore {
         Cursor c = db().rawQuery("SELECT " + COLUMNS + " FROM " + CoreDatabase.RESEARCH + " ORDER BY seq", null);
         try {
             while (c.moveToNext()) {
-                out.add(new ResearchUpload(c.getString(1), c.getString(0), c.getLong(2), nullableString(c, 3),
-                        c.getString(4), c.getString(5), c.getString(6), c.getLong(7), c.getLong(8),
-                        c.isNull(9) ? null : (int) c.getLong(9), c.getLong(10),
-                        ResearchUpload.State.valueOf(c.getString(11)), (int) c.getLong(12), c.getLong(13),
-                        c.isNull(14) ? null : c.getLong(14), nullableString(c, 15), nullableString(c, 16)));
+                out.add(readEntry(c));
             }
         } finally {
             c.close();
         }
         return out;
+    }
+
+    @Override
+    public ResearchUpload nextUnreported() {
+        try (Cursor c = db().rawQuery("SELECT " + COLUMNS + " FROM " + CoreDatabase.RESEARCH
+                + " WHERE session_id IS NOT NULL AND session_id <> '' AND report_finished_revision < status_revision"
+                + " ORDER BY seq LIMIT 1", null)) {
+            return c.moveToFirst() ? readEntry(c) : null;
+        }
+    }
+
+    @Override
+    public void finishReport(ResearchUpload entry, String rejection) {
+        SQLiteStatement st = db().compileStatement("UPDATE " + CoreDatabase.RESEARCH
+                + " SET report_finished_revision = ?, report_error = ?"
+                + " WHERE measurement_id = ? AND client_upload_id = ? AND report_finished_revision < ?");
+        try {
+            st.bindLong(1, entry.getStatusRevision());
+            bindNullable(st, 2, rejection);
+            st.bindString(3, entry.getMeasurementId());
+            st.bindString(4, entry.getClientUploadId());
+            st.bindLong(5, entry.getStatusRevision());
+            st.executeUpdateDelete();
+        } finally {
+            st.close();
+        }
+    }
+
+    private static ResearchUpload readEntry(Cursor c) {
+        return new ResearchUpload(c.getString(1), c.getString(0), c.getLong(2), nullableString(c, 3),
+                c.getString(4), c.getString(5), c.getString(6), c.getLong(7), c.getLong(8),
+                c.isNull(9) ? null : (int) c.getLong(9), c.getLong(10),
+                ResearchUpload.State.valueOf(c.getString(11)), (int) c.getLong(12), c.getLong(13),
+                c.isNull(14) ? null : c.getLong(14), nullableString(c, 15), nullableString(c, 16));
     }
 
     @Override

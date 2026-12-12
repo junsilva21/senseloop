@@ -35,15 +35,22 @@ public final class ResearchUploader {
     private final ResearchApi api;
     private final String sender;
     private final Executor executor;
+    private final ResearchStatusReporter statusReporter;
     private final ConcurrentLinkedQueue<Done> done = new ConcurrentLinkedQueue<Done>();
 
     public ResearchUploader(ResearchUploadQueue queue, ResearchApi api, String sender, Executor executor) {
+        this(queue, api, sender, executor, null);
+    }
+
+    public ResearchUploader(ResearchUploadQueue queue, ResearchApi api, String sender, Executor executor,
+                            ResearchStatusReporter statusReporter) {
         if (queue == null || api == null || executor == null) throw new IllegalArgumentException("필수 인자 누락");
         if (sender == null || sender.isEmpty()) throw new IllegalArgumentException("sender");
         this.queue = queue;
         this.api = api;
         this.sender = sender;
         this.executor = executor;
+        this.statusReporter = statusReporter;
     }
 
     /** BLE 측정 한 건을 큐 대상인지 판정해 넣는다. */
@@ -55,6 +62,7 @@ public final class ResearchUploader {
     /** 끝난 요청의 결과를 반영하고, 보낼 수 있으면 다음 한 건을 보낸다. */
     public void pump() {
         applyDone();
+        if (statusReporter != null) statusReporter.pump();
         final ResearchUpload next = queue.next();
         if (next == null) return;
         try {

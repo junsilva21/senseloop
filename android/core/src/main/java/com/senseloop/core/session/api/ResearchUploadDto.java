@@ -1,5 +1,8 @@
 package com.senseloop.core.session.api;
 
+import com.senseloop.core.ble.api.ApiFormats;
+import com.senseloop.core.session.ResearchUploadState;
+
 /**
  * Backend API v1.3 §6·§8 ResearchUpload.
  * clientUploadId·measurementId·measuredAt·statusRevision·status·reportedAt·recordId(string|null).
@@ -22,5 +25,12 @@ public final class ResearchUploadDto {
         this.status = status;
         this.reportedAt = reportedAt;
         this.recordId = recordId;
+    }
+
+    public static ResearchUploadDto fromState(ResearchUploadState state) {
+        return new ResearchUploadDto(state.getClientUploadId(), state.getMeasurementId(),
+                ApiFormats.rfc3339UtcMillis(state.getMeasuredAtEpochMs()), state.getStatusRevision(),
+                state.getStatus().name(), ApiFormats.rfc3339UtcMillis(state.getReportedAtEpochMs()),
+                state.getRecordId());
     }
 }

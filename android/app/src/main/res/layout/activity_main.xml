@@ -1,143 +1,22 @@
-<?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:orientation="vertical">
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="54dp"
-        android:background="@color/navy_deep"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingStart="20dp"
-        android:paddingEnd="8dp">
-
-        <TextView
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="SenseLoop"
-            android:textColor="@color/white"
-            android:textSize="22sp"
-            android:textStyle="bold" />
-
-        <Button
-            android:id="@+id/btnDeveloper"
-            style="?android:attr/borderlessButtonStyle"
-            android:layout_width="wrap_content"
-            android:layout_height="48dp"
-            android:text="개발"
-            android:textAllCaps="false"
-            android:textColor="@color/white"
-            android:visibility="gone" />
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical">
+  <LinearLayout android:layout_width="match_parent" android:layout_height="54dp" android:background="@color/navy_deep" android:gravity="center_vertical" android:orientation="horizontal" android:paddingStart="20dp" android:paddingEnd="8dp">
+    <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="SenseLoop" android:textColor="@color/white" android:textSize="21sp" android:fontFamily="sans-serif-medium" android:letterSpacing="-0.03" android:textStyle="bold" />
+    <Button android:id="@+id/btnDeveloper" style="?android:attr/borderlessButtonStyle" android:layout_width="wrap_content" android:layout_height="48dp" android:text="개발" android:textAllCaps="false" android:textColor="@color/white" android:visibility="gone" />
+  </LinearLayout>
+  <TextView android:id="@+id/demoBanner" android:layout_width="match_parent" android:layout_height="wrap_content" android:background="@color/background" android:gravity="center" android:padding="5dp" android:text="미리보기" android:textColor="@color/soft" android:textSize="12sp" />
+  <FrameLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
+    <FrameLayout android:id="@+id/contentHost" android:layout_width="match_parent" android:layout_height="match_parent" />
+    <LinearLayout android:id="@+id/stateOverlay" android:layout_width="match_parent" android:layout_height="match_parent" android:background="#F2FFFFFF" android:clickable="true" android:focusable="true" android:gravity="center" android:orientation="vertical" android:padding="32dp" android:visibility="gone">
+      <ImageView android:id="@+id/imgStateIcon" android:layout_width="56dp" android:layout_height="56dp" android:contentDescription="상태 아이콘" android:src="@drawable/icon_loading" />
+      <ProgressBar android:id="@+id/progressState" android:layout_width="48dp" android:layout_height="48dp" android:layout_marginTop="12dp" />
+      <TextView android:id="@+id/txtStateTitle" style="@style/UiSectionTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="16dp" android:gravity="center" android:text="데이터를 불러오는 중" />
+      <TextView android:id="@+id/txtStateMessage" style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:gravity="center" android:text="잠시만 기다려 주세요." />
+      <Button android:id="@+id/btnStateRetry" style="@style/UiPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="16dp" android:text="다시 시도" android:visibility="gone" />
     </LinearLayout>
-
-    <TextView
-        android:id="@+id/demoBanner"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:background="@color/surface"
-        android:gravity="center"
-        android:padding="5dp"
-        android:text="미리보기"
-        android:textColor="@color/soft"
-        android:textSize="12sp" />
-
-    <FrameLayout
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1">
-
-        <FrameLayout
-            android:id="@+id/contentHost"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent" />
-
-        <LinearLayout
-            android:id="@+id/stateOverlay"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:background="#F2FFFFFF"
-            android:clickable="true"
-            android:focusable="true"
-            android:gravity="center"
-            android:orientation="vertical"
-            android:padding="32dp"
-            android:visibility="gone">
-
-            <ImageView
-                android:id="@+id/imgStateIcon"
-                android:layout_width="56dp"
-                android:layout_height="56dp"
-                android:contentDescription="상태 아이콘"
-                android:src="@drawable/icon_loading" />
-
-            <ProgressBar
-                android:id="@+id/progressState"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
-                android:layout_marginTop="12dp" />
-
-            <TextView
-                android:id="@+id/txtStateTitle"
-                style="@style/UiSectionTitle"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="16dp"
-                android:gravity="center"
-                android:text="데이터를 불러오는 중" />
-
-            <TextView
-                android:id="@+id/txtStateMessage"
-                style="@style/UiNote"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:gravity="center"
-                android:text="잠시만 기다려 주세요." />
-
-            <Button
-                android:id="@+id/btnStateRetry"
-                style="@style/UiPrimaryButton"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="16dp"
-                android:text="다시 시도"
-                android:visibility="gone" />
-        </LinearLayout>
-    </FrameLayout>
-
-    <LinearLayout
-        android:id="@+id/bottomBar"
-        android:layout_width="match_parent"
-        android:layout_height="68dp"
-        android:background="@drawable/bg_nav"
-        android:gravity="center"
-        android:orientation="horizontal">
-
-        <Button
-            android:id="@+id/navMissions"
-            style="@style/UiNavButton"
-            android:layout_width="0dp"
-            android:layout_height="match_parent"
-            android:layout_weight="1"
-            android:text="탐험" />
-
-        <Button
-            android:id="@+id/navCollection"
-            style="@style/UiNavButton"
-            android:layout_width="0dp"
-            android:layout_height="match_parent"
-            android:layout_weight="1"
-            android:text="도감" />
-
-        <Button
-            android:id="@+id/navShop"
-            style="@style/UiNavButton"
-            android:layout_width="0dp"
-            android:layout_height="match_parent"
-            android:layout_weight="1"
-            android:text="상점" />
-    </LinearLayout>
+  </FrameLayout>
+  <LinearLayout android:id="@+id/bottomBar" android:layout_width="match_parent" android:layout_height="76dp" android:layout_marginStart="16dp" android:layout_marginEnd="16dp" android:layout_marginBottom="8dp" android:layout_marginTop="6dp" android:background="@drawable/bg_nav" android:gravity="center" android:orientation="horizontal">
+    <Button android:id="@+id/navMissions" style="@style/UiNavButton" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:text="탐험" android:drawableTop="@drawable/nav_compass_pill" android:drawablePadding="2dp" android:paddingTop="8dp" android:paddingBottom="4dp" />
+    <Button android:id="@+id/navCollection" style="@style/UiNavButton" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:text="도감" android:drawableTop="@drawable/nav_book_pill" android:drawablePadding="2dp" android:paddingTop="8dp" android:paddingBottom="4dp" />
+    <Button android:id="@+id/navShop" style="@style/UiNavButton" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:text="상점" android:drawableTop="@drawable/nav_shop_pill" android:drawablePadding="2dp" android:paddingTop="8dp" android:paddingBottom="4dp" />
+  </LinearLayout>
 </LinearLayout>

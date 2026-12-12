@@ -338,8 +338,10 @@ public class ResearchUploadQueueTest {
         assertEquals(ResearchUploadState.Status.NOT_ATTEMPTED, ResearchUploadQueue.toState(p).getStatus());
         assertEquals(ResearchUploadState.Status.PENDING, ResearchUploadQueue.toState(
                 p.withState(ResearchUpload.State.SENDING, 0, null, null, null)).getStatus());
-        assertEquals(ResearchUploadState.Status.FAILED, ResearchUploadQueue.toState(
-                p.withState(ResearchUpload.State.EXPIRED, 0, null, null, "x")).getStatus());
+        ResearchUploadState expired = ResearchUploadQueue.toState(
+                p.withState(ResearchUpload.State.EXPIRED, 0, null, null, "x"));
+        assertEquals(ResearchUploadState.Status.FAILED, expired.getStatus());
+        assertEquals(2L, expired.getStatusRevision());
         assertEquals(ResearchUploadState.Status.UNKNOWN, ResearchUploadQueue.toState(
                 p.withState(ResearchUpload.State.UNKNOWN, 0, null, null, "x")).getStatus());
         ResearchUploadState noTime = ResearchUploadQueue.toState(

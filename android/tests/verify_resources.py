@@ -13,8 +13,9 @@ for f in files:
     except ET.ParseError as e: errors.append(f'INVALID_XML {f}: {e}'); continue
     if f.parent.name == 'layout': names['layout'].add(f.stem)
     elif f.parent.name.startswith('drawable'): names['drawable'].add(f.stem)
+    elif f.parent.name.startswith('color'): names['color'].add(f.stem)
     elif f.parent.name == 'xml': names['xml'].add(f.stem)
-    if f.parent.name == 'values':
+    if f.parent.name.startswith('values'):
         for item in tree.getroot():
             if item.attrib.get('name'):
                 k=item.tag.split('}')[-1]
