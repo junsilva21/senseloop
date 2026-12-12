@@ -117,12 +117,35 @@ Retrofit을 쓰지 않은 이유: Core는 외부 라이브러리 없이 JVM에�
 
 등록이 실패한 이유는 `AccountTokenProvider.lastFailure()`로 볼 수 있다.
 
+## Research 업로드 (연구실 API2)
+
+주소를 준 빌드에서만 켜진다. 기본은 꺼짐이고, 꺼져 있으면 완료 근거의 `researchUploads`는 `[]`다.
+
+```
+# PC Mock 서버로 시험 (실서버로 보내지 않음)
+python android/tools/mock_research_server.py
+adb reverse tcp:10021 tcp:10021
+.\gradlew.bat installDebug -PsenseloopServerUrl=https://161.33.22.54 -PsenseloopResearchUrl=http://127.0.0.1:10021
+
+# sender UUID 확인 (실서버 시험 전에 조장에게 전달)
+adb logcat -s SenseLoopResearch
+```
+
+- 대상: 현장 세션에서 받은 대상 센서 측정 중 온도·CO₂(eCO₂)·측정 시각이 모두 VALID이고 관측 MAC이 있는 것. opensrc3·4의 온도 0은 무효라 빠진다. 서버 시각 기준점이 없어 시각을 검사하지 못한 측정은 넣지 않는다(같은 측정의 다음 광고 때 다시 판정).
+- 중복: 키는 `sensor NN@원 timestamp`. SQLite에 영속 저장해 앱을 다시 켜도 같은 측정을 다시 보내지 않는다. 같은 키에 값이 다르면 충돌로 보고 넣지 않는다.
+- 간격: 한 번에 한 건(결과를 받은 뒤 다음 건), 앱 전체 1초, 같은 센서 10초. 오래된 측정부터 보낸다. 요청이 나가지 않은 실패는 간격 계산에 넣지 않는다.
+- 결과: 200 + `status=success` + `id` → SUCCEEDED. 400 → FAILED(재전송 없음). 응답 시간 초과·끊김·5xx·200인데 본문 이상 → UNKNOWN(재전송 없음). 연결 거절 등 요청이 나가지 않은 것이 확실하면 5초·30초·2분·5분(이후 5분) 뒤 다시 보낸다.
+- 재실행: 보내는 중(SENDING)으로 남은 항목은 UNKNOWN으로 바꾼다. 연구실이 중복을 지우지 않으므로 다시 보내지 않는다.
+- 7일: 원측정 시각부터 7일이 지난 대기 항목은 EXPIRED로 바꾸고 보내지 않는다. 판정에 서버 시각이 필요하므로, 재실행 뒤 서버 시각을 얻기 전에는 전송을 보류하고 시각을 얻은 뒤 만료를 먼저 판정한다.
+- 요청은 별도 스레드 `senseloop-research`에서 보낸다. 연결 3초·응답 10초 제한. 인증 헤더는 보내지 않는다.
+- 전송 방식: `HttpURLConnection`은 JDK와 Android(OkHttp) 모두 전송 계층에서 GET을 다시 보낼 수 있고 끌 방법이 없다. 그래서 `HttpResearchApi`는 소켓에 HTTP/1.1 요청을 직접 한 번만 쓴다. 연결 단계 실패만 NOT_SENT이고, 요청을 쓰기 시작한 뒤의 실패는 UNKNOWN이다(재전송 없음). 소켓을 직접 쓰므로 Android cleartext 정책은 이 요청에 적용되지 않는다.
+
 ## 알려진 한계
 
 - 관측 A 전송(`postObservations`)은 별도 스레드(`senseloop-net`)에서 실행한다. 그래서 관측 요청이 느려도 tick·BLE 입력·완료 근거 동결이 밀리지 않는다. 결과는 Core 스레드(`senseloop-core`)가 다음 tick에서 큐에 반영한다. 어댑터를 끌 때 응답을 기다리던 묶음은 결과를 모르는 실패로 돌려 다음 어댑터가 다시 보낸다.
 - 나머지 호출(시작·GPS 인증·완료 제출·조회·취소·종료 보고)은 여전히 Core 스레드에서 동기로 실행한다. GPS 인증은 ACTIVE 전에, 완료 제출은 근거를 동결한 뒤에, 조회·취소는 사용자 요청 때 일어나므로 완료 근거 동결 시각에 영향을 주지 않는다. 다만 그동안(최대 연결 3초·응답 10초) BLE 광고 처리는 밀린다.
 - 토큰은 SharedPreferences에 평문으로 저장한다(파일 `senseloop_auth`). 시연용 수준이다.
-- 연구실 서버(Research 업로드), `/research-upload-status`는 아직 구현하지 않았다.
+- Research 항목 상태를 SenseLoop 서버에 따로 보고하는 `/research-upload-status`는 아직 구현하지 않았다. 완료 근거의 `researchUploads[]`(동결 순간 스냅샷)만 보낸다.
 - 관측 큐와 완료 근거는 SQLite 파일 `senseloop_core.db`에 저장한다(`CoreDatabase`, `SqliteObservationQueueStore`, `SqliteCompletionEvidenceStore`). 앱을 다시 실행하면 보내지 못한 관측을 원 eventId·같은 본문으로 다시 보내고, 동결(FROZEN)한 완료 근거를 서버가 아직 받는 상태면 같은 본문으로 다시 제출한다. 앱을 지우면 파일도 지워진다.
 - 저장 메서드는 SQL 문 하나를 실행하고 커밋 뒤에 돌아온다. 완료 근거 동결 여유 200ms는 메모리 저장소 기준으로 정한 값이라, 실기기에서 `saveSealed` 시간을 재 볼 필요가 있다.
 - 데이터베이스는 앱 시작(`CoreIntegration.install`) 때 메인 스레드에서 열고 관측 큐를 읽는다. 행이 많아지면 시작이 느려질 수 있다. 끝난 관측 행을 지우는 정리는 아직 없다.
