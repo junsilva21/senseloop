@@ -61,15 +61,7 @@ public final class SubmissionJson {
         for (int i = 0; i < d.researchUploads.size(); i++) {
             ResearchUploadDto u = d.researchUploads.get(i);
             if (i > 0) uploads.append(',');
-            Obj x = new Obj();
-            x.str("clientUploadId", u.clientUploadId);
-            x.str("measurementId", u.measurementId);
-            x.str("measuredAt", u.measuredAt);
-            x.num("statusRevision", u.statusRevision);
-            x.str("status", u.status);
-            x.str("reportedAt", u.reportedAt);
-            x.strOrNull("recordId", u.recordId);
-            uploads.append(x.close());
+            uploads.append(researchUpload(u));
         }
         o.raw("researchUploads", uploads.append(']').toString());
 
@@ -110,6 +102,25 @@ public final class SubmissionJson {
     // ---------------------------------------------------------------- 작은 JSON 도구
 
     /** 키를 넣은 순서대로 쓰는 JSON 객체. */
+    public static String researchStatusReport(String reportId, ResearchUploadDto upload) {
+        Obj body = new Obj();
+        body.str("reportId", reportId);
+        body.raw("researchUpload", researchUpload(upload));
+        return body.close();
+    }
+
+    private static String researchUpload(ResearchUploadDto upload) {
+        Obj item = new Obj();
+        item.str("clientUploadId", upload.clientUploadId);
+        item.str("measurementId", upload.measurementId);
+        item.str("measuredAt", upload.measuredAt);
+        item.num("statusRevision", upload.statusRevision);
+        item.str("status", upload.status);
+        item.str("reportedAt", upload.reportedAt);
+        item.strOrNull("recordId", upload.recordId);
+        return item.close();
+    }
+
     private static final class Obj {
         private final StringBuilder sb = new StringBuilder("{");
         private boolean first = true;

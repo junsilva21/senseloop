@@ -1,5 +1,6 @@
 package com.senseloop.core.integration.api;
 
+import com.senseloop.core.session.api.ResearchUploadDto;
 import com.senseloop.core.session.queue.EventResult;
 
 import java.util.List;
@@ -20,6 +21,9 @@ public interface CoreServerApi {
 
     /** GET /api/v1/me/game */
     ApiResult<GameStateDto> getGame();
+
+    /** POST /api/v1/attempts/{sessionId}/research-upload-status */
+    ApiResult<ResearchUploadDto> reportResearchUpload(String sessionId, String reportId, ResearchUploadDto upload);
 
     /** POST /api/v1/attempts (201이면 SessionView + sensorBinding + settings) */
     ApiResult<SessionViewDto> startAttempt(StartAttemptRequest request);

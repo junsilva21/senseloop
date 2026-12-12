@@ -384,6 +384,15 @@ final class ApiJson {
         return out;
     }
 
+    static ResearchUploadDto currentResearchUpload(String json) {
+        Map<String, Object> upload = asObject(rootObject(json).get("currentResearchUpload"), "currentResearchUpload");
+        Long revision = longValue(upload, "statusRevision");
+        if (revision == null || revision < 0) throw new JsonFormatException("Invalid Research status revision");
+        return new ResearchUploadDto(requireString(upload, "clientUploadId"), requireString(upload, "measurementId"),
+                requireString(upload, "measuredAt"), revision, requireString(upload, "status"),
+                requireString(upload, "reportedAt"), string(upload, "recordId"));
+    }
+
     // ------------------------------------------------------------------ 값 꺼내기
 
     @SuppressWarnings("unchecked")

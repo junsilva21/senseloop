@@ -9,6 +9,7 @@ import com.senseloop.core.integration.api.CoreServerApi;
 import com.senseloop.core.integration.http.HttpCoreServerApi;
 import com.senseloop.core.research.HttpResearchApi;
 import com.senseloop.core.research.ResearchSenderId;
+import com.senseloop.core.research.ResearchStatusReporter;
 import com.senseloop.core.research.ResearchUploadQueue;
 import com.senseloop.core.research.ResearchUploader;
 import com.senseloop.core.session.queue.ObservationQueue;
@@ -67,7 +68,7 @@ public final class CoreIntegration {
                 @Override public long nowElapsedMs() { return SystemClock.elapsedRealtime(); }
                 @Override public Long nowTrustedEpochMs() { return serverTime.nowEpochMs(); }
             });
-            research = createResearch(activity, database);
+            research = createResearch(activity, database, api);
         }
         KeyValueStore keyValues = new PrefsKeyValueStore(activity);
         CoreUiAdapter adapter = new CoreUiAdapter(activity, api, backendDelegate, queue, evidence, keyValues, clock,
@@ -79,10 +80,11 @@ public final class CoreIntegration {
     }
 
     /** 연구실 주소가 없으면 null(Research 업로드 꺼짐). */
-    private static ResearchUploader createResearch(MainActivity activity, CoreDatabase database) {
+    private static ResearchUploader createResearch(MainActivity activity, CoreDatabase database, CoreServerApi api) {
         String url = BuildConfig.SENSELOOP_RESEARCH_URL;
         if (url == null || url.trim().isEmpty()) return null;
-        ResearchUploadQueue researchQueue = new ResearchUploadQueue(new SqliteResearchUploadStore(database),
+        SqliteResearchUploadStore store = new SqliteResearchUploadStore(database);
+        ResearchUploadQueue researchQueue = new ResearchUploadQueue(store,
                 new ResearchUploadQueue.Clock() {
                     @Override public long nowElapsedMs() { return SystemClock.elapsedRealtime(); }
                     @Override public Long nowTrustedEpochMs() { return serverTime.nowEpochMs(); }
@@ -90,10 +92,13 @@ public final class CoreIntegration {
         String sender = ResearchSenderId.get(new PrefsKeyValueStore(activity, "senseloop_research"));
         // 실서버 시험 전에 이 값을 조장에게 전달한다(adb logcat -s SenseLoopResearch).
         Log.i("SenseLoopResearch", "Research 업로드 켜짐: url=" + url.trim() + " sender=" + sender);
+        ResearchStatusReporter statusReporter = new ResearchStatusReporter(store, api,
+                Executors.newSingleThreadExecutor(r -> new Thread(r, "senseloop-research-status")),
+                SystemClock::elapsedRealtime);
         return new ResearchUploader(researchQueue, new HttpResearchApi(url.trim()), sender,
                 Executors.newSingleThreadExecutor(new ThreadFactory() {
                     @Override public Thread newThread(Runnable r) { return new Thread(r, "senseloop-research"); }
-                }));
+                }), statusReporter);
     }
 
     /** Research 업로드를 켠 빌드에서 이 설치의 sender UUID. 꺼져 있으면 null. 조교에게 알릴 값이다. */

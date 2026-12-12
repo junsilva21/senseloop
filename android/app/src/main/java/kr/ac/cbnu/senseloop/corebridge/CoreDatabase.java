@@ -17,8 +17,8 @@ import android.database.sqlite.SQLiteOpenHelper;
  */
 public final class CoreDatabase extends SQLiteOpenHelper {
     static final String NAME = "senseloop_core.db";
-    /** 1: 관측 큐·완료 근거. 2: Research 업로드 큐 추가 */
-    static final int VERSION = 2;
+    /** 1: 관측 큐·완료 근거. 2: Research 업로드 큐. 3: 단건 보고 결과 */
+    static final int VERSION = 3;
 
     static final String OBSERVATIONS = "observation_queue";
     static final String COMPLETIONS = "completion_evidence";
@@ -59,12 +59,21 @@ public final class CoreDatabase extends SQLiteOpenHelper {
                 + "submission_json TEXT,"
                 + "evidence_persisted_offset_ms INTEGER)");
         createResearch(db);
+        addResearchReporting(db);
     }
 
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
         // 기존 테이블의 행은 그대로 두고, 없는 테이블만 만든다.
         if (oldVersion < 2) createResearch(db);
+        if (oldVersion < 3) addResearchReporting(db);
+    }
+
+    private static void addResearchReporting(SQLiteDatabase db) {
+        db.execSQL("ALTER TABLE " + RESEARCH + " ADD COLUMN report_finished_revision INTEGER NOT NULL DEFAULT -1");
+        db.execSQL("ALTER TABLE " + RESEARCH + " ADD COLUMN report_error TEXT");
+        db.execSQL("CREATE INDEX research_pending_reports ON " + RESEARCH + "(seq)"
+                + " WHERE session_id IS NOT NULL AND session_id <> '' AND report_finished_revision < status_revision");
     }
 
     private static void createResearch(SQLiteDatabase db) {

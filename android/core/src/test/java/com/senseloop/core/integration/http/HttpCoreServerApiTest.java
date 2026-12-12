@@ -15,6 +15,11 @@ import com.senseloop.core.integration.api.GpsAuthRequest;
 import com.senseloop.core.integration.api.MissionDto;
 import com.senseloop.core.integration.api.SessionViewDto;
 import com.senseloop.core.integration.api.StartAttemptRequest;
+import com.senseloop.core.research.InMemoryResearchUploadStore;
+import com.senseloop.core.research.ResearchStatusReporter;
+import com.senseloop.core.research.ResearchUpload;
+import com.senseloop.core.research.ResearchUploadQueue;
+import com.senseloop.core.research.ResearchUploader;
 import com.senseloop.core.session.queue.EventResult;
 
 import org.junit.After;
@@ -22,6 +27,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class HttpCoreServerApiTest {
 
@@ -45,6 +51,93 @@ public class HttpCoreServerApiTest {
 
     private static final StartAttemptRequest START = new StartAttemptRequest("sensor 07",
             "09ce7a41-dd21-4ad2-876f-2c81895c2e37", "ghost-core-v2");
+
+    private static final class ReportStore implements ResearchStatusReporter.Store {
+        ResearchUpload entry;
+        long finished = -1L;
+        String rejection;
+
+        @Override public ResearchUpload nextUnreported() {
+            return entry != null && entry.getStatusRevision() > finished ? entry : null;
+        }
+
+        @Override public void finishReport(ResearchUpload sent, String error) {
+            finished = sent.getStatusRevision();
+            rejection = error;
+        }
+    }
+
+    private static ResearchUpload reportEntry(long revision, ResearchUpload.State state, String recordId) {
+        return new ResearchUpload("upload-1", "sensor 07@1796530000", 0L, "old/session",
+                "sensor 07", "00:00:00:00:00:00", "23.0", 800L, 1796530000L, null, 1796530000000L,
+                state, 0, revision, 1796530000001L, recordId, null);
+    }
+
+    @Test public void researchReportReplaysAfterRestartAndSendsLaterStatusSeparately() {
+        ReportStore store = new ReportStore();
+        store.entry = reportEntry(1, ResearchUpload.State.SENDING, null);
+        AtomicLong clock = new AtomicLong();
+        server.enqueue(FakeServer.Reply.drop());
+        ResearchStatusReporter first = new ResearchStatusReporter(store, api(), Runnable::run, clock::get);
+        ResearchUploadQueue queue = new ResearchUploadQueue(new InMemoryResearchUploadStore(),
+                new ResearchUploadQueue.Clock() {
+                    @Override public long nowElapsedMs() { return clock.get(); }
+                    @Override public Long nowTrustedEpochMs() { return null; }
+                });
+        ResearchUploader uploader = new ResearchUploader(queue, (item, sender) -> {
+            throw new AssertionError("Reporting an existing state cannot send to Research");
+        }, "mock-sender", Runnable::run, first);
+        uploader.pump();
+        uploader.pump();
+        assertEquals(1, server.received().size());
+        assertEquals(-1L, store.finished);
+
+        String identity = "\"clientUploadId\":\"upload-1\",\"measurementId\":\"sensor 07@1796530000\"";
+        server.enqueue(200, "{\"currentResearchUpload\":{" + identity
+                + ",\"measuredAt\":\"2026-12-06T04:06:40Z\",\"statusRevision\":1,\"status\":\"PENDING\","
+                + "\"reportedAt\":\"2026-12-06T04:06:40.001Z\",\"recordId\":null}}");
+        ResearchStatusReporter restarted = new ResearchStatusReporter(store, api(), Runnable::run, clock::get);
+        restarted.pump();
+        assertEquals(1L, store.finished);
+        assertArrayEquals(server.received().get(0).body, server.last().body);
+        assertEquals("/api/v1/attempts/old%2Fsession/research-upload-status", server.last().path);
+        assertEquals("Bearer tok-1", server.last().authorization);
+        assertEquals("POST", server.last().method);
+        String pending = server.last().bodyText();
+        assertTrue(pending.matches("\\{\"reportId\":\"[0-9a-f-]{36}\",\"researchUpload\":\\{.*\\}\\}"));
+        assertTrue(pending.contains(identity));
+        assertTrue(pending.contains("\"statusRevision\":1,\"status\":\"PENDING\""));
+
+        store.entry = reportEntry(2, ResearchUpload.State.SUCCEEDED, "lab-record-1");
+        server.enqueue(200, "{\"currentResearchUpload\":{" + identity
+                + ",\"measuredAt\":\"2026-12-06T04:06:40Z\",\"statusRevision\":2,\"status\":\"SUCCEEDED\","
+                + "\"reportedAt\":\"2026-12-06T04:06:40.001Z\",\"recordId\":\"lab-record-1\"}}");
+        clock.addAndGet(1000L);
+        restarted.pump();
+        assertEquals(2L, store.finished);
+        assertNull(store.rejection);
+        assertTrue(server.last().bodyText().contains("\"recordId\":\"lab-record-1\""));
+        assertFalse(pending.substring(0, pending.indexOf(",")).equals(
+                server.last().bodyText().substring(0, server.last().bodyText().indexOf(","))));
+        clock.addAndGet(1000L);
+        restarted.pump();
+        assertEquals(3, server.received().size());
+    }
+
+    @Test public void researchReportPersistsDefinitiveConflictWithoutChangingLabStatus() {
+        ReportStore store = new ReportStore();
+        store.entry = reportEntry(2, ResearchUpload.State.UNKNOWN, null);
+        AtomicLong clock = new AtomicLong();
+        server.enqueue(409, "{\"error\":{\"code\":\"IDEMPOTENCY_CONFLICT\"}}");
+        ResearchStatusReporter reporter = new ResearchStatusReporter(store, api(), Runnable::run, clock::get);
+        reporter.pump();
+        assertEquals("IDEMPOTENCY_CONFLICT", store.rejection);
+        assertEquals(2L, store.finished);
+        assertEquals(ResearchUpload.State.UNKNOWN, store.entry.getState());
+        clock.addAndGet(5000L);
+        reporter.pump();
+        assertEquals(1, server.received().size());
+    }
 
     // ------------------------------------------------------------------ 요청 모양
 
