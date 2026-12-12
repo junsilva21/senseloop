@@ -558,6 +558,43 @@ public class CoreSessionControllerTest {
     }
 
     @Test
+    public void restore_retriesOriginalBodyWhenServerOnlySavedReceipt() {
+        String body = "{\"frozen\":true}";
+        new OriginalSessionRegistry(kv).add("s9");
+        evidence.saveSealed("s9", "{\"sealed\":true}");
+        evidence.saveFrozen("s9", body, 59_000L);
+        server.game.add(ApiResult.success(200, new GameStateDto()));
+
+        SessionViewDto receiving = view("SUBMISSION_GRACE");
+        receiving.sessionId = "s9";
+        receiving.processingPhase = "RECEIVING";
+        receiving.receivedAt = "2026-11-22T06:01:04Z";
+        server.attempt.add(ApiResult.success(200, receiving));
+        server.submit.add(ApiResult.httpError(503, "SUBMISSION_UNCONFIRMED", null));
+        server.attempt.add(ApiResult.success(200, receiving));
+
+        CoreSessionController restarted = newController();
+        restarted.restore();
+        assertEquals(Collections.singletonList(body), server.submitCalls);
+        assertSame(Stage.RECEIVING, last().stage);
+        assertSame(Storage.UNKNOWN, last().storage);
+        assertEquals(0, fieldStarts);
+
+        SessionViewDto stored = view("COMPLETION_PENDING");
+        stored.sessionId = "s9";
+        stored.receivedAt = receiving.receivedAt;
+        stored.storedAt = "2026-11-22T06:01:09Z";
+        server.submit.add(ApiResult.success(202, stored));
+        clock.advanceMs(5_000);
+        restarted.tick();
+        assertEquals(java.util.Arrays.asList(body, body), server.submitCalls);
+        assertSame(Storage.CONFIRMED_STORED, last().storage);
+        clock.advanceMs(60_000);
+        restarted.tick();
+        assertEquals(2, server.submitCalls.size());
+    }
+
+    @Test
     public void restoreWithoutGame_keepsLocalIds() {
         new OriginalSessionRegistry(kv).add("s9");
         controller.restore();

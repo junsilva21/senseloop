@@ -10,6 +10,7 @@ from direct_history_pipeline import KST, utc
 from direct_temperature_dataset import DATASET_RULE_VERSION, read_temperature_dataset
 from history_database import connect_history_database
 from sensor_read_model import has_table
+from temperature_recheck_requests import read_temperature_recheck_requests
 
 
 RULE_VERSION = "temperature-type7-v1"
@@ -33,9 +34,6 @@ def prepare_temperature_basis(db):
     db.execute("""CREATE TABLE IF NOT EXISTS game_temperature_review (
         day TEXT PRIMARY KEY, marker TEXT NOT NULL
     )""")
-    db.execute("""CREATE TABLE IF NOT EXISTS game_temperature_review_requests (
-        day TEXT PRIMARY KEY, revision INTEGER NOT NULL
-    )""")
     db.execute("""CREATE TABLE IF NOT EXISTS game_temperature_evaluations (
         day TEXT NOT NULL, marker TEXT NOT NULL, evaluated_at TEXT NOT NULL,
         report_json TEXT NOT NULL, PRIMARY KEY(day, marker)
@@ -44,13 +42,13 @@ def prepare_temperature_basis(db):
         ON game_temperature_evaluations(evaluated_at DESC)""")
 
 
-def request_temperature_recheck(db, days):
-    """Record affected KST dates in the caller's data correction transaction."""
-    prepare_temperature_basis(db)
-    keys = sorted({day.isoformat() for day in days})
-    db.executemany("""INSERT INTO game_temperature_review_requests(day, revision)
-        SELECT ?, 1 WHERE NOT EXISTS (SELECT 1 FROM game_temperature_basis WHERE day=?)
-        ON CONFLICT(day) DO UPDATE SET revision=revision + 1""", [(key, key) for key in keys])
+def pending_review_days(db, latest_due):
+    days = {date.fromisoformat(row[0]) for row in db.execute("SELECT day FROM game_temperature_review")}
+    days.update(read_temperature_recheck_requests(db))
+    if has_table(db, "game_temperature_review_requests"):
+        days.update(date.fromisoformat(row[0]) for row in db.execute("SELECT day FROM game_temperature_review_requests"))
+    published = {date.fromisoformat(row[0]) for row in db.execute("SELECT day FROM game_temperature_basis")}
+    return {day for day in days - published if day <= latest_due}
 
 
 def review_marker(db, day, stamp):
@@ -63,10 +61,16 @@ def review_marker(db, day, stamp):
             AND json_extract(window_key, '$[2]')<?""",
             (utc(stamp).isoformat(), utc(first).isoformat(), utc(last).isoformat())).fetchone()
     after_auxiliary_review = stamp >= last + timedelta(hours=3, minutes=30)
-    requested = db.execute("SELECT revision FROM game_temperature_review_requests WHERE day=?",
-                           (day.isoformat(),)).fetchone()
-    revision = requested[0] if requested else 0
-    return f"{DATASET_RULE_VERSION}/{count}/{checked_at}/{after_auxiliary_review}/{revision}"
+    legacy_revision = 0
+    if has_table(db, "game_temperature_review_requests"):
+        requested = db.execute("SELECT revision FROM game_temperature_review_requests WHERE day=?",
+                               (day.isoformat(),)).fetchone()
+        if requested is not None:
+            legacy_revision = requested[0]
+    revision = read_temperature_recheck_requests(db).get(day, 0)
+    marker = f"{DATASET_RULE_VERSION}/{count}/{checked_at}/{after_auxiliary_review}/{legacy_revision}"
+    # Retain old markers and treat the producer revision as an independent counter.
+    return f"{marker}/recheck-{revision}" if revision else marker
 
 
 def evaluate_basis(dataset):
@@ -120,10 +124,9 @@ def publish_temperature_basis(db_path, stamp):
     with closing(connect_history_database(db_path)) as db, db:
         prepare_temperature_basis(db)
         latest_due = previous if local.time() >= time(0, 30) else previous - timedelta(days=1)
-        pending = {date.fromisoformat(row[0]) for row in db.execute("""SELECT day FROM (
-            SELECT day FROM game_temperature_review
-            UNION SELECT day FROM game_temperature_review_requests
-        ) WHERE day <= ? AND day NOT IN (SELECT day FROM game_temperature_basis)""", (latest_due.isoformat(),))}
+        db.execute("BEGIN")
+        pending = pending_review_days(db, latest_due)
+        db.commit()
         if local.time() >= time(0, 30):
             pending.add(previous)
         for day in sorted(pending):

@@ -48,8 +48,10 @@ DB 쓰기, 외부 API 요청은 수행하지 않는다.
 게임 기준 발행 작업은 이미 발행한 날짜를 건너뛴다. 미발행 날짜는 완료 구간 수,
 마지막 확인 시각, KST 03시 30분 경과 여부, 데이터셋 규칙 버전 또는 해당 날짜의
 재검사 버전이 바뀌면 다시 검사한다. 원본 페이지나 전처리 판정을 복구하는 코드는
-정정과 같은 트랜잭션에서 `game_temperature.request_temperature_recheck(db, days)`에
-영향받은 KST 날짜를 전달한다. 기존 시각 정정 명령은 복구한 Direct 측정의 날짜를
+정정과 같은 트랜잭션에서
+[`request_temperature_rechecks(db, days, requested_at=...)`](TEMPERATURE_RECHECK_REQUESTS.md)에
+영향받은 KST 날짜를 전달한다. 발행 모듈은 기존 요청과 새 요청을 모두 읽고
+각각의 revision을 검사 마커에 반영한다. 기존 시각 정정 명령은 복구한 Direct 측정의 날짜를
 자동으로 전달한다. 수집 구간의 `checked_at`과 판정의 `evaluated_at`은 보존하며
 재검사는 저장된 자료만 사용한다.
 

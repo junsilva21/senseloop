@@ -1,8 +1,7 @@
 """One-off repair of legacy Research timestamp precision errors from SQLite raw pages.
 
 No network calls. Preview simulates the entire repair and rolls back. Apply requires
-an exclusive maintenance window and a new SQLite backup. Direct corrections
-request game temperature review for affected dates.
+an exclusive maintenance window and a new SQLite backup. Game/BLE data are untouched.
 """
 from __future__ import annotations
 
@@ -16,12 +15,12 @@ import sqlite3
 
 from direct_history_pipeline import KST, completed_result, saved_result
 from analysis_policy import require_policy
-from game_temperature import request_temperature_recheck
 from history_database import ExistingHistoryDatabase, connect_history_database
 from measurement_quality_store import (
     WINDOW_TABLES, initialize_quality_path, prepare_quality_storage,
 )
 from sensor_analysis.history import RULE_VERSION, history_row_fingerprint, measurement_time
+from temperature_recheck_requests import request_temperature_rechecks
 
 LEGACY_VERSION = "history-input-2026-11-24"
 
@@ -185,11 +184,12 @@ def repair(db):
         raise RepairError("Research history tables are missing; confirm the database path.")
     count = pending_candidates(db)
     affected = set()
-    temperature_days = set()
+    recheck_days = set()
     restored = 0
     still_invalid = 0
     future = 0
-    repaired_at = datetime.now(timezone.utc).isoformat()
+    repair_time = datetime.now(timezone.utc)
+    repaired_at = repair_time.isoformat()
     db.execute("""CREATE TABLE IF NOT EXISTS history_timestamp_repairs (
         fingerprint TEXT PRIMARY KEY, repaired_at TEXT NOT NULL,
         previous_rule_version TEXT NOT NULL, previous_input_errors TEXT NOT NULL,
@@ -207,6 +207,8 @@ def repair(db):
             future += 1
         elif not errors:
             restored += 1
+            if sensor is not None and mode == "direct":
+                recheck_days.add(at.astimezone(KST).date())
         stamp = at.isoformat()
         new_errors = json.dumps(errors, ensure_ascii=False)
         db.execute("""INSERT INTO history_timestamp_repairs VALUES (?,?,?,?,?,?,?)""",
@@ -216,8 +218,6 @@ def repair(db):
                    (stamp, new_errors, RULE_VERSION, ref))
         if sensor is not None and mode in WINDOW_TABLES:
             affected.add((sensor, mode))
-            if mode == "direct" and not errors:
-                temperature_days.add(at.astimezone(KST).date())
 
     if affected and exists(db, "measurement_quality_seen"):
         if db.execute("""SELECT 1 FROM measurement_quality_seen s
@@ -225,9 +225,9 @@ def repair(db):
                          WHERE a.fingerprint IS NULL LIMIT 1""").fetchone():
             raise RepairError("Retained quality evidence lacks original assessments; no changes made.")
     windows = sum(rebuild_path(db, sensor, mode) for sensor, mode in sorted(affected))
-    if temperature_days:
-        request_temperature_recheck(db, temperature_days)
+    revisions = request_temperature_rechecks(db, recheck_days, requested_at=repair_time)
     return {
+        "temperatureRecheckDays": [day.isoformat() for day in revisions],
         "legacyCandidates": count,
         "timestampReassessed": count - still_invalid,
         "usableTimestampAndIdentity": restored,

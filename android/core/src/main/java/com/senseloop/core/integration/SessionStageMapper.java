@@ -76,6 +76,13 @@ public final class SessionStageMapper {
                 && (s == Stage.ACTIVE || s == Stage.HP_ZERO_VERIFYING || s == Stage.SUBMISSION_GRACE);
     }
 
+    /** Whether a locally frozen body can be sent while the server has no saved completion. */
+    public static boolean canRetryFrozenSubmission(SessionViewDto v) {
+        return v != null && v.storedAt == null && (acceptsFirstSubmission(v)
+                || (stageOf(v) == Stage.RECEIVING && v.receivedAt != null
+                    && ("ACTIVE".equals(v.status) || "SUBMISSION_GRACE".equals(v.status))));
+    }
+
     private static boolean isActivityOrGrace(Stage s) {
         return s == Stage.GPS_PENDING || s == Stage.ACTIVE || s == Stage.HP_ZERO_VERIFYING || s == Stage.SUBMISSION_GRACE;
     }

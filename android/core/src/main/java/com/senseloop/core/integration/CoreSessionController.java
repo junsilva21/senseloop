@@ -271,7 +271,7 @@ public final class CoreSessionController {
             SessionViewDto view = r.getBody();
             applyView(view);
             queue.resume(id);
-            if (SessionStageMapper.acceptsFirstSubmission(view) && !submissions.containsKey(id)) {
+            if (SessionStageMapper.canRetryFrozenSubmission(view) && !submissions.containsKey(id)) {
                 StoredCompletion stored = evidence.load(id);
                 if (stored != null && stored.getState() == StoredCompletion.State.FROZEN) {
                     Retry retry = new Retry(stored.getSubmissionJson());
@@ -427,14 +427,19 @@ public final class CoreSessionController {
             return;
         }
         if (r.isOutcomeUnknown()) {
-            // 503 SUBMISSION_UNCONFIRMED·응답 유실: 원세션을 먼저 조회하고, 아직 최초 수신 전이면 같은 본문을 다시 보낸다(§6)
+            // 원세션의 저장이 확인될 때까지 동일한 동결 본문을 재시도한다.
             retry.nextAttemptMs = now + delay(retry.failures++);
             sink.onSession(sessionId, Stage.SUBMISSION_UNCONFIRMED, Storage.UNKNOWN, true, null, null,
                     isLiveField(sessionId));
             ApiResult<SessionViewDto> check = api.getAttempt(sessionId);
-            if (check.isSuccess() && check.getBody() != null && !SessionStageMapper.acceptsFirstSubmission(check.getBody())) {
-                submissions.remove(sessionId);
-                applyView(check.getBody());
+            if (check.isSuccess() && check.getBody() != null) {
+                SessionViewDto view = check.getBody();
+                if (!SessionStageMapper.canRetryFrozenSubmission(view)) {
+                    submissions.remove(sessionId);
+                    applyView(view);
+                } else if (SessionStageMapper.stageOf(view) == Stage.RECEIVING) {
+                    applyView(view);
+                }
             }
             return;
         }
@@ -446,6 +451,9 @@ public final class CoreSessionController {
     private void applyView(SessionViewDto view) {
         Stage stage = SessionStageMapper.stageOf(view);
         if (stage == null || view.sessionId == null) return;
+        if (SessionStageMapper.storageOf(view, false) == Storage.CONFIRMED_STORED) {
+            submissions.remove(view.sessionId);
+        }
         serverTime.update(view.serverNow);
         if (isEngineSession(view.sessionId)) {
             engine.onServerTime(view.serverNow);
