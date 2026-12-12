@@ -110,12 +110,15 @@ class SessionAndAdminApiTest(TestCase):
     def activate_general_sensor(self):
         session = self.start(sensor="sensor 02")
         uri = f"/api/v1/attempts/{session['sessionId']}"
-        gps = self.client.post(uri + "/gps", headers=self.player, json={
-            "requestId": str(uuid4()), "latitude": 36.62, "longitude": 127.45,
-            "accuracyMeters": 5, "measuredAt": self.clock.isoformat(), "fixAgeMs": 0,
-        })
+        gps = self.client.post(uri + "/gps", headers=self.player, json=self.gps_payload())
         self.assertEqual(200, gps.status_code, gps.text)
         return uri, gps.json()["activeAt"]
+
+    def gps_payload(self):
+        return {
+            "requestId": str(uuid4()), "latitude": 36.62, "longitude": 127.45,
+            "accuracyMeters": 5, "measuredAt": self.clock.isoformat(), "fixAgeMs": 0,
+        }
 
     @staticmethod
     def device(stamp, ms):
@@ -539,13 +542,14 @@ class SessionAndAdminApiTest(TestCase):
         self.assertNotEqual("GHOST", paid["reward"]["monster"]["element"])
         self.assertNotIn("COLLECTION_SUCCESS", [g["type"] for g in paid["reward"]["grants"]])
 
-    def pause_submission(self, function, send, while_paused):
+    def pause_first_call(self, function, send, while_paused):
         entered = Event()
         resume = Event()
 
         def pause(*args):
-            entered.set()
-            self.assertTrue(resume.wait(5))
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(resume.wait(5))
             return function(*args)
 
         with patch("main." + function.__name__, side_effect=pause), ThreadPoolExecutor(max_workers=1) as pool:
@@ -556,6 +560,82 @@ class SessionAndAdminApiTest(TestCase):
             finally:
                 resume.set()
             return pending.result(timeout=5)
+
+    def gps_at_deadline(self, offset_ms):
+        session = self.start(sensor="sensor 02")
+        deadline = datetime.fromisoformat(session["gpsDeadlineAt"])
+        self.clock = deadline + timedelta(milliseconds=offset_ms)
+        return f"/api/v1/attempts/{session['sessionId']}", deadline, self.gps_payload()
+
+    def test_gps_received_before_deadline_survives_expiry_and_new_start(self):
+        self.check_gps_expiry_race(offset_ms=-1)
+
+    def test_gps_received_at_deadline_survives_expiry_and_new_start(self):
+        self.check_gps_expiry_race(offset_ms=0, processing_delay_ms=180_000)
+
+    def check_gps_expiry_race(self, *, offset_ms, processing_delay_ms=1):
+        uri, deadline, payload = self.gps_at_deadline(offset_ms)
+        received = self.clock.isoformat(timespec="microseconds")
+
+        def check_reserved():
+            self.clock = deadline + timedelta(milliseconds=processing_delay_ms)
+            view = self.client.get(uri, headers=self.player).json()
+            self.assertEqual("GPS_PENDING", view["status"])
+            start = self.client.post("/api/v1/attempts", headers=self.player, json={
+                "requestId": str(uuid4()), "sensorId": "sensor 03", "coreRuleVersion": "ghost-core-v2",
+            })
+            self.assertEqual(409, start.status_code, start.text)
+            self.assertEqual("SESSION_ALREADY_OCCUPIED", start.json()["error"]["code"])
+
+        def submit():
+            return self.client.post(uri + "/gps", headers=self.player, json=payload)
+
+        accepted = self.pause_first_call(main.get_account, submit, check_reserved)
+        self.assertEqual(200, accepted.status_code, accepted.text)
+        self.assertEqual(("ACTIVE", received), (accepted.json()["status"], accepted.json()["activeAt"]))
+        self.assertEqual(accepted.json(), submit().json())
+
+    def test_gps_first_received_after_deadline_expires(self):
+        uri, deadline, payload = self.gps_at_deadline(offset_ms=1)
+        payload["measuredAt"] = deadline.isoformat()
+        result = self.client.post(uri + "/gps", headers=self.player, json=payload)
+        self.assertEqual(200, result.status_code, result.text)
+        self.assertEqual(("FAILED", "GPS_EXPIRED"), (result.json()["status"], result.json()["reasonCode"]))
+
+    def test_invalid_gps_only_protects_the_session_while_processing(self):
+        uri, deadline, payload = self.gps_at_deadline(offset_ms=0)
+        payload["accuracyMeters"] = 100
+
+        def pass_deadline():
+            self.clock = deadline + timedelta(milliseconds=1)
+            self.assertEqual("GPS_PENDING", self.client.get(uri, headers=self.player).json()["status"])
+
+        rejected = self.pause_first_call(
+            main.get_account,
+            lambda: self.client.post(uri + "/gps", headers=self.player, json=payload),
+            pass_deadline,
+        )
+        self.assertEqual(422, rejected.status_code, rejected.text)
+        self.assertEqual("GPS_FIX_INVALID", rejected.json()["error"]["code"])
+        view = self.client.get(uri, headers=self.player).json()
+        self.assertEqual(("FAILED", "GPS_EXPIRED"), (view["status"], view["reasonCode"]))
+        self.start(sensor="sensor 03")
+
+    def test_other_users_gps_does_not_stop_expiry(self):
+        other = self.register()
+        uri, deadline, payload = self.gps_at_deadline(offset_ms=0)
+
+        def expire():
+            self.clock = deadline + timedelta(milliseconds=1)
+            view = self.client.get(uri, headers=self.player).json()
+            self.assertEqual(("FAILED", "GPS_EXPIRED"), (view["status"], view["reasonCode"]))
+
+        rejected = self.pause_first_call(
+            main.get_account,
+            lambda: self.client.post(uri + "/gps", headers=other, json=payload),
+            expire,
+        )
+        self.assertEqual(404, rejected.status_code, rejected.text)
 
     def test_timely_receipt_survives_expiry_and_new_start_before_receipt_commit(self):
         self.check_submission_race(record_completion_receipt, offset_ms=-1, durable=False)
@@ -589,7 +669,7 @@ class SessionAndAdminApiTest(TestCase):
             self.assertEqual(409, start.status_code, start.text)
             self.assertEqual("SESSION_ALREADY_OCCUPIED", start.json()["error"]["code"])
 
-        completed = self.pause_submission(function, submit, check_reserved)
+        completed = self.pause_first_call(function, submit, check_reserved)
         self.assertEqual(200, completed.status_code, completed.text)
         self.assertEqual("COMPLETED", completed.json()["status"])
         self.assertEqual(arrival, completed.json()["receivedAt"])
@@ -622,7 +702,7 @@ class SessionAndAdminApiTest(TestCase):
             self.assertIsNone(view["receivedAt"])
             self.start(sensor="sensor 03")
 
-        rejected = self.pause_submission(
+        rejected = self.pause_first_call(
             record_completion_receipt,
             lambda: self.client.post(uri + "/submissions", headers=other, json=self.ghost_payload(anchor)),
             expire,
@@ -638,7 +718,7 @@ class SessionAndAdminApiTest(TestCase):
         def pass_deadline():
             self.clock += timedelta(milliseconds=1)
 
-        rejected = self.pause_submission(
+        rejected = self.pause_first_call(
             accept_completion,
             lambda: self.client.post(uri + "/submissions", headers=self.player, json=payload),
             pass_deadline,
@@ -769,7 +849,7 @@ class SessionAndAdminApiTest(TestCase):
             self.assertIsNone(state["storedAt"])
             self.start(sensor="sensor 03")
 
-        response = self.pause_submission(
+        response = self.pause_first_call(
             accept_completion,
             lambda: self.client.post(uri + "/submissions", headers=self.player, json=self.ghost_payload(anchor)),
             cancel,

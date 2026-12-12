@@ -491,46 +491,55 @@ def add_ms(stamp, ms):
     return (datetime.fromisoformat(stamp) + timedelta(milliseconds=ms)).isoformat(timespec="microseconds")
 
 
-_submission_arrivals_changed = Condition()
+_attempt_arrivals_changed = Condition()
+_gps_arrivals = {}
 _submission_arrivals = {}
 _deferred_completion_receipts = {}
 
 
 @contextmanager
-def completion_arrival(session_id, credentials):
-    """Bridge request arrival to the first durable write in the API process."""
+def attempt_arrival(arrivals, session_id, credentials):
+    """Keep a GPS or completion arrival visible until its first database decision."""
     key = object()
     owner = (session_id, digest(credentials.credentials))
-    with _submission_arrivals_changed:
+    with _attempt_arrivals_changed:
         received = now()
-        _submission_arrivals[key] = (*owner, received)
+        arrivals[key] = (*owner, received)
     try:
-        with _submission_arrivals_changed:
+        with _attempt_arrivals_changed:
             # Whichever request obtains SQLite's write lock first must still
             # honor the first arrival for this owner and session.
-            _submission_arrivals_changed.wait_for(lambda: next(
-                queued for queued, arrival in _submission_arrivals.items() if arrival[:2] == owner
+            _attempt_arrivals_changed.wait_for(lambda: next(
+                queued for queued, arrival in arrivals.items() if arrival[:2] == owner
             ) is key)
         yield received
     finally:
-        with _submission_arrivals_changed:
-            del _submission_arrivals[key]
-            _submission_arrivals_changed.notify_all()
+        with _attempt_arrivals_changed:
+            del arrivals[key]
+            _attempt_arrivals_changed.notify_all()
 
 
 def advance_attempts(db, stamp):
-    db.execute("""UPDATE attempts SET status='FAILED', reason='GPS_EXPIRED'
-        WHERE status='GPS_PENDING' AND gps_deadline < ?""", (stamp,))
-    db.execute("""UPDATE attempts SET status='SUBMISSION_GRACE'
-        WHERE status='ACTIVE' AND active_deadline < ?""", (stamp,))
-    with _submission_arrivals_changed:
+    with _attempt_arrivals_changed:
+        gps_arrivals = json.dumps(list(_gps_arrivals.values()))
         protected = list(_submission_arrivals.values())
         if _deferred_completion_receipts:
             path = database_path().resolve()
             protected.extend((session, token, receipt["receivedAt"])
                              for (target, session, _), (token, receipt) in _deferred_completion_receipts.items()
                              if target == path)
-        arrivals = json.dumps(protected)
+        submission_arrivals = json.dumps(protected)
+    db.execute("""UPDATE attempts SET status='FAILED', reason='GPS_EXPIRED'
+        WHERE status='GPS_PENDING' AND gps_deadline < ?
+          AND NOT EXISTS (
+              SELECT 1 FROM json_each(?) AS arrival JOIN accounts
+                ON accounts.token_hash=json_extract(arrival.value, '$[1]')
+              WHERE accounts.user_id=attempts.user_id
+                AND attempts.session_id=json_extract(arrival.value, '$[0]')
+                AND json_extract(arrival.value, '$[2]')<=attempts.gps_deadline
+          )""", (stamp, gps_arrivals))
+    db.execute("""UPDATE attempts SET status='SUBMISSION_GRACE'
+        WHERE status='ACTIVE' AND active_deadline < ?""", (stamp,))
     db.execute("""UPDATE attempts SET status='EXPIRED', reason='SUBMISSION_EXPIRED'
         WHERE status='SUBMISSION_GRACE' AND submission_deadline < ?
           AND json_extract(snapshot, '$.completionReceipt.receivedAt') IS NULL
@@ -540,7 +549,7 @@ def advance_attempts(db, stamp):
               WHERE accounts.user_id=attempts.user_id
                 AND attempts.session_id=json_extract(arrival.value, '$[0]')
                 AND json_extract(arrival.value, '$[2]')<=attempts.submission_deadline
-          )""", (stamp, arrivals))
+          )""", (stamp, submission_arrivals))
     db.execute("""UPDATE attempts SET status='FAILED', reason='OBSERVATION_EVIDENCE_INCOMPLETE'
         WHERE status='COMPLETION_PENDING'
           AND json_extract(snapshot, '$.completion.reconciliationDeadlineAt') < ?""", (stamp,))
@@ -787,15 +796,20 @@ def distance_m(body, binding):
 
 @app.post("/api/v1/attempts/{sessionId}/gps")
 def authenticate_gps(sessionId: str, body: GpsRequest, credentials=Depends(bearer)):
-    received = now()
-    account = get_account(credentials)
-    if account is None:
+    if credentials is None:
         return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
-    user_id = account["user_id"]
+    with attempt_arrival(_gps_arrivals, sessionId, credentials) as received:
+        account = get_account(credentials)
+        if account is None:
+            return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
+        return accept_gps(sessionId, account["user_id"], body, received)
+
+
+def accept_gps(session_id, user_id, body, received):
     with closing(open_database()) as db, db:
         prepare_attempts(db)
         advance_attempts(db, received)
-        row = find_attempt(db, user_id, sessionId)
+        row = find_attempt(db, user_id, session_id)
         if row is None:
             return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
         canonical = body.model_dump_json()
@@ -824,8 +838,8 @@ def authenticate_gps(sessionId: str, body: GpsRequest, credentials=Depends(beare
         db.execute("""UPDATE attempts SET status='ACTIVE',gps_at=?,active_deadline=?,
             submission_deadline=?,gps_request=?,snapshot=? WHERE session_id=?""",
             (received, active_deadline, add_ms(active_deadline, settings["submissionGraceMs"]),
-             canonical, json.dumps(snapshot), sessionId))
-        return session_view(db, find_attempt(db, user_id, sessionId), now())
+             canonical, json.dumps(snapshot), session_id))
+        return session_view(db, find_attempt(db, user_id, session_id), now())
 
 
 class ObservationFix(BaseModel):
@@ -1247,7 +1261,7 @@ def submit_completion(sessionId: str, body: CompletionSubmission, credentials=De
     if credentials is None:
         return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
     try:
-        with completion_arrival(sessionId, credentials) as received:
+        with attempt_arrival(_submission_arrivals, sessionId, credentials) as received:
             account = get_account(credentials)
             if account is None:
                 return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
@@ -1305,7 +1319,7 @@ def defer_completion_receipt(session_id, user_id, body, received, credentials):
     snapshot = json.loads(row["snapshot"])
     if snapshot.get("completionReceipt") or snapshot.get("completion") or not completion_versions_match(row, snapshot, body):
         return
-    with _submission_arrivals_changed:
+    with _attempt_arrivals_changed:
         _deferred_completion_receipts.setdefault(
             (path, session_id, user_id), (digest(credentials.credentials), completion_receipt(body, received)),
         )
@@ -1313,7 +1327,7 @@ def defer_completion_receipt(session_id, user_id, body, received, credentials):
 
 def flush_deferred_completion_receipts(db):
     """Run first under the write lock. Retain each receipt until a later transaction sees it committed."""
-    with _submission_arrivals_changed:
+    with _attempt_arrivals_changed:
         pending = tuple(_deferred_completion_receipts.items())
     if not pending:
         return
@@ -1329,7 +1343,7 @@ def flush_deferred_completion_receipts(db):
                 snapshot["completionReceipt"] = receipt
                 db.execute("UPDATE attempts SET snapshot=? WHERE session_id=?", (json.dumps(snapshot), session_id))
                 continue
-        with _submission_arrivals_changed:
+        with _attempt_arrivals_changed:
             _deferred_completion_receipts.pop(key, None)
 
 
