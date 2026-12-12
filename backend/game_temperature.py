@@ -10,6 +10,7 @@ from direct_history_pipeline import KST, utc
 from direct_temperature_dataset import DATASET_RULE_VERSION, read_temperature_dataset
 from history_database import connect_history_database
 from sensor_read_model import has_table
+from temperature_recheck_requests import read_temperature_recheck_requests
 
 
 RULE_VERSION = "temperature-type7-v1"
@@ -66,7 +67,10 @@ def review_marker(db, day, stamp):
     requested = db.execute("SELECT revision FROM game_temperature_review_requests WHERE day=?",
                            (day.isoformat(),)).fetchone()
     revision = requested[0] if requested else 0
-    return f"{DATASET_RULE_VERSION}/{count}/{checked_at}/{after_auxiliary_review}/{revision}"
+    marker = f"{DATASET_RULE_VERSION}/{count}/{checked_at}/{after_auxiliary_review}/{revision}"
+    dataset_revision = read_temperature_recheck_requests(db).get(day, 0)
+    # Preserve previously evaluated markers for dates with only legacy requests.
+    return f"{marker}/dataset:{dataset_revision}" if dataset_revision else marker
 
 
 def evaluate_basis(dataset):
@@ -124,6 +128,11 @@ def publish_temperature_basis(db_path, stamp):
             SELECT day FROM game_temperature_review
             UNION SELECT day FROM game_temperature_review_requests
         ) WHERE day <= ? AND day NOT IN (SELECT day FROM game_temperature_basis)""", (latest_due.isoformat(),))}
+        published = {date.fromisoformat(row[0]) for row in db.execute(
+            "SELECT day FROM game_temperature_basis"
+        )}
+        pending.update(day for day in read_temperature_recheck_requests(db)
+                       if day <= latest_due and day not in published)
         if local.time() >= time(0, 30):
             pending.add(previous)
         for day in sorted(pending):

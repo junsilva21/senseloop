@@ -13,6 +13,7 @@ from game_temperature import (
 )
 from history_database import connect_history_database
 from sensor_analysis.history import SENSORS
+from temperature_recheck_requests import request_temperature_rechecks
 
 
 def dataset_fixture(values, *, complete=True, sensors=10):
@@ -119,7 +120,7 @@ class GameTemperatureTest(TestCase):
             self.assertEqual([], basis())
             with db:
                 db.execute("UPDATE direct_history_assessments SET temperature=? WHERE fingerprint=?", (temp, ref))
-                request_temperature_recheck(db, [day])
+                request_temperature_rechecks(db, [day], requested_at=start + timedelta(hours=2))
             publish_temperature_basis(path, start + timedelta(hours=2))
             published = basis()
             self.assertEqual(1, len(published))
@@ -127,7 +128,7 @@ class GameTemperatureTest(TestCase):
             self.assertEqual(start + timedelta(hours=2), datetime.fromisoformat(published[0][2]))
             with db:
                 db.execute("DELETE FROM history_sync_pages")
-                request_temperature_recheck(db, [day])
+                request_temperature_rechecks(db, [day], requested_at=start + timedelta(hours=3))
             with patch("game_temperature.read_temperature_dataset") as read:
                 publish_temperature_basis(path, start + timedelta(hours=3))
                 read.assert_not_called()
@@ -155,3 +156,46 @@ class GameTemperatureTest(TestCase):
             with closing(connect_history_database(path)) as db:
                 self.assertIsNotNone(current_basis(db, retry_at.isoformat(timespec="microseconds")))
             self.assertEqual(2, read.call_count)
+
+    def test_dataset_request_rechecks_older_day_without_a_legacy_marker(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "temperature.sqlite"
+        day = date(2026, 12, 8)
+        stamp = datetime(2026, 12, 10, 15, 30, tzinfo=timezone.utc)
+        with closing(connect_history_database(path)) as db, db:
+            db.execute("BEGIN")
+            request_temperature_rechecks(db, [day], requested_at=stamp)
+
+        def read_dataset(db, requested_day, *, evaluated_at):
+            return dataset_fixture(range(300), complete=requested_day == day)
+
+        with patch("game_temperature.read_temperature_dataset", side_effect=read_dataset) as read:
+            publish_temperature_basis(path, stamp)
+            self.assertEqual([day, date(2026, 12, 10)], [call.args[1] for call in read.call_args_list])
+            publish_temperature_basis(path, stamp + timedelta(minutes=1))
+            self.assertEqual(2, read.call_count)
+        with closing(connect_history_database(path)) as db:
+            self.assertEqual([(day.isoformat(),)], db.execute("SELECT day FROM game_temperature_basis").fetchall())
+            self.assertEqual([(1,)], db.execute("SELECT revision FROM temperature_dataset_recheck_requests").fetchall())
+
+    def test_dataset_revision_changed_after_snapshot_defers_publication(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "temperature.sqlite"
+        day = date(2026, 12, 10)
+        stamp = datetime(2026, 12, 10, 15, 30, tzinfo=timezone.utc)
+        dataset = dataset_fixture(range(300))
+
+        def correct_then_evaluate(values, percentile):
+            if percentile == 33:
+                with closing(connect_history_database(path)) as db, db:
+                    db.execute("BEGIN")
+                    request_temperature_rechecks(db, [day], requested_at=stamp)
+            return type7(values, percentile)
+
+        with patch("game_temperature.read_temperature_dataset", return_value=dataset):
+            with patch("game_temperature.type7", side_effect=correct_then_evaluate):
+                publish_temperature_basis(path, stamp)
+            with closing(connect_history_database(path)) as db:
+                self.assertEqual([], read_evaluations(db, 1))
+            retry_at = stamp + timedelta(minutes=1)
+            publish_temperature_basis(path, retry_at)
+            with closing(connect_history_database(path)) as db:
+                self.assertIsNotNone(current_basis(db, retry_at.isoformat(timespec="microseconds")))
