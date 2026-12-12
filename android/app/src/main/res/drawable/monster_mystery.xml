@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="170dp" android:height="170dp" android:viewportWidth="100" android:viewportHeight="100">
+    <!-- Shared, species-neutral silhouette; never derived from a pending reward. -->
+    <path android:fillColor="#34445B" android:pathData="M24,40 Q16,14 34,27 Q50,17 66,27 Q84,14 76,40 Q90,54 81,72 L87,83 Q78,90 68,83 Q50,91 32,83 Q22,90 13,83 L19,72 Q10,54 24,40 Z" />
+    <path android:strokeColor="#B9C6DA" android:strokeWidth="3" android:strokeLineCap="round"
+        android:fillColor="#00000000" android:pathData="M43,45 C43,35 61,35 58,46 C57,50 50,50 50,57 M50,65 L50,66" />
+</vector>

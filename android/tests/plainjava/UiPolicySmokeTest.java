@@ -1,4 +1,6 @@
 import kr.ac.cbnu.senseloop.CoinFormat;
+import kr.ac.cbnu.senseloop.UiMissionPolicy;
+import kr.ac.cbnu.senseloop.UiIntegrationContract.MissionItem;
 import kr.ac.cbnu.senseloop.UiSessionPolicy;
 
 /** No Android SDK required. Run from android/: bash tests/plainjava/run.sh */
@@ -8,6 +10,17 @@ public class UiPolicySmokeTest {
     }
 
     public static void main(String[] args) {
+        yes(!UiMissionPolicy.canSelect(null), "Loading availability must not enable start");
+        yes(!UiMissionPolicy.canSelect(new MissionItem("a", "campus", "manual", null, null, true, 1)),
+                "Positive server cooldown must override stale eligible=true");
+        yes(!UiMissionPolicy.canSelect(new MissionItem("a", "campus", "manual", "MISSION_COOLDOWN", null, true, 0)),
+                "Unknown cooldown duration must not enable start");
+        yes(!UiMissionPolicy.canSelect(new MissionItem("a", "campus", "manual", "MISSION_UNAVAILABLE", null, true, 0)),
+                "Unavailable server reason must not enable start");
+        yes(!UiMissionPolicy.canSelect(new MissionItem("a", "campus", "manual", null, null, false, 0)),
+                "Zero cooldown alone does not prove eligibility");
+        yes(UiMissionPolicy.canSelect(new MissionItem("a", "campus", "manual", null, null, true, 0)),
+                "Fresh eligible response enables selection");
         UiSessionPolicy.Stage s = UiSessionPolicy.Stage.RECEIVING;
         yes(UiSessionPolicy.canRequestCancel(s, true), "RECEIVING before storedAt may request cancel");
         yes(!UiSessionPolicy.canRequestCancel(s, false), "RECEIVING unknown/after storedAt is not cancellable");
@@ -77,6 +90,14 @@ public class UiPolicySmokeTest {
                 "Backend internal units: 100000 to 1 coin");
         yes(CoinFormat.hourlyProduction(1L) == 36.0,
                 "1 internal unit/ms equals 36 coins/hour");
-        System.out.println("PASS: 30 presentation policy / units assertions");
+        for (UiSessionPolicy.Stage stage : UiSessionPolicy.Stage.values()) {
+            boolean failure = stage == UiSessionPolicy.Stage.FAILED
+                    || stage == UiSessionPolicy.Stage.CANCELLED || stage == UiSessionPolicy.Stage.EXPIRED;
+            yes(UiSessionPolicy.shouldShowEscape(stage, true) == failure,
+                    "Only a confirmed unsuccessful terminal state may show escape: " + stage);
+            yes(!UiSessionPolicy.shouldShowEscape(stage, false),
+                    "A mission without a silhouette must not show escape: " + stage);
+        }
+        System.out.println("PASS: presentation policy / units assertions including all escape states");
     }
 }

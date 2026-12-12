@@ -79,3 +79,14 @@
 - `speciesId`, `slotId`, `displayName` 매핑 테이블. 디자인 이름은 가칭.
 
 **보안:** Research API 키, 로그인 토큰, 서버 비밀번호를 XML/Java/PR에 작성하지 마세요. 테스트에서 실제 장치·Research 업로드/보상 지급을 수행하지 않습니다.
+
+## 길들이기 및 타격 연출 (2026-12-11)
+
+- `HP_ZERO_VERIFYING`에서만 종과 무관한 공통 실루엣을 반복 표시한다. 검증 시간, 엄격 GPS 조건, GHOST 조건을 화면에 노출하거나 UI 타이머로 완료하지 않는다.
+- Core가 바로 `EVIDENCE_SUBMITTING`을 전달하면 길들이기를 생략한다. 다른 제출/처리 상태로 전환되면 반복 연출을 중지한다.
+- 해당 세션에서 실루엣을 표시했던 경우에만 `FAILED` / `CANCELLED` / `EXPIRED`에서 도망 연출을 표시한다. GPS 품질 저하와 통신 오류만으로 이 상태를 만들지 않는다.
+- 실제 몬스터 공개는 기존 `COMPLETED`와 동일 세션의 확정 보상 조건을 유지한다.
+- `CoreUiAdapter`는 `CoreSessionController.onAdvertisement()`의 `AdResult.strikeCue`가 있을 때만 UI 타격 함수를 호출한다. 적격 판정/간격 제한은 Core가 담당하며 UI는 HP를 차감하지 않는다. Backend API 변경은 없다.
+- 상점 설명은 기본 DPS Lv.1 1.0 / Lv.2 1.2 / Lv.3 1.4이며 채굴 HP는 기존 Core 표시값을 따른다.
+
+기기 확인 시 개발 화면에서 ACTIVE → HP_ZERO_VERIFYING → EVIDENCE_SUBMITTING → COMPLETION_PENDING 순서로 전환하여 반복 중지와 하단 탐험 목록 복귀를 확인한다. HP_ZERO_VERIFYING 이후 FAILED/CANCELLED/EXPIRED는 도망을, ACTIVE에서 바로 종료하면 일반 종료를 표시해야 한다. 실제 GPS/BLE 및 서버 보상 흐름은 실기기 연동 검증이 필요하다.

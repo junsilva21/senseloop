@@ -1,17 +1,17 @@
-<?xml version='1.0' encoding='UTF-8'?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:fillViewport="true">
   <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
-    <TextView style="@style/UiTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="상점"/>
-    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/bg_panel" android:padding="14dp" android:layout_marginBottom="16dp">
-      <TextView style="@style/UiTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="내 코인" android:id="@+id/txtShopBalance"/>
-      <TextView style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="받을 수 있는 코인" android:id="@+id/txtShopPending"/>
-      <Button android:id="@+id/btnSettle" style="@style/UiPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="코인 받기"/>
+    <TextView style="@style/UiTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="상점" android:background="@drawable/bg_title_plaque" android:padding="14dp" android:gravity="center" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/bg_panel" android:padding="20dp" android:layout_marginBottom="16dp">
+      <TextView style="@style/UiTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="내 코인" android:id="@+id/txtShopBalance" android:background="@drawable/bg_title_plaque" android:padding="14dp" android:gravity="center" />
+      <TextView style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="받을 수 있는 코인" android:id="@+id/txtShopPending" />
+      <Button android:id="@+id/btnSettle" style="@style/UiPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="코인 받기" android:drawableStart="@drawable/game_star" android:drawablePadding="8dp" />
     </LinearLayout>
-    <ImageView android:layout_width="match_parent" android:layout_height="195dp" android:scaleType="fitCenter" android:contentDescription="곡괭이" android:src="@drawable/pickaxe_2" android:layout_marginBottom="14dp" android:id="@+id/imgShopPickaxe"/>
-    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/bg_panel" android:padding="14dp" android:layout_marginBottom="16dp">
-      <TextView style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="곡괭이" android:id="@+id/txtShopPickaxe"/>
-      <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="다음 강화 비용" android:id="@+id/txtShopNext"/>
+    <ImageView android:layout_width="match_parent" android:layout_height="216dp" android:background="@drawable/bg_title_plaque" android:padding="20dp" android:scaleType="fitCenter" android:contentDescription="곡괭이" android:src="@drawable/pickaxe_2" android:layout_marginBottom="14dp" android:id="@+id/imgShopPickaxe" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/bg_panel" android:padding="20dp" android:layout_marginBottom="16dp">
+      <TextView style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="곡괭이" android:id="@+id/txtShopPickaxe" />
+      <TextView style="@style/UiNote" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:text="다음 강화 비용" android:id="@+id/txtShopNext" />
     </LinearLayout>
-    <Button android:id="@+id/btnUpgrade" style="@style/UiPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="곡괭이 강화"/>
+    <TextView android:id="@+id/txtShopEffect" style="@style/UiText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" />
+    <Button android:id="@+id/btnUpgrade" style="@style/UiPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="곡괭이 강화" />
   </LinearLayout>
 </ScrollView>
