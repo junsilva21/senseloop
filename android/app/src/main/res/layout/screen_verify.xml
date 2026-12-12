@@ -1,8 +1,7 @@
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent">
-  <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:src="@drawable/sunny_clearing" android:scaleType="centerCrop" android:importantForAccessibility="no" />
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:background="@color/background">
   <ScrollView android:layout_width="match_parent" android:layout_height="match_parent" android:fillViewport="true">
     <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
-      <TextView android:id="@+id/txtVerifyHeading" style="@style/PlayHeading" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:gravity="center" android:background="@drawable/bg_title_plaque" android:padding="14dp" />
+      <TextView android:id="@+id/txtVerifyHeading" style="@style/PlayHeading" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:gravity="start" android:padding="0dp" />
       <FrameLayout android:id="@+id/waitingEggPanel" android:layout_width="match_parent" android:layout_height="290dp" android:layout_marginTop="14dp">
         <ImageView android:id="@+id/imgWaitingEgg" android:layout_width="224dp" android:layout_height="224dp" android:layout_gravity="center|bottom" android:background="@drawable/bg_egg_glow" android:contentDescription="금이 간 알" android:padding="12dp" android:scaleType="fitCenter" android:src="@drawable/egg_3" android:layout_marginBottom="12dp" />
       </FrameLayout>

@@ -1,11 +1,1 @@
-<resources>
-    <color name="navy">#503820</color><color name="navy_deep">#352819</color>
-    <color name="surface">#FFF4DA</color><color name="surface_strong">#F1DFB6</color>
-    <color name="background">#FFF8E8</color><color name="white">#FFFFFF</color>
-    <color name="soft">#746047</color><color name="primary">#806022</color>
-    <color name="primary_pressed">#654919</color><color name="mint">#427D73</color>
-    <color name="outline">#E4C88F</color><color name="gold">#8A602C</color>
-    <color name="danger">#A74560</color><color name="danger_surface">#FFF0F3</color>
-    <color name="success">#347366</color><color name="success_surface">#EAF6F1</color>
-    <color name="warning_surface">#FFF5E3</color><color name="disabled">#9296A8</color>
-</resources>
+<resources><color name="navy">#23324A</color><color name="navy_deep">#172840</color><color name="surface">#EAF0FA</color><color name="surface_strong">#D9E3F4</color><color name="background">#F5F7FC</color><color name="white">#FFFFFF</color><color name="soft">#68778E</color><color name="primary">#3564D8</color><color name="primary_pressed">#274CAE</color><color name="mint">#427D73</color><color name="outline">#D7DEEA</color><color name="gold">#947025</color><color name="danger">#A74560</color><color name="danger_surface">#FFF0F3</color><color name="success">#347366</color><color name="success_surface">#EAF6F1</color><color name="warning_surface">#FFF5E3</color><color name="disabled">#9296A8</color></resources>

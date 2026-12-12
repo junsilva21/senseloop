@@ -1331,6 +1331,16 @@ public class MainActivity extends Activity {
                 R.color.primary : R.color.soft));
         if (shop != null) shop.setTextColor(getColor(selected == Screen.SHOP ?
                 R.color.primary : R.color.soft));
+        styleNavigationTab(missions, selected == Screen.MISSIONS || selected == Screen.DETAIL);
+        styleNavigationTab(collection, selected == Screen.COLLECTION);
+        styleNavigationTab(shop, selected == Screen.SHOP);
+    }
+
+    private void styleNavigationTab(Button button, boolean selected) {
+        if (button == null) return;
+        button.setSelected(selected);
+        button.setTypeface(button.getTypeface(), selected
+                ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
     }
 
     /** Core has already qualified and throttled this cue. No HP or GPS decision here. */
