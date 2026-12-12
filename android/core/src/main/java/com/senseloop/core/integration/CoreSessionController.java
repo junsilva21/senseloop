@@ -48,6 +48,9 @@ import java.util.concurrent.RejectedExecutionException;
  * 비정상 종료 보고: ACTIVE에서 완료 조건 전에 활동이 멈추면(Bluetooth·권한·스캔·전경·실제 이탈) /terminations로 알린다.
  *   결과를 모르면 같은 requestId·같은 본문으로 다시 보내고, 서버가 거절하면(409·422) 다시 보내지 않고 서버 상태를 조회한다.
  *
+ * 처리 중 자동 조회: 서버가 RECEIVING·COMPLETION_PENDING·관측 대조·REWARD_PENDING이라고 답하면 tick에서 원세션을
+ *   2·3·5·10·30·60초 간격으로 다시 조회한다(PENDING_REFRESH_DELAYS_MS). 최종 상태를 받으면 멈춘다.
+ *
  * 하지 않는 일(남은 작업): Research 큐(7단계), 진행 중 세션의 자동 채굴 재개(금지, FR-68).
  */
 public final class CoreSessionController {
@@ -95,6 +98,12 @@ public final class CoreSessionController {
     static final long[] RETRY_DELAYS_MS = {5_000L, 30_000L, 120_000L, 300_000L};
     /** GPS 인증을 422 뒤 새 표본으로 다시 보낼 때 최소 간격(Core 결정, 서버 요청 폭주 방지) */
     static final long GPS_RETRY_MIN_INTERVAL_MS = 2_000L;
+    /**
+     * 서버가 처리 중(접수·검증·관측 대조·보상 대기)이라고 답한 세션을 다시 조회하는 간격(Core 결정).
+     * 보통은 몇 초 안에 끝나므로 처음에는 짧게 묻고, 같은 단계가 이어지면 늘린다. 관측 대조는 최대 1시간까지 걸릴 수 있어 60초에서 멈춘다.
+     * 단계가 바뀌면(예: COMPLETION_PENDING → REWARD_PENDING) 처음 간격부터 다시 센다.
+     */
+    static final long[] PENDING_REFRESH_DELAYS_MS = {2_000L, 3_000L, 5_000L, 10_000L, 30_000L, 60_000L};
 
     private final CoreServerApi api;
     private final Sink sink;
@@ -129,6 +138,16 @@ public final class CoreSessionController {
     private final Map<String, CancelRequest> cancels = new HashMap<String, CancelRequest>();
     /** 결과를 아직 모르는 종료 보고. 값의 json은 처음 만든 본문이고 재전송 때 바꾸지 않는다 */
     private final Map<String, Retry> terminations = new HashMap<String, Retry>();
+    /** 서버가 처리 중이라고 답해서 다음 단계를 기다리며 다시 조회할 세션 */
+    private final Map<String, PendingRefresh> pendingRefreshes = new HashMap<String, PendingRefresh>();
+
+    private static final class PendingRefresh {
+        /** 마지막으로 받은 처리 중 단계. 단계가 바뀌면 간격을 처음부터 다시 센다 */
+        Stage stage;
+        /** 이 단계를 연속으로 받은 횟수 */
+        int count;
+        long nextAttemptMs;
+    }
 
     private static final class SentBatch {
         final ObservationBatch batch;
@@ -336,7 +355,43 @@ public final class CoreSessionController {
         for (Map.Entry<String, Retry> e : new HashMap<String, Retry>(terminations).entrySet()) {
             if (e.getValue().nextAttemptMs <= now) sendTermination(e.getKey(), e.getValue(), now);
         }
+        refreshPendingSessions(now);
         pumpObservations();
+    }
+
+    /**
+     * 서버가 처리 중이라고 답한 세션을 정해진 간격으로 다시 조회한다. 사용자가 "결과 확인"을 누르지 않아도
+     * 보상 확정(COMPLETED)이나 실패가 화면에 반영되게 하려는 것이다.
+     * 완료 근거의 결과를 아직 모르는 세션은 건너뛴다. 그때는 제출 재시도가 서버 상태를 가져온다.
+     * 조회에 실패하면 같은 간격으로 다시 묻는다. 성공하면 applyView가 다음 간격을 정하거나(계속 처리 중) 목록에서 지운다.
+     */
+    private void refreshPendingSessions(long now) {
+        for (Map.Entry<String, PendingRefresh> e : new HashMap<String, PendingRefresh>(pendingRefreshes).entrySet()) {
+            String sessionId = e.getKey();
+            PendingRefresh p = e.getValue();
+            if (p.nextAttemptMs > now || submissions.containsKey(sessionId)) continue;
+            p.nextAttemptMs = now + pendingDelay(p.count);
+            refresh(sessionId);
+        }
+    }
+
+    /** 받은 서버 단계에 맞춰 다시 조회할지 정한다. 처리 중이 아니면 조회를 멈춘다. */
+    private void schedulePendingRefresh(String sessionId, Stage stage) {
+        if (!SessionStageMapper.isServerProcessing(stage)) {
+            pendingRefreshes.remove(sessionId);
+            return;
+        }
+        PendingRefresh p = pendingRefreshes.get(sessionId);
+        if (p == null) {
+            p = new PendingRefresh();
+            pendingRefreshes.put(sessionId, p);
+        }
+        if (p.stage != stage) {
+            p.stage = stage;
+            p.count = 0;
+        }
+        p.nextAttemptMs = nowMs() + pendingDelay(p.count);
+        p.count++;
     }
 
     // ---------------------------------------------------------------- 조회
@@ -481,6 +536,7 @@ public final class CoreSessionController {
             lastEngineView = view;
         }
         present(view, stage);
+        schedulePendingRefresh(view.sessionId, stage);
         if (!SessionStageMapper.isTerminal(stage)) return;
         if (engine != null && view.sessionId.equals(engine.getSessionId())) {
             if (!endHandled) io.stopFieldInputs();
@@ -590,6 +646,10 @@ public final class CoreSessionController {
 
     private static long delay(int failures) {
         return RETRY_DELAYS_MS[Math.min(failures, RETRY_DELAYS_MS.length - 1)];
+    }
+
+    private static long pendingDelay(int count) {
+        return PENDING_REFRESH_DELAYS_MS[Math.min(count, PENDING_REFRESH_DELAYS_MS.length - 1)];
     }
 
     private static boolean isBlank(String s) {

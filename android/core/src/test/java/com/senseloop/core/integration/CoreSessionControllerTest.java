@@ -526,6 +526,121 @@ public class CoreSessionControllerTest {
                 new OriginalSessionRegistry(kv).list());
     }
 
+    // ---------------------------------------------------------------- 처리 중 자동 조회
+
+    SessionViewDto s9(String status) {
+        SessionViewDto v = view(status);
+        v.sessionId = "s9";
+        return v;
+    }
+
+    /** 재실행 복원으로 s9의 COMPLETION_PENDING을 받은 상태를 만든다. 조회 기록은 비운다. */
+    void restorePending() {
+        new OriginalSessionRegistry(kv).add("s9");
+        server.game.add(ApiResult.success(200, new GameStateDto()));
+        server.attempt.add(ApiResult.success(200, s9("COMPLETION_PENDING")));
+        controller.restore();
+        assertSame(Stage.COMPLETION_PENDING, last().stage);
+        server.attemptCalls.clear();
+    }
+
+    @Test
+    public void pendingCompletion_isRefreshedAutomaticallyUntilReward() {
+        restorePending();
+        clock.advanceMs(1_999);
+        controller.tick();
+        assertTrue("첫 조회는 2초 뒤", server.attemptCalls.isEmpty());
+
+        server.attempt.add(ApiResult.success(200, s9("REWARD_PENDING")));
+        clock.advanceMs(1);
+        controller.tick();
+        assertEquals(Collections.singletonList("s9"), server.attemptCalls);
+        assertSame(Stage.REWARD_PENDING, last().stage);
+
+        SessionViewDto done = s9("COMPLETED");
+        done.reward = new RewardDto();
+        server.attempt.add(ApiResult.success(200, done));
+        GameStateDto g = new GameStateDto();
+        g.balanceUnits = 7_000_000L;
+        server.game.add(ApiResult.success(200, g));
+        clock.advanceMs(2_000); // 단계가 바뀌었으므로 다시 2초 간격
+        controller.tick();
+        assertEquals(2, server.attemptCalls.size());
+        assertSame(Stage.COMPLETED, last().stage);
+        assertEquals("버튼을 누르지 않아도 보상이 화면에 간다", Collections.singletonList(7_000_000L), rewards);
+
+        clock.advanceMs(600_000);
+        controller.tick();
+        assertEquals("최종 상태 뒤에는 더 묻지 않는다", 2, server.attemptCalls.size());
+    }
+
+    @Test
+    public void pendingRefresh_backsOffWhileTheSameStageContinues() {
+        restorePending();
+        long[] expected = {2_000L, 3_000L, 5_000L, 10_000L, 30_000L, 60_000L, 60_000L};
+        for (int i = 0; i < expected.length; i++) {
+            server.attempt.add(ApiResult.success(200, s9("COMPLETION_PENDING")));
+            clock.advanceMs(expected[i] - 1);
+            controller.tick();
+            assertEquals("조회 " + (i + 1) + "은 " + expected[i] + "ms 전에 하지 않는다", i, server.attemptCalls.size());
+            clock.advanceMs(1);
+            controller.tick();
+            assertEquals("조회 " + (i + 1) + "은 " + expected[i] + "ms에 한다", i + 1, server.attemptCalls.size());
+        }
+    }
+
+    @Test
+    public void pendingRefresh_keepsAskingAfterTransportFailure() {
+        restorePending();
+        clock.advanceMs(2_000);
+        controller.tick(); // 응답 없음(가짜 서버 큐가 비어 있으면 통신 실패)
+        assertEquals(1, server.attemptCalls.size());
+        assertSame("실패해도 화면 단계는 그대로", Stage.COMPLETION_PENDING, last().stage);
+
+        SessionViewDto failed = s9("FAILED");
+        failed.reasonCode = "OBSERVATION_EVIDENCE_INCOMPLETE";
+        server.attempt.add(ApiResult.success(200, failed));
+        clock.advanceMs(2_999);
+        controller.tick();
+        assertEquals("실패 뒤에도 다음 간격(3초)을 지킨다", 1, server.attemptCalls.size());
+        clock.advanceMs(1);
+        controller.tick();
+        assertEquals(2, server.attemptCalls.size());
+        assertSame(Stage.FAILED, last().stage);
+        clock.advanceMs(600_000);
+        controller.tick();
+        assertEquals(2, server.attemptCalls.size());
+    }
+
+    @Test
+    public void activeOrGraceSessions_areNotPolled() {
+        new OriginalSessionRegistry(kv).add("s9");
+        server.game.add(ApiResult.success(200, new GameStateDto()));
+        server.attempt.add(ApiResult.success(200, s9("SUBMISSION_GRACE")));
+        controller.restore();
+        server.attemptCalls.clear();
+        clock.advanceMs(600_000);
+        controller.tick();
+        assertTrue("제출 유예는 단말이 할 일이 있는 단계라 자동 조회하지 않는다", server.attemptCalls.isEmpty());
+    }
+
+    @Test
+    public void pendingRefresh_waitsWhileSubmissionResultIsUnknown() {
+        new OriginalSessionRegistry(kv).add("s9");
+        evidence.saveSealed("s9", "{\"sealed\":true}");
+        evidence.saveFrozen("s9", "{\"frozen\":true}", 59_000L);
+        restorePending();
+        // 사용자가 기존 근거 제출을 눌렀는데 결과를 모른다(503). 이 동안은 제출 재시도가 상태를 가져온다
+        SessionViewDto grace = s9("SUBMISSION_GRACE");
+        server.attempt.add(ApiResult.success(200, grace));
+        server.submit.add(ApiResult.<SessionViewDto>httpError(503, "SUBMISSION_UNCONFIRMED", null));
+        controller.submitOriginal("s9");
+        int afterSubmit = server.attemptCalls.size();
+        clock.advanceMs(4_999); // 제출 재시도(5초) 전, 처리 중 조회 간격(2초)은 지났다
+        controller.tick();
+        assertEquals("제출 결과를 모르는 동안에는 처리 중 조회를 하지 않는다", afterSubmit, server.attemptCalls.size());
+    }
+
     @Test
     public void restore_waitsForCommittedRewardWithoutResubmitting() {
         new OriginalSessionRegistry(kv).add("s9");

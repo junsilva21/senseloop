@@ -27,6 +27,16 @@ Retrofit을 쓰지 않은 이유: Core는 외부 라이브러리 없이 JVM에�
 
 관측 A와 완료 근거는 Core가 만든 JSON 문자열을 UTF-8 바이트 그대로 보낸다. 리다이렉트는 따라가지 않는다. 시간 제한은 연결 3초, 응답 10초다(`HttpCoreServerApi`의 상수).
 
+### 처리 중 단계의 자동 조회
+
+서버가 `RECEIVING`·`COMPLETION_PENDING`(관측 대조 포함)·`REWARD_PENDING`이라고 답하면, 서버가 근거를 처리하는 중이고 단말이 할 일은 없다. 그래서 Core가 tick에서 원세션(`GET /attempts/{id}`)을 다시 조회해 다음 단계를 가져온다. 사용자가 "결과 확인"을 누르지 않아도 보상 확정이나 실패가 화면에 반영된다.
+
+- 간격: 2·3·5·10·30·60초, 그 뒤로는 60초(`CoreSessionController.PENDING_REFRESH_DELAYS_MS`). 단계가 바뀌면(예: `COMPLETION_PENDING` → `REWARD_PENDING`) 2초부터 다시 센다. 관측 대조는 최대 1시간 걸릴 수 있어 간격을 60초에서 멈췄다.
+- 최종 상태(`COMPLETED`·`FAILED`·`CANCELLED`·`EXPIRED`)나 처리 중이 아닌 단계를 받으면 조회를 멈춘다.
+- 조회가 실패하면 같은 간격으로 다시 묻는다.
+- 완료 근거 제출의 결과를 아직 모르면(503 등) 조회하지 않는다. 그때는 제출 재시도가 서버 상태를 가져온다.
+- 화면의 "결과 확인" 버튼은 그대로 둔다. 바로 확인하고 싶을 때 쓴다.
+
 ## 앱에 연결하기
 
 빌드에서 `-PsenseloopServerUrl=...`로 주소를 지정하면 `MainActivity`가 `CoreIntegration.install(this)`를 호출한다. Core와 `BackendUiAdapter`가 같은 HTTP 클라이언트와 계정 토큰을 사용한다. 주소를 생략한 빌드는 UI 미리보기로 열린다.
