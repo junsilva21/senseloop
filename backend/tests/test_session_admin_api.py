@@ -705,6 +705,53 @@ class SessionAndAdminApiTest(TestCase):
         self.assertEqual(200, restored.status_code, restored.text)
         self.assertEqual((deadline, "COMPLETED"), (restored.json()["receivedAt"], restored.json()["status"]))
 
+    def test_receipt_survives_exclusive_lock_during_fallback_read(self):
+        uri, anchor = self.activate_general_sensor()
+        deadline = datetime.fromisoformat(self.client.get(uri, headers=self.player).json()["submissionDeadlineAt"])
+        self.clock = deadline - timedelta(milliseconds=1)
+        arrival = self.clock.isoformat(timespec="microseconds")
+        payload = self.ghost_payload(anchor)
+        connect = main.open_database
+        defer_receipt = main.defer_completion_receipt
+        write_failed = Event()
+        read_locked = Event()
+
+        def short_wait():
+            db = connect()
+            db.execute("PRAGMA busy_timeout=0")
+            return db
+
+        def defer(*args):
+            write_failed.set()
+            self.assertTrue(read_locked.wait(5))
+            defer_receipt(*args)
+
+        def submit():
+            return self.client.post(uri + "/submissions", headers=self.player, json=payload)
+
+        with closing(sqlite3.connect(database_path())) as writer, ThreadPoolExecutor(max_workers=1) as pool:
+            writer.execute("BEGIN IMMEDIATE")
+            with patch("main.open_database", side_effect=short_wait), patch("main.defer_completion_receipt", side_effect=defer):
+                pending = pool.submit(submit)
+                try:
+                    self.assertTrue(write_failed.wait(5))
+                    writer.rollback()
+                    writer.execute("BEGIN EXCLUSIVE")
+                    read_locked.set()
+                    try:
+                        pending.result(timeout=0.15)
+                    except TimeoutError:
+                        pass
+                finally:
+                    writer.rollback()
+                    read_locked.set()
+                refused = pending.result(timeout=5)
+        self.assertEqual(503, refused.status_code, refused.text)
+        self.clock = deadline + timedelta(seconds=1)
+        restored = submit()
+        self.assertEqual(200, restored.status_code, restored.text)
+        self.assertEqual((arrival, "COMPLETED"), (restored.json()["receivedAt"], restored.json()["status"]))
+
     def test_user_can_cancel_after_receipt_but_before_proof_storage(self):
         uri, anchor = self.activate_general_sensor()
         deadline = self.client.get(uri, headers=self.player).json()["submissionDeadlineAt"]

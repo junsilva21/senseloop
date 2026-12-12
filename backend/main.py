@@ -1292,7 +1292,8 @@ def defer_completion_receipt(session_id, user_id, body, received, credentials):
     """Keep one authenticated arrival per open session while its DB cannot write."""
     path = database_path().resolve()
     try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+        # In rollback-journal mode a writer's commit can briefly block readers too.
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
             db.row_factory = sqlite3.Row
             row = find_attempt(db, user_id, session_id)
     except sqlite3.OperationalError as exc:
