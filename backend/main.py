@@ -493,18 +493,18 @@ def add_ms(stamp, ms):
 
 _attempt_arrivals_changed = Condition()
 _gps_arrivals = {}
-_submission_arrivals = {}
+_completion_and_termination_arrivals = {}
 _deferred_completion_receipts = {}
 
 
 @contextmanager
-def attempt_arrival(arrivals, session_id, credentials):
-    """Keep a GPS or completion arrival visible until its first database decision."""
+def attempt_arrival(arrivals, session_id, credentials, *, protects_deadline=True):
+    """Order requests for the same owner and session through their first database decision."""
     key = object()
     owner = (session_id, digest(credentials.credentials))
     with _attempt_arrivals_changed:
         received = now()
-        arrivals[key] = (*owner, received)
+        arrivals[key] = (*owner, received, protects_deadline)
     try:
         with _attempt_arrivals_changed:
             # Whichever request obtains SQLite's write lock first must still
@@ -521,8 +521,9 @@ def attempt_arrival(arrivals, session_id, credentials):
 
 def advance_attempts(db, stamp):
     with _attempt_arrivals_changed:
-        gps_arrivals = json.dumps(list(_gps_arrivals.values()))
-        protected = list(_submission_arrivals.values())
+        gps_arrivals = json.dumps([arrival[:3] for arrival in _gps_arrivals.values()])
+        protected = [(session, token, received) for session, token, received, protects_deadline
+                     in _completion_and_termination_arrivals.values() if protects_deadline]
         if _deferred_completion_receipts:
             path = database_path().resolve()
             protected.extend((session, token, receipt["receivedAt"])
@@ -1261,7 +1262,7 @@ def submit_completion(sessionId: str, body: CompletionSubmission, credentials=De
     if credentials is None:
         return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
     try:
-        with attempt_arrival(_submission_arrivals, sessionId, credentials) as received:
+        with attempt_arrival(_completion_and_termination_arrivals, sessionId, credentials) as received:
             account = get_account(credentials)
             if account is None:
                 return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
@@ -1722,11 +1723,17 @@ def valid_termination(row, body, snapshot, received):
 
 @app.post("/api/v1/attempts/{sessionId}/terminations")
 def terminate_attempt(sessionId: str, body: TerminationRequest, credentials=Depends(bearer)):
-    received = now()
-    account = get_account(credentials)
-    if account is None:
+    if credentials is None:
         return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
-    user_id = account["user_id"]
+    with attempt_arrival(_completion_and_termination_arrivals, sessionId, credentials,
+                         protects_deadline=False) as received:
+        account = get_account(credentials)
+        if account is None:
+            return error(401, "AUTH_REQUIRED", "인증이 필요합니다.")
+        return apply_termination(sessionId, account["user_id"], body, received)
+
+
+def apply_termination(session_id, user_id, body, received):
     key = (user_id, str(body.requestId))
     payload = json.dumps(body.model_dump(mode="json"), sort_keys=True)
     messages = {
@@ -1735,13 +1742,13 @@ def terminate_attempt(sessionId: str, body: TerminationRequest, credentials=Depe
     }
     with closing(open_database()) as db, db:
         prepare_attempts(db)
-        row = find_attempt(db, user_id, sessionId)
+        row = find_attempt(db, user_id, session_id)
         if row is None:
             return error(404, "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.")
         previous = db.execute("""SELECT * FROM attempt_terminations
             WHERE user_id=? AND request_id=?""", key).fetchone()
         if previous is not None:
-            if previous["session_id"] != sessionId or previous["payload"] != payload:
+            if previous["session_id"] != session_id or previous["payload"] != payload:
                 return error(409, "IDEMPOTENCY_CONFLICT", "요청 ID의 내용이 달라졌습니다.")
             if previous["error_code"]:
                 code = previous["error_code"]
@@ -1749,11 +1756,12 @@ def terminate_attempt(sessionId: str, body: TerminationRequest, credentials=Depe
             return json.loads(previous["response"])
 
         advance_attempts(db, received)
-        row = find_attempt(db, user_id, sessionId)
+        row = find_attempt(db, user_id, session_id)
         snapshot = json.loads(row["snapshot"])
         response = None
         http_status, code = None, None
-        if row["status"] not in ("GPS_PENDING", "ACTIVE", "SUBMISSION_GRACE") or snapshot.get("completion"):
+        if (row["status"] not in ("GPS_PENDING", "ACTIVE", "SUBMISSION_GRACE")
+                or snapshot.get("completionReceipt") or snapshot.get("completion")):
             http_status, code = 409, "SESSION_CLOSED"
         elif not valid_termination(row, body, snapshot, datetime.fromisoformat(received)):
             http_status, code = 422, "TERMINATION_EVIDENCE_INVALID"
@@ -1764,12 +1772,12 @@ def terminate_attempt(sessionId: str, body: TerminationRequest, credentials=Depe
                 "receivedAt": received,
             }
             db.execute("UPDATE attempts SET status='FAILED', reason=?, snapshot=? WHERE session_id=?",
-                       (body.reasonCode, json.dumps(snapshot), sessionId))
-            response = session_view(db, find_attempt(db, user_id, sessionId), received)
+                       (body.reasonCode, json.dumps(snapshot), session_id))
+            response = session_view(db, find_attempt(db, user_id, session_id), received)
 
         db.execute("""INSERT INTO attempt_terminations
             (user_id, request_id, session_id, payload, response, error_status, error_code)
-            VALUES (?, ?, ?, ?, ?, ?, ?)""", (*key, sessionId, payload, json.dumps(response), http_status, code))
+            VALUES (?, ?, ?, ?, ?, ?, ?)""", (*key, session_id, payload, json.dumps(response), http_status, code))
         return error(http_status, code, messages[code]) if code else response
 
 

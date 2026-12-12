@@ -126,6 +126,14 @@ class SessionAndAdminApiTest(TestCase):
                 "missionScreenActive": True, "bluetoothEnabled": True, "permissionsGranted": True,
                 "locationServiceEnabled": True, "scanRunning": True}
 
+    def bluetooth_stop(self, anchor, offset_ms):
+        stamp = main.add_ms(anchor, offset_ms)
+        return {
+            "requestId": str(uuid4()), "reasonCode": "BLUETOOTH_OFF", "phase": "ACTIVE",
+            "phaseAnchorAt": anchor, "offsetMs": offset_ms, "occurredAt": stamp,
+            "deviceEvent": {**self.device(stamp, offset_ms), "bluetoothEnabled": False}, "gpsFix": None,
+        }
+
     def test_sensor07_exit_and_read_only_diagnostic(self):
         from contextlib import redirect_stdout
         from io import StringIO
@@ -643,6 +651,109 @@ class SessionAndAdminApiTest(TestCase):
     def test_exact_deadline_receipt_survives_expiry_and_new_start_before_proof_storage(self):
         self.check_submission_race(accept_completion, offset_ms=0, durable=True)
 
+    def test_termination_cannot_overwrite_a_completion_receipt(self):
+        uri, anchor = self.activate_general_sensor()
+        self.clock += timedelta(seconds=76)
+        received = self.clock.isoformat(timespec="microseconds")
+        payload = self.ghost_payload(anchor)
+        stop = self.bluetooth_stop(anchor, 76000)
+
+        def submit():
+            return self.client.post(uri + "/submissions", headers=self.player, json=payload)
+
+        def terminate():
+            return self.client.post(uri + "/terminations", headers=self.player, json=stop)
+
+        def check_receiving():
+            stopped = terminate()
+            self.assertEqual(409, stopped.status_code, stopped.text)
+            self.assertEqual("SESSION_CLOSED", stopped.json()["error"]["code"])
+            view = self.client.get(uri, headers=self.player).json()
+            self.assertEqual(("ACTIVE", "RECEIVING", received, None),
+                             (view["status"], view["processingPhase"], view["receivedAt"], view["storedAt"]))
+
+        completed = self.pause_first_call(accept_completion, submit, check_receiving)
+        self.assertEqual(200, completed.status_code, completed.text)
+        self.assertEqual(("COMPLETED", received), (completed.json()["status"], completed.json()["receivedAt"]))
+        replay = terminate()
+        self.assertEqual(409, replay.status_code, replay.text)
+        self.assertEqual("SESSION_CLOSED", replay.json()["error"]["code"])
+        self.assertEqual(completed.json()["reward"], submit().json()["reward"])
+        self.assertEqual(1, self.client.get("/api/v1/me/game", headers=self.player).json()["ownedCount"])
+
+    def test_termination_waits_for_an_earlier_uncommitted_completion_receipt(self):
+        uri, anchor = self.activate_general_sensor()
+        self.clock += timedelta(seconds=76)
+        received = self.clock.isoformat(timespec="microseconds")
+        payload = self.ghost_payload(anchor)
+        stop = self.bluetooth_stop(anchor, 76000)
+        writing_receipt = Event()
+        resume_receipt = Event()
+        termination_waits_or_finishes = Event()
+        wait_for = main._attempt_arrivals_changed.wait_for
+
+        def pause_receipt(*args):
+            writing_receipt.set()
+            self.assertTrue(resume_receipt.wait(5))
+            return record_completion_receipt(*args)
+
+        def observe_wait(predicate):
+            if not predicate():
+                termination_waits_or_finishes.set()
+            return wait_for(predicate)
+
+        with (patch("main.record_completion_receipt", side_effect=pause_receipt),
+              patch.object(main._attempt_arrivals_changed, "wait_for", side_effect=observe_wait),
+              ThreadPoolExecutor(max_workers=2) as pool):
+            submission = pool.submit(self.client.post, uri + "/submissions", headers=self.player, json=payload)
+            try:
+                self.assertTrue(writing_receipt.wait(5))
+                self.clock += timedelta(milliseconds=1)
+                termination = pool.submit(self.client.post, uri + "/terminations", headers=self.player, json=stop)
+                termination.add_done_callback(lambda _: termination_waits_or_finishes.set())
+                self.assertTrue(termination_waits_or_finishes.wait(5))
+                self.assertFalse(termination.done(), "The termination finished before the earlier receipt was recorded.")
+            finally:
+                resume_receipt.set()
+            rejected = termination.result(timeout=5)
+            completed = submission.result(timeout=5)
+
+        self.assertEqual(409, rejected.status_code, rejected.text)
+        self.assertEqual("SESSION_CLOSED", rejected.json()["error"]["code"])
+        self.assertEqual(200, completed.status_code, completed.text)
+        self.assertEqual(("COMPLETED", received), (completed.json()["status"], completed.json()["receivedAt"]))
+
+    def test_completion_does_not_reopen_an_attempt_after_termination(self):
+        uri, anchor = self.activate_general_sensor()
+        self.clock += timedelta(seconds=76)
+        stopped = self.client.post(uri + "/terminations", headers=self.player, json=self.bluetooth_stop(anchor, 76000))
+        self.assertEqual(200, stopped.status_code, stopped.text)
+        rejected = self.client.post(uri + "/submissions", headers=self.player, json=self.ghost_payload(anchor))
+        self.assertEqual(409, rejected.status_code, rejected.text)
+        self.assertEqual("SESSION_CLOSED", rejected.json()["error"]["code"])
+        view = self.client.get(uri, headers=self.player).json()
+        self.assertEqual(("FAILED", "BLUETOOTH_OFF", None, None),
+                         (view["status"], view["reasonCode"], view["receivedAt"], view["reward"]))
+
+    def test_termination_in_flight_does_not_extend_the_submission_deadline(self):
+        uri, anchor = self.activate_general_sensor()
+        deadline = datetime.fromisoformat(self.client.get(uri, headers=self.player).json()["submissionDeadlineAt"])
+        self.clock = deadline
+        stop = self.bluetooth_stop(anchor, 76000)
+
+        def expire():
+            self.clock = deadline + timedelta(milliseconds=1)
+            view = self.client.get(uri, headers=self.player).json()
+            self.assertEqual(("EXPIRED", "SUBMISSION_EXPIRED"), (view["status"], view["reasonCode"]))
+
+        rejected = self.pause_first_call(
+            main.get_account,
+            lambda: self.client.post(uri + "/terminations", headers=self.player, json=stop),
+            expire,
+        )
+        self.assertEqual(409, rejected.status_code, rejected.text)
+        self.assertEqual("SESSION_CLOSED", rejected.json()["error"]["code"])
+
     def check_submission_race(self, function, *, offset_ms, durable):
         uri, anchor = self.activate_general_sensor()
         deadline = self.client.get(uri, headers=self.player).json()["submissionDeadlineAt"]
@@ -775,6 +886,9 @@ class SessionAndAdminApiTest(TestCase):
             self.assertEqual(503, refused.status_code, refused.text)
             writer.rollback()
         self.clock += timedelta(seconds=1)
+        stopped = self.client.post(uri + "/terminations", headers=self.player, json=self.bluetooth_stop(anchor, 76000))
+        self.assertEqual(409, stopped.status_code, stopped.text)
+        self.assertEqual("SESSION_CLOSED", stopped.json()["error"]["code"])
         state = self.client.get(uri, headers=self.player).json()
         self.assertEqual((deadline, "RECEIVING", None),
                          (state["receivedAt"], state["processingPhase"], state["storedAt"]))
