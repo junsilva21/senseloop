@@ -1,64 +1,19 @@
-<?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent" android:layout_height="match_parent"
-    android:fillViewport="true">
-
-    <LinearLayout
-        android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:orientation="vertical" android:padding="20dp">
-
-        <LinearLayout
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:background="@drawable/bg_explore_hero" android:gravity="center_horizontal"
-            android:orientation="vertical" android:padding="14dp">
-
-            <TextView
-                style="@style/PlayHeading" android:layout_width="match_parent"
-                android:layout_height="wrap_content" android:gravity="center"
-                android:text="알이 부화했어요!" />
-
-            <ImageView
-                android:id="@+id/imgRewardMonster" android:layout_width="180dp"
-                android:layout_height="180dp" android:layout_marginTop="7dp"
-                android:background="@drawable/bg_egg_glow" android:padding="5dp"
-                android:scaleType="fitCenter" />
-
-            <TextView
-                android:id="@+id/txtRewardMonster" style="@style/UiTitle"
-                android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:gravity="center" />
-
-            <TextView
-                android:id="@+id/txtRewardNew" style="@style/UiStatusLabel"
-                android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:layout_marginTop="4dp" android:gravity="center"
-                android:text="새 도감 등록" android:visibility="gone" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:layout_marginTop="11dp" android:layout_marginBottom="7dp"
-            android:background="@drawable/bg_panel" android:gravity="center"
-            android:orientation="horizontal">
-
-            <ImageView
-                android:layout_width="36dp" android:layout_height="36dp"
-                android:layout_marginEnd="8dp" android:importantForAccessibility="no"
-                android:src="@drawable/coin" />
-
-            <TextView
-                android:id="@+id/txtRewardTotal" style="@style/UiSectionTitle"
-                android:layout_width="wrap_content" android:layout_height="wrap_content" />
-        </LinearLayout>
-
-        <Button
-            android:id="@+id/btnRewardCollection" style="@style/UiPrimaryButton"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="도감 보기" />
-
-        <Button
-            android:id="@+id/btnRewardMissions" style="@style/UiSecondaryButton"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="다음 탐험 고르기" />
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent">
+  <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:src="@drawable/sunny_clearing" android:scaleType="centerCrop" android:importantForAccessibility="no" />
+  <ScrollView android:layout_width="match_parent" android:layout_height="match_parent" android:fillViewport="true">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
+      <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_horizontal" android:orientation="vertical" android:padding="14dp">
+        <TextView style="@style/PlayHeading" android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center" android:text="알이 부화했어요!" android:background="@drawable/bg_panel" android:padding="10dp" />
+        <ImageView android:id="@+id/imgRewardMonster" android:layout_width="240dp" android:layout_height="240dp" android:layout_marginTop="48dp" android:background="@drawable/bg_egg_glow" android:padding="5dp" android:scaleType="fitCenter" />
+        <TextView android:id="@+id/txtRewardMonster" style="@style/UiTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center" android:background="@drawable/bg_panel" android:padding="10dp" />
+        <TextView android:id="@+id/txtRewardNew" style="@style/UiStatusLabel" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:gravity="center" android:text="새 도감 등록" android:visibility="gone" android:background="@drawable/bg_panel" android:padding="10dp" />
+      </LinearLayout>
+      <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="11dp" android:layout_marginBottom="7dp" android:background="@drawable/bg_panel" android:gravity="center" android:orientation="horizontal">
+        <ImageView android:layout_width="36dp" android:layout_height="36dp" android:layout_marginEnd="8dp" android:importantForAccessibility="no" android:src="@drawable/coin" />
+        <TextView android:id="@+id/txtRewardTotal" style="@style/UiSectionTitle" android:layout_width="wrap_content" android:layout_height="wrap_content" android:background="@drawable/bg_panel" android:padding="10dp" />
+      </LinearLayout>
+      <Button android:id="@+id/btnRewardCollection" style="@style/UiPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="도감 보기" />
+      <Button android:id="@+id/btnRewardMissions" style="@style/UiSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="다음 탐험 고르기" />
     </LinearLayout>
-</ScrollView>
+  </ScrollView>
+</FrameLayout>

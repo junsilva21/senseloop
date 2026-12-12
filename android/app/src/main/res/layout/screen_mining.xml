@@ -1,66 +1,18 @@
-<?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent" android:layout_height="match_parent"
-    android:fillViewport="true">
-
-    <LinearLayout
-        android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:orientation="vertical" android:padding="20dp">
-
-        <TextView
-            style="@style/PlayHeading" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:gravity="center"
-            android:layout_marginTop="10dp" android:text="알을 발견했어요!" />
-
-        <TextView
-            android:id="@+id/txtMiningPlace" style="@style/PlayCaption"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:layout_marginTop="4dp" android:gravity="center" />
-
-        <FrameLayout
-            android:layout_width="match_parent" android:layout_height="246dp"
-            android:layout_marginTop="14dp" android:background="@drawable/bg_explore_hero">
-
-            <ImageView
-                android:id="@+id/imgEgg"
-                android:layout_width="204dp" android:layout_height="204dp"
-                android:layout_gravity="center" android:background="@drawable/bg_egg_glow"
-                android:contentDescription="채굴 중인 알" android:padding="14dp"
-                android:scaleType="fitCenter" android:src="@drawable/egg_0" />
-
-            <ImageView
-                android:id="@+id/imgMiningPickaxe"
-                android:layout_width="74dp" android:layout_height="74dp"
-                android:layout_gravity="bottom|end" android:layout_marginEnd="12dp"
-                android:layout_marginBottom="10dp" android:contentDescription="곡괭이"
-                android:scaleType="fitCenter" android:src="@drawable/pickaxe_1" />
-        </FrameLayout>
-
-        <TextView
-            android:id="@+id/txtMiningGuidance" style="@style/UiSectionTitle"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:layout_marginTop="16dp" android:gravity="center"
-            android:accessibilityLiveRegion="polite" />
-
-        <ProgressBar
-            android:id="@+id/progressHp" style="?android:attr/progressBarStyleHorizontal"
-            android:layout_width="match_parent" android:layout_height="16dp"
-            android:layout_marginTop="8dp" android:progressTint="@color/primary"
-            android:contentDescription="알 채굴 진행도" />
-
-        <TextView
-            android:id="@+id/txtActiveTimer" style="@style/PlayCaption"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:layout_marginTop="6dp" android:gravity="center" android:visibility="gone" />
-
-        <Button
-            android:id="@+id/btnPreviewMine" style="@style/UiPrimaryButton"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:layout_marginTop="10dp" android:text="곡괭이로 두드리기" android:visibility="gone" />
-
-        <Button
-            android:id="@+id/btnMiningCancel" style="@style/UiSecondaryButton"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:layout_marginTop="10dp" android:text="탐험 그만두기" />
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent">
+  <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:src="@drawable/sunny_clearing" android:scaleType="centerCrop" android:importantForAccessibility="no" />
+  <ScrollView android:layout_width="match_parent" android:layout_height="match_parent" android:fillViewport="true">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
+      <TextView style="@style/PlayHeading" android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center" android:layout_marginTop="10dp" android:text="알을 발견했어요!" android:background="@drawable/bg_panel" android:padding="10dp" />
+      <TextView android:id="@+id/txtMiningPlace" style="@style/PlayCaption" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:gravity="center" android:background="@drawable/bg_panel" android:padding="10dp" />
+      <FrameLayout android:layout_width="match_parent" android:layout_height="290dp" android:layout_marginTop="14dp">
+        <ImageView android:id="@+id/imgEgg" android:layout_width="224dp" android:layout_height="224dp" android:layout_gravity="center|bottom" android:background="@drawable/bg_egg_glow" android:contentDescription="채굴 중인 알" android:padding="14dp" android:scaleType="fitCenter" android:src="@drawable/egg_0" android:layout_marginBottom="12dp" />
+        <ImageView android:id="@+id/imgMiningPickaxe" android:layout_width="74dp" android:layout_height="74dp" android:layout_gravity="bottom|end" android:layout_marginEnd="12dp" android:layout_marginBottom="10dp" android:contentDescription="곡괭이" android:scaleType="fitCenter" android:src="@drawable/pickaxe_1" />
+      </FrameLayout>
+      <TextView android:id="@+id/txtMiningGuidance" style="@style/UiSectionTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="16dp" android:gravity="center" android:accessibilityLiveRegion="polite" android:background="@drawable/bg_panel" android:padding="10dp" />
+      <ProgressBar android:id="@+id/progressHp" style="?android:attr/progressBarStyleHorizontal" android:layout_width="match_parent" android:layout_height="20dp" android:layout_marginTop="8dp" android:progressDrawable="@drawable/progress_sunny" android:progressTint="@null" android:contentDescription="알 채굴 진행도" />
+      <TextView android:id="@+id/txtActiveTimer" style="@style/PlayCaption" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:gravity="center" android:visibility="gone" android:background="@drawable/bg_panel" android:padding="10dp" />
+      <Button android:id="@+id/btnPreviewMine" style="@style/UiPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:text="곡괭이로 두드리기" android:visibility="gone" />
+      <Button android:id="@+id/btnMiningCancel" style="@style/UiSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:text="탐험 그만두기" />
     </LinearLayout>
-</ScrollView>
+  </ScrollView>
+</FrameLayout>
