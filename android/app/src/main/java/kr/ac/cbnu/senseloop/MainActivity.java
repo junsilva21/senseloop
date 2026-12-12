@@ -86,6 +86,7 @@ public class MainActivity extends Activity {
     private boolean startAfterPermission;
     private boolean settlementPending = false;
     private boolean upgradePending = false;
+    private boolean releasePending;
     private String lastReasonCode = null;
     private String pendingStartRequestId = null;
     private String rewardAnimatedSessionId = null;
@@ -230,7 +231,7 @@ public class MainActivity extends Activity {
         if (summary == null) return;
         runOnUiThread(() -> {
             liveWallet = summary;
-            settlementPending = false;
+            hideSurfaceState(UiIntegrationContract.Surface.WALLET);
             if (screen == Screen.SHOP) bindShop();
         });
     }
@@ -239,7 +240,7 @@ public class MainActivity extends Activity {
         if (summary == null) return;
         runOnUiThread(() -> {
             livePickaxe = summary;
-            upgradePending = false;
+            hideSurfaceState(UiIntegrationContract.Surface.PICKAXE);
             if (screen == Screen.SHOP) bindShop();
         });
     }
@@ -281,24 +282,37 @@ public class MainActivity extends Activity {
     public void applyMutationResult(UiIntegrationContract.MutationResult result) {
         if (result == null) return;
         runOnUiThread(() -> {
-            if (result.event == UiIntegrationContract.Event.SETTLE_PRODUCTION) {
-                settlementPending = false;
-            } else if (result.event == UiIntegrationContract.Event.UPGRADE_PICKAXE) {
-                upgradePending = false;
+            boolean confirmed = !"OUTCOME_UNKNOWN".equals(result.errorCode);
+            switch (result.event) {
+                case SETTLE_PRODUCTION:
+                    settlementPending = false;
+                    break;
+                case UPGRADE_PICKAXE:
+                    upgradePending = false;
+                    if (confirmed) livePickaxe = null;
+                    break;
+                case RELEASE_INSTANCE:
+                    releasePending = false;
+                    if (confirmed) {
+                        liveCollection = null;
+                        liveInventory = null;
+                        if (screen == Screen.COLLECTION) populateCollection();
+                    }
+                    break;
+                default:
+                    return;
             }
-            if (screen == Screen.SHOP) bindShop();
-            String notice = result.success ? "완료했어요." : mutationErrorMessage(result.errorCode);
-            msg(notice);
-            if (result.success && integrations != null) {
-                if (result.event == UiIntegrationContract.Event.SETTLE_PRODUCTION) {
-                    dispatch(UiIntegrationContract.Event.LOAD_WALLET, "");
-                } else if (result.event == UiIntegrationContract.Event.UPGRADE_PICKAXE) {
+            if (confirmed && integrations != null) {
+                // Both successful and rejected economy requests can affect the authoritative wallet.
+                liveWallet = null;
+                dispatch(UiIntegrationContract.Event.LOAD_WALLET, "");
+                dispatch(UiIntegrationContract.Event.LOAD_GAME, "");
+                if (result.event == UiIntegrationContract.Event.UPGRADE_PICKAXE) {
                     dispatch(UiIntegrationContract.Event.LOAD_PICKAXE, "");
-                } else if (result.event == UiIntegrationContract.Event.RELEASE_INSTANCE) {
-                    dispatch(UiIntegrationContract.Event.LOAD_INVENTORY, "");
-                    dispatch(UiIntegrationContract.Event.LOAD_COLLECTION, "");
                 }
             }
+            if (screen == Screen.SHOP) bindShop();
+            msg(result.success ? "완료했어요." : mutationErrorMessage(result.errorCode));
         });
     }
 
@@ -382,6 +396,8 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> {
             if (integrations == null || activeSessionId == null || !activeSessionId.equals(reward.sessionId)) return;
             committedReward = reward;
+            liveInventory = null;
+            liveCollection = null;
             if (canRevealCommittedReward()) {
                 if (screen == Screen.REWARD) bindReward();
                 else if (screen != Screen.DEVELOPER) show(Screen.REWARD);
@@ -482,7 +498,10 @@ public class MainActivity extends Activity {
             case REWARD: bindReward(); break;
             case ENDED: bindEnded(); break;
             case COLLECTION: bindCollection(); break;
-            case SHOP: bindShop(); break;
+            case SHOP:
+                bindShop();
+                if (integrations != null) loadShop();
+                break;
             case DEVELOPER: bindDeveloper(); break;
         }
     }
@@ -802,8 +821,6 @@ public class MainActivity extends Activity {
                 reward.fieldGapBonusUnits + reward.collectionBonusUnits) + " 코인");
         click(R.id.btnRewardCollection, () -> {
             inventoryTab = false;
-            liveCollection = null;
-            liveInventory = null;
             show(Screen.COLLECTION);
         });
         click(R.id.btnRewardMissions, this::exploreAgain);
@@ -820,16 +837,7 @@ public class MainActivity extends Activity {
     }
 
     private UiIntegrationContract.ArtworkKey rewardArtwork(UiIntegrationContract.RewardSummary reward) {
-        if (reward.grade == null || reward.element == null || reward.speciesId == null) return null;
-        String grade = reward.grade.toUpperCase(Locale.ROOT);
-        String element = reward.element.toUpperCase(Locale.ROOT);
-        // The current Backend issues grade-element IDs. Unknown species never use another monster's art.
-        if (!reward.speciesId.equals((grade + "-" + element).toLowerCase(Locale.ROOT))) return null;
-        try {
-            return UiIntegrationContract.ArtworkKey.valueOf(element + "_" + grade);
-        } catch (IllegalArgumentException unknownArtwork) {
-            return null;
-        }
+        return UiIntegrationContract.ArtworkKey.forSpecies(reward.speciesId, reward.grade, reward.element);
     }
 
     private String rewardMonsterName(UiIntegrationContract.ArtworkKey key) {
@@ -1093,7 +1101,7 @@ public class MainActivity extends Activity {
                 (instance.reserved ? "\n이 몬스터는 탐험이 끝나면 보낼 수 있어요." : "");
         AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle("보관함 몬스터")
                 .setMessage(detail).setNegativeButton("닫기", null);
-        if (!instance.reserved) {
+        if (!instance.reserved && !releasePending) {
             dialog.setPositiveButton("방출 요청", (d, w) -> confirmLiveRelease(instance));
         }
         dialog.show();
@@ -1103,8 +1111,11 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("몬스터 보내 주기")
                 .setMessage(instance.displayName + "을 보내 줄까요? 도감에서는 계속 볼 수 있어요.")
                 .setNegativeButton("취소", null)
-                .setPositiveButton("방출 요청", (d, w) ->
-                        dispatch(UiIntegrationContract.Event.RELEASE_INSTANCE, instance.instanceId))
+                .setPositiveButton("방출 요청", (d, w) -> {
+                    if (releasePending) return;
+                    releasePending = true;
+                    dispatch(UiIntegrationContract.Event.RELEASE_INSTANCE, instance.instanceId);
+                })
                 .show();
     }
 
@@ -1166,13 +1177,12 @@ public class MainActivity extends Activity {
         if (preview || livePickaxe != null) {
             pickaxe.setImageResource(pickaxeDrawable(preview ? 2 : livePickaxe.level));
         }
-        settle.setEnabled(!preview && liveWallet != null && !settlementPending);
-        upgrade.setEnabled(!preview && livePickaxe != null
-                && livePickaxe.nextUpgradeCostUnits != null && !upgradePending);
+        boolean shopBusy = settlementPending || upgradePending;
+        settle.setEnabled(!preview && liveWallet != null && !shopBusy);
+        upgrade.setEnabled(!preview && liveWallet != null && livePickaxe != null
+                && livePickaxe.nextUpgradeCostUnits != null && !shopBusy);
         settle.setText(settlementPending ? "코인 받는 중…" : "코인 받기");
         upgrade.setText(upgradePending ? "강화 중…" : "곡괭이 강화");
-        if (!preview && liveWallet == null) dispatch(UiIntegrationContract.Event.LOAD_WALLET, "");
-        if (!preview && livePickaxe == null) dispatch(UiIntegrationContract.Event.LOAD_PICKAXE, "");
         click(R.id.btnSettle, () -> {
             settlementPending = true;
             bindShop();
@@ -1181,8 +1191,13 @@ public class MainActivity extends Activity {
         click(R.id.btnUpgrade, () -> {
             upgradePending = true;
             bindShop();
-            dispatch(UiIntegrationContract.Event.UPGRADE_PICKAXE, "");
+            dispatch(UiIntegrationContract.Event.UPGRADE_PICKAXE, String.valueOf(livePickaxe.level + 1));
         });
+    }
+
+    private void loadShop() {
+        dispatch(UiIntegrationContract.Event.LOAD_WALLET, "");
+        dispatch(UiIntegrationContract.Event.LOAD_PICKAXE, "");
     }
 
     private void bindEnded() {
@@ -1263,10 +1278,8 @@ public class MainActivity extends Activity {
                 dispatch(UiIntegrationContract.Event.LOAD_INVENTORY, "");
                 break;
             case WALLET:
-                dispatch(UiIntegrationContract.Event.LOAD_WALLET, "");
-                break;
             case PICKAXE:
-                dispatch(UiIntegrationContract.Event.LOAD_PICKAXE, "");
+                loadShop();
                 break;
         }
     }
@@ -1318,6 +1331,9 @@ public class MainActivity extends Activity {
         if ("INSUFFICIENT_BALANCE".equals(code)) return "코인이 부족해요.";
         if ("LEVEL_CONFLICT".equals(code)) return "현재 곡괭이를 다시 확인해 주세요.";
         if ("MAX_LEVEL".equals(code)) return "이미 최고 단계입니다.";
+        if ("OUTCOME_UNKNOWN".equals(code)) return "결과를 확인하지 못했어요. 같은 동작을 다시 시도해 주세요.";
+        if ("MONSTER_ALREADY_RELEASED".equals(code)) return "이미 보내 준 몬스터예요.";
+        if ("MONSTER_NOT_FOUND".equals(code)) return "보유 중인 몬스터를 찾지 못했어요.";
         if ("INSTANCE_RESERVED".equals(code)) return "이 몬스터는 탐험이 끝나면 보낼 수 있어요.";
         return "완료하지 못했어요. 잠시 후 다시 시도해 주세요.";
     }

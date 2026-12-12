@@ -45,7 +45,10 @@ import java.util.concurrent.RejectedExecutionException;
  * 스레드: 모든 메서드를 한 작업 스레드에서 부른다. 서버 호출이 동기라서 UI 스레드에서 부르면 안 된다.
  *   tick()은 0.5초 정도마다 부른다. 여기서 화면 값 갱신, GPS 인증 자동 전송, 완료 근거 제출, 관측 큐 전송, 재시도를 한다.
  *
- * 하지 않는 일(남은 작업): 비정상 종료 보고(/terminations), Research 큐(7단계), 진행 중 세션의 자동 채굴 재개(금지, FR-68).
+ * 비정상 종료 보고: ACTIVE에서 완료 조건 전에 활동이 멈추면(Bluetooth·권한·스캔·전경·실제 이탈) /terminations로 알린다.
+ *   결과를 모르면 같은 requestId·같은 본문으로 다시 보내고, 서버가 거절하면(409·422) 다시 보내지 않고 서버 상태를 조회한다.
+ *
+ * 하지 않는 일(남은 작업): Research 큐(7단계), 진행 중 세션의 자동 채굴 재개(금지, FR-68).
  */
 public final class CoreSessionController {
 
@@ -124,6 +127,8 @@ public final class CoreSessionController {
     private int gpsFailures;
     private final Map<String, Retry> submissions = new HashMap<String, Retry>();
     private final Map<String, CancelRequest> cancels = new HashMap<String, CancelRequest>();
+    /** 결과를 아직 모르는 종료 보고. 값의 json은 처음 만든 본문이고 재전송 때 바꾸지 않는다 */
+    private final Map<String, Retry> terminations = new HashMap<String, Retry>();
 
     private static final class SentBatch {
         final ObservationBatch batch;
@@ -328,6 +333,9 @@ public final class CoreSessionController {
         for (Map.Entry<String, Retry> e : new HashMap<String, Retry>(submissions).entrySet()) {
             if (e.getValue().nextAttemptMs <= now) sendSubmission(e.getKey(), e.getValue(), now);
         }
+        for (Map.Entry<String, Retry> e : new HashMap<String, Retry>(terminations).entrySet()) {
+            if (e.getValue().nextAttemptMs <= now) sendTermination(e.getKey(), e.getValue(), now);
+        }
         pumpObservations();
     }
 
@@ -410,9 +418,34 @@ public final class CoreSessionController {
             Retry retry = new Retry(f.getSubmissionJson());
             submissions.put(e.getSessionId(), retry);
             sendSubmission(e.getSessionId(), retry, nowMs());
-        } else {
-            refresh(e.getSessionId()); // 정지·300초·LATE: 서버 판정(SUBMISSION_GRACE→EXPIRED 등)을 보여 준다
+            return;
         }
+        String termination = e.terminationJson(ids.newUuid());
+        if (termination != null) {
+            // 완료 조건 전 정지: 서버에 종료를 알려 세션을 바로 닫는다(점유·예약 해제, 실패 원인 표시)
+            Retry retry = new Retry(termination);
+            terminations.put(e.getSessionId(), retry);
+            sendTermination(e.getSessionId(), retry, nowMs());
+            return;
+        }
+        refresh(e.getSessionId()); // 300초·LATE·다른 부팅: 서버 판정(SUBMISSION_GRACE→EXPIRED 등)을 보여 준다
+    }
+
+    private void sendTermination(String sessionId, Retry retry, long now) {
+        ApiResult<SessionViewDto> r = api.terminate(sessionId, retry.json);
+        if (r.isSuccess() && r.getBody() != null) {
+            terminations.remove(sessionId);
+            applyView(r.getBody());
+            return;
+        }
+        if (r.isOutcomeUnknown()) {
+            retry.nextAttemptMs = now + delay(retry.failures++); // 같은 requestId·같은 본문으로 다시 보낸다
+        } else {
+            // 409 SESSION_CLOSED(이미 닫힘·근거 접수됨)·422 TERMINATION_EVIDENCE_INVALID: 같은 본문을 다시 보내도 결과가 같다.
+            // 서버 기한(ACTIVE 300초·제출 유예 600초)이 세션을 닫는다.
+            terminations.remove(sessionId);
+        }
+        refresh(sessionId); // 어느 쪽이든 서버의 지금 상태를 보여 준다
     }
 
     private void sendSubmission(String sessionId, Retry retry, long now) {
@@ -454,6 +487,7 @@ public final class CoreSessionController {
             engine = null;
         }
         submissions.remove(view.sessionId);
+        terminations.remove(view.sessionId);
         if (stage == Stage.COMPLETED && view.reward != null) {
             ApiResult<GameStateDto> game = api.getGame();
             Long balance = game.isSuccess() && game.getBody() != null ? game.getBody().balanceUnits : null;

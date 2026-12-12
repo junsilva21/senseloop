@@ -36,7 +36,9 @@ public final class CoreIntegration {
 
     public static synchronized CoreUiAdapter install(MainActivity activity) {
         HttpCoreServerApi api = CoreServerFactory.createHttp(activity, BuildConfig.SENSELOOP_SERVER_URL);
-        BackendUiAdapter backend = new BackendUiAdapter(activity, api);
+        GameEconomyActions actions = new GameEconomyActions(api,
+                new PrefsKeyValueStore(activity, "senseloop_economy"), BuildConfig.SENSELOOP_SERVER_URL);
+        BackendUiAdapter backend = new BackendUiAdapter(activity, api, actions);
         CoreUiAdapter adapter = install(activity, api, backend);
         currentBackend = backend;
         return adapter;

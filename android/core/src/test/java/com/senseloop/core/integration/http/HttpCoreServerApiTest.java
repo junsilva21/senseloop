@@ -201,6 +201,27 @@ public class HttpCoreServerApiTest {
         assertEquals("{\"requestId\":\"c1\",\"reasonCode\":\"USER_CANCELLED\"}", server.last().bodyText());
     }
 
+    @Test public void terminate_postsCoreJsonAsIs() {
+        server.enqueue(200, "{\"sessionId\":\"s1\",\"status\":\"FAILED\",\"reasonCode\":\"BLUETOOTH_OFF\"}");
+        String json = "{\"requestId\":\"t1\",\"reasonCode\":\"BLUETOOTH_OFF\",\"offsetMs\":10000}";
+        ApiResult<SessionViewDto> r = api().terminate("s1", json);
+
+        assertTrue(r.isSuccess());
+        assertEquals("FAILED", r.getBody().status);
+        assertEquals("BLUETOOTH_OFF", r.getBody().reasonCode);
+        assertEquals("POST", server.last().method);
+        assertEquals("/api/v1/attempts/s1/terminations", server.last().path);
+        assertEquals("재전송 때 같은 바이트가 되도록 Core 본문을 그대로 보낸다", json, server.last().bodyText());
+    }
+
+    @Test public void terminateEvidenceRejectedIsNotUnknown() {
+        server.enqueue(422, "{\"error\":{\"code\":\"TERMINATION_EVIDENCE_INVALID\",\"message\":\"m\",\"details\":null}}");
+        ApiResult<SessionViewDto> r = api().terminate("s1", "{}");
+        assertEquals(422, r.getHttpStatus());
+        assertEquals("TERMINATION_EVIDENCE_INVALID", r.getErrorCode());
+        assertFalse("거절은 결과를 아는 응답이라 다시 보내지 않는다", r.isOutcomeUnknown());
+    }
+
     // ------------------------------------------------------------------ 오류 응답
 
     @Test public void httpErrorCarriesCodeAndSessionId() {
