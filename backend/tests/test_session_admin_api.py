@@ -22,8 +22,11 @@ import main
 from admin_auth import hash_password
 from analysis_recheck_worker import publish_analysis
 from analysis_reevaluation import run_analysis_cycle
+from admin_read_model import verification_detail
+from field_ble_quality_store import decode_field_ble_assessment, refresh_field_ble_checkpoints
 from game_temperature import prepare_temperature_basis
 from main import accept_completion, app, database_path, open_database, prepare_attempts, record_completion_receipt
+from raw_retention_cleanup import run_cleanup
 from research_map import MapFetchError, sync_map
 from sensor_operations import effective_state, reconcile_campaigns, record_recheck_completion
 from analysis_reason_history import read_reason_history
@@ -551,6 +554,63 @@ class SessionAndAdminApiTest(TestCase):
         self.assertEqual("COMPLETED", paid["status"])
         self.assertNotEqual("GHOST", paid["reward"]["monster"]["element"])
         self.assertNotIn("COLLECTION_SUCCESS", [g["type"] for g in paid["reward"]["grants"]])
+
+    def test_raw_retention_keeps_reward_audit_and_observation_replay(self):
+        uri, anchor = self.activate_general_sensor()
+        session_id = uri.rsplit("/", 1)[-1]
+        self.clock += timedelta(seconds=31)
+        event = self.target(anchor, 31000)
+        epoch = int(self.clock.timestamp())
+        packet = b"\x0b\x16\x1a\x18" + (540).to_bytes(2, "little") + (2100).to_bytes(2, "little")
+        packet += epoch.to_bytes(4, "little")
+        event.update(packetParsed=True, measuredAt=event["observedAt"],
+                     advertisement={"bleName": "sensor 02", "rawEncoding": "BASE64",
+                                    "rawData": b64encode(packet).decode()})
+        rejected = {**event, "eventId": "wrong-sensor", "sensorId": "sensor 01"}
+        received = self.post_events(uri, event, rejected)
+        self.assertEqual(["STORED", "REJECTED"], [item["status"] for item in received])
+
+        self.clock += timedelta(seconds=45)
+        payload = self.ghost_payload(anchor)
+        payload.update(outcomeClaim="OBSERVED_COMPLETE", activeQualifiedTargetObserved=True,
+                       targetObserved=True, observedEventIds=["late"], qualifiedNegativeScanMs=31000)
+        payload["observationManifest"].update(targetEventCount=1, eventIds=["late"])
+        paid = self.client.post(uri + "/submissions", headers=self.player, json=payload).json()
+        self.assertEqual("COMPLETED", paid["status"])
+        refresh_field_ble_checkpoints(database_path(), as_of=self.clock)
+        with closing(open_database()) as db:
+            def detail():
+                row = db.execute("SELECT * FROM attempts WHERE session_id=?", (session_id,)).fetchone()
+                return verification_detail(db, row, "fixture-key", True)
+
+            def assessment():
+                encoded = db.execute("SELECT assessment_json FROM field_ble_inputs").fetchone()[0]
+                return decode_field_ble_assessment(encoded)
+
+            before = detail()
+            original = assessment()
+            self.assertTrue(before["rawAvailable"])
+            self.clock += timedelta(days=7)
+            self.assertEqual(0, run_cleanup(db, as_of=self.clock, apply=True)["ble"]["observations"])
+            self.clock += timedelta(microseconds=1)
+            self.assertEqual(2, run_cleanup(db, as_of=self.clock, apply=True)["ble"]["observations"])
+            self.assertEqual(0, run_cleanup(db, as_of=self.clock, apply=True)["ble"]["observations"])
+            compacted = assessment()
+            self.assertEqual(original.fingerprint, compacted.fingerprint)
+            self.assertNotIn("serviceData", compacted.raw)
+            self.assertEqual(original.temperature, compacted.temperature)
+            after = detail()
+            self.assertFalse(after["rawAvailable"])
+            self.assertEqual(before["reward"], after["reward"])
+            self.assertEqual(before["completionEvidence"], after["completionEvidence"])
+            self.assertEqual([{**item, "rawAvailable": False} for item in before["observedEventRefs"]],
+                             after["observedEventRefs"])
+            for (body,) in db.execute("SELECT payload FROM observations"):
+                self.assertNotIn("advertisement", json.loads(body))
+        self.assertEqual(["REPLAYED", "REJECTED", "CONFLICT"], [row["status"] for row in self.post_events(
+            uri, event, rejected, {**event, "packetParsed": False},
+        )])
+        self.assertEqual(paid["reward"], self.client.get(uri, headers=self.player).json()["reward"])
 
     def pause_first_call(self, function, send, while_paused):
         entered = Event()

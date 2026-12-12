@@ -16,6 +16,7 @@ from raw_retention_audit import (
     DEFAULT_DAYS, HISTORY_WINDOWS, KST, UTC, REVIEW, aware, has_columns,
     history_reason, iter_history_window_stats, stamp, window_identity,
 )
+from history_page_payload import page_members
 from repair_history_timestamps import LEGACY_VERSION
 
 # Policy externalization is a separate PR; honor its binding when installed.
@@ -86,21 +87,20 @@ def _raw_legacy_matches(db,key,*,pending_status,has_pages):
     partial=False
     for (encoded,) in db.execute("SELECT rows_json FROM history_sync_pages WHERE window_key=? ORDER BY page_number",(key,)):
         try:
-            rows=json.loads(encoded)
+            rows = json.loads(encoded)
             if not isinstance(rows, list):
-                partial=True
+                page_members(encoded)  # An already compacted page has no repairable raw members.
                 continue
-            if any(not isinstance(row, dict) for row in rows):
-                partial=True
-            refs = []
+            refs = set()
             for row in rows:
                 if not isinstance(row, dict):
+                    partial = True
                     continue
                 try:
-                    refs.append(history_row_fingerprint(row))
+                    refs.add(history_row_fingerprint(row))
                 except (ValueError, TypeError, RecursionError):
-                    partial=True
-            refs = list(set(refs))
+                    partial = True
+            refs = list(refs)
         except (ValueError,TypeError,RecursionError):
             partial=True
             continue
@@ -175,7 +175,7 @@ def _describe(db,record,*,pending,by_path,cutoff,protected_before,as_of,raw_avai
          "OLDER_THAN_CUTOFF" if end<cutoff else "AT_OR_AFTER_CUTOFF")
     if has_pages:
         reason=history_reason(db,key,identity,count,chain,cutoff,protected_before,as_of)
-        raw_status="STORED_PAGES"
+        raw_status=("RAW_RETAINED_AS_REFERENCES" if reason=="RAW_RETAINED_AS_REFERENCES" else "STORED_PAGES")
     else:
         reason=None  # not counted in the approved raw-backed summary
         raw_status=("RAW_SCHEMA_UNAVAILABLE" if not raw_available else

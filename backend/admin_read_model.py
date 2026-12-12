@@ -11,11 +11,13 @@ from urllib.parse import quote
 
 from analysis_policy import SETTINGS
 from analysis_snapshot import configured_max_sync_lag, evaluate_sensor, read_analysis_inputs
+from field_ble_quality_store import decode_field_ble_assessment
 from sensor_analysis.ble_quality import assess_ble_quality
 from history_database import connect_history_database
 from known_sensor_issues import active_issue_scopes, read_registered_zero_rules
 from map_read_model import sensor_map_status
-from sensor_analysis.history import SENSORS, history_row_fingerprint
+from observation_retention import retention_table_exists
+from sensor_analysis.history import SENSORS
 from sensor_analysis.ble_timestamp import aware_timestamp
 from sensor_measurement_history import compare_latest_measurements, read_measurement_history
 from sensor_operations import (
@@ -223,7 +225,7 @@ def measurement_series(history, field):
                 "measuredAt": iso(row.measured_at), "value": (
                     float(observed_field.value) if observed_field.value is not None else None
                 ),
-                "valid": issue is None, "errorCode": issue, "recordId": history_row_fingerprint(row.raw),
+                "valid": issue is None, "errorCode": issue, "recordId": row.fingerprint,
             })
         mode = history.mode.upper()
         series.append({
@@ -334,6 +336,14 @@ def verification_detail(db, row, key, include_evidence):
             """SELECT event_id, received_at, stored_at, verified_at, ghost_conflict
                FROM observation_audit WHERE session_id=?""", (row["session_id"],))
     } if has_table(db, "observation_audit") else {}
+    compacted = {}
+    if retention_table_exists(db):
+        has_inputs = has_table(db, "field_ble_inputs")
+        join_inputs = "LEFT JOIN field_ble_inputs USING(session_id,event_id)" if has_inputs else ""
+        compacted = dict(db.execute(
+            f"""SELECT event_id, {"assessment_json" if has_inputs else "NULL"}
+                FROM observation_raw_retention {join_inputs} WHERE session_id=?""", (row["session_id"],),
+        ))
     events = []
     accepted_ids = set()
     zero_rules = read_registered_zero_rules(db, "ble") if observations else {}
@@ -341,10 +351,13 @@ def verification_detail(db, row, key, include_evidence):
         event = json.loads(payload)
         if reason is None:
             accepted_ids.add(event_id)
-        assessed = assess_ble_quality(event, snapshot.get("sensorBinding"), row["session_id"],
-                                      zero_rules=zero_rules) if (
-            qualification == "ACTIVE_QUALIFIED" and reason is None
-        ) else None
+        if event_id in compacted:
+            assessed = decode_field_ble_assessment(compacted[event_id])
+        elif qualification == "ACTIVE_QUALIFIED" and reason is None:
+            assessed = assess_ble_quality(event, snapshot.get("sensorBinding"), row["session_id"],
+                                          zero_rules=zero_rules)
+        else:
+            assessed = None
         measurement_id, validity, errors = None, None, None
         if assessed is not None:
             if assessed.measured_at is not None:
@@ -364,6 +377,7 @@ def verification_detail(db, row, key, include_evidence):
             "reasonCode": reason, **audit.get(event_id, {}),
             "targetObserved": event.get("targetObserved"), "packetParsed": event.get("packetParsed"),
             "qualification": qualification, "storeStatus": "REJECTED" if reason else "STORED",
+            "rawAvailable": event_id not in compacted,
             "measurementId": measurement_id, "measurementValidity": validity,
             "measurementErrors": errors,
             "clientUploadIds": [item["clientUploadId"] for item in uploads if measurement_id is not None
@@ -418,6 +432,6 @@ def verification_detail(db, row, key, include_evidence):
     })
     result["cooldownUntil"] = result["reward"]["cooldownUntil"] if result["reward"] else None
     if include_evidence:
-        result["rawAvailable"] = bool(observations) and not missing
+        result["rawAvailable"] = bool(observations) and not missing and not compacted
         result["gpsReceiptProof"] = json.loads(row["gps_request"]) if row["gps_request"] else None
     return result

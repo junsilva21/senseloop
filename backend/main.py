@@ -32,6 +32,7 @@ from admin_api import create_admin_api
 from admin_read_model import HOUR_MS, analysis_views
 from known_sensor_issues import read_registered_zero_rules
 from map_read_model import coordinate_info
+from observation_retention import matches_observation_payload, prepare_observation_retention
 from research_map import read_map_snapshot
 from sensor_operations import (
     effective_state, operation_version, prepare_operations, read_operation, reconcile_campaigns,
@@ -456,6 +457,7 @@ def prepare_attempts(db):
         qualification TEXT, reason TEXT,
         PRIMARY KEY (session_id, event_id)
     )""")
+    prepare_observation_retention(db)
     db.execute("""CREATE TABLE IF NOT EXISTS observation_audit (
         session_id TEXT NOT NULL, event_id TEXT NOT NULL,
         received_at TEXT, stored_at TEXT, verified_at TEXT, ghost_conflict TEXT,
@@ -1052,7 +1054,9 @@ def submit_observations(sessionId: str, body: ObservationBatch, credentials=Depe
             key = (sessionId, event.eventId)
             payload = json.dumps(event.model_dump(mode="json"), sort_keys=True)
             prior = db.execute(
-                "SELECT payload, qualification, reason FROM observations WHERE session_id=? AND event_id=?",
+                """SELECT payload, qualification, reason, payload_sha256 FROM observations
+                   LEFT JOIN observation_raw_retention USING(session_id,event_id)
+                   WHERE session_id=? AND event_id=?""",
                 key,
             ).fetchone()
             if prior is None:
@@ -1082,7 +1086,7 @@ def submit_observations(sessionId: str, body: ObservationBatch, credentials=Depe
                     identity = hashlib.sha256(json.dumps(key).encode()).hexdigest()
                     enqueue_analysis_recheck(db, sensor_id=row["sensor_id"], kind="OBSERVATION",
                                              event_key=identity, requested_at=received)
-            elif prior["payload"] != payload:
+            elif not matches_observation_payload(prior["payload"], payload, prior["payload_sha256"]):
                 result, qualification, reason = "CONFLICT", None, "IDEMPOTENCY_CONFLICT"
             else:
                 qualification, reason = prior["qualification"], prior["reason"]
