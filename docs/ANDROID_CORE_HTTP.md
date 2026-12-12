@@ -122,5 +122,8 @@ Retrofit을 쓰지 않은 이유: Core는 외부 라이브러리 없이 JVM에�
 - 관측 A 전송(`postObservations`)은 별도 스레드(`senseloop-net`)에서 실행한다. 그래서 관측 요청이 느려도 tick·BLE 입력·완료 근거 동결이 밀리지 않는다. 결과는 Core 스레드(`senseloop-core`)가 다음 tick에서 큐에 반영한다. 어댑터를 끌 때 응답을 기다리던 묶음은 결과를 모르는 실패로 돌려 다음 어댑터가 다시 보낸다.
 - 나머지 호출(시작·GPS 인증·완료 제출·조회·취소·종료 보고)은 여전히 Core 스레드에서 동기로 실행한다. GPS 인증은 ACTIVE 전에, 완료 제출은 근거를 동결한 뒤에, 조회·취소는 사용자 요청 때 일어나므로 완료 근거 동결 시각에 영향을 주지 않는다. 다만 그동안(최대 연결 3초·응답 10초) BLE 광고 처리는 밀린다.
 - 토큰은 SharedPreferences에 평문으로 저장한다(파일 `senseloop_auth`). 시연용 수준이다.
-- 연구실 서버(Research 업로드), `/research-upload-status`, 관측 큐·완료 근거 영속 저장은 아직 구현하지 않았다.
+- 연구실 서버(Research 업로드), `/research-upload-status`는 아직 구현하지 않았다.
+- 관측 큐와 완료 근거는 SQLite 파일 `senseloop_core.db`에 저장한다(`CoreDatabase`, `SqliteObservationQueueStore`, `SqliteCompletionEvidenceStore`). 앱을 다시 실행하면 보내지 못한 관측을 원 eventId·같은 본문으로 다시 보내고, 동결(FROZEN)한 완료 근거를 서버가 아직 받는 상태면 같은 본문으로 다시 제출한다. 앱을 지우면 파일도 지워진다.
+- 저장 메서드는 SQL 문 하나를 실행하고 커밋 뒤에 돌아온다. 완료 근거 동결 여유 200ms는 메모리 저장소 기준으로 정한 값이라, 실기기에서 `saveSealed` 시간을 재 볼 필요가 있다.
+- 데이터베이스는 앱 시작(`CoreIntegration.install`) 때 메인 스레드에서 열고 관측 큐를 읽는다. 행이 많아지면 시작이 느려질 수 있다. 끝난 관측 행을 지우는 정리는 아직 없다.
 - 종료 보고는 메모리에만 들고 있다. 결과를 모르는 채로 앱이 꺼지면 다시 보내지 않고, 서버 기한이 세션을 닫는다.

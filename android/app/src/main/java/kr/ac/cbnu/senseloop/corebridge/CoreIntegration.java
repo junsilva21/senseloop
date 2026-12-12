@@ -6,10 +6,8 @@ import com.senseloop.core.integration.KeyValueStore;
 import com.senseloop.core.integration.ServerTimeTracker;
 import com.senseloop.core.integration.api.CoreServerApi;
 import com.senseloop.core.integration.http.HttpCoreServerApi;
-import com.senseloop.core.session.queue.InMemoryObservationQueueStore;
 import com.senseloop.core.session.queue.ObservationQueue;
 import com.senseloop.core.session.store.CompletionEvidenceStore;
-import com.senseloop.core.session.store.InMemoryCompletionEvidenceStore;
 
 import kr.ac.cbnu.senseloop.BuildConfig;
 import kr.ac.cbnu.senseloop.MainActivity;
@@ -20,8 +18,8 @@ import kr.ac.cbnu.senseloop.UiIntegrationContract;
  *
  * Core와 게임 UI가 같은 서버 주소 및 계정 토큰을 공유한다.
  *
- * 관측 큐와 완료 근거는 앱 프로세스가 실행 중인 동안 메모리에 저장한다.
- * F3 FR-63·FR-95의 프로세스 종료 후 복구에는 영속 저장소가 필요하다.
+ * 관측 큐와 완료 근거는 SQLite(senseloop_core.db, CoreDatabase)에 영속 저장한다(F3 FR-63·FR-95).
+ * 그래서 앱 프로세스가 끝나도 다음 실행에서 보내지 못한 관측을 다시 보내고, 동결한 완료 근거를 같은 본문으로 다시 제출한다.
  * 시작 requestId와 미확인 원세션 ID는 SharedPreferences에 저장한다.
  */
 public final class CoreIntegration {
@@ -51,8 +49,9 @@ public final class CoreIntegration {
         if (clock == null) {
             clock = new AndroidClock(activity);
             serverTime = new ServerTimeTracker(clock);
-            evidence = new InMemoryCompletionEvidenceStore();
-            queue = new ObservationQueue(new InMemoryObservationQueueStore(), new ObservationQueue.Clock() {
+            CoreDatabase database = CoreDatabase.get(activity);
+            evidence = new SqliteCompletionEvidenceStore(database);
+            queue = new ObservationQueue(new SqliteObservationQueueStore(database), new ObservationQueue.Clock() {
                 @Override public long nowElapsedMs() { return SystemClock.elapsedRealtime(); }
                 @Override public Long nowTrustedEpochMs() { return serverTime.nowEpochMs(); }
             });
