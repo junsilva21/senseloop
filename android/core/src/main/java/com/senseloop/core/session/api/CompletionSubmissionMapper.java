@@ -131,9 +131,7 @@ public final class CompletionSubmissionMapper {
         });
         List<ResearchUploadDto> out = new ArrayList<ResearchUploadDto>();
         for (ResearchUploadState u : sorted) {
-            out.add(new ResearchUploadDto(u.getClientUploadId(), u.getMeasurementId(),
-                    ApiFormats.rfc3339UtcMillis(u.getMeasuredAtEpochMs()), u.getStatusRevision(),
-                    u.getStatus().name(), ApiFormats.rfc3339UtcMillis(u.getReportedAtEpochMs()), u.getRecordId()));
+            out.add(ResearchUploadDto.fromState(u));
         }
         return out;
     }

@@ -254,9 +254,14 @@ public final class ResearchUploadQueue {
                         : ResearchUploadState.Status.PENDING;
                 break;
         }
-        long reportedAt = e.getStatusAtEpochMs() != null ? e.getStatusAtEpochMs() : e.getMeasuredAtEpochMs();
+        long reportedAt = e.getStatusAtEpochMs() != null
+                ? Math.max(e.getStatusAtEpochMs(), e.getMeasuredAtEpochMs()) : e.getMeasuredAtEpochMs();
+        // An unsent item can expire directly from NOT_ATTEMPTED. Reserve a PENDING
+        // revision so the backend accepts FAILED after an earlier frozen snapshot.
+        long revision = e.getState() == ResearchUpload.State.EXPIRED
+                ? Math.max(2, e.getStatusRevision()) : e.getStatusRevision();
         return new ResearchUploadState(e.getClientUploadId(), e.getMeasurementId(), e.getMeasuredAtEpochMs(),
-                e.getStatusRevision(), status, reportedAt, e.getRecordId());
+                revision, status, reportedAt, e.getRecordId());
     }
 
     // ---------------------------------------------------------------- 내부

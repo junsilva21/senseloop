@@ -10,6 +10,8 @@ import com.senseloop.core.integration.api.MissionDto;
 import com.senseloop.core.integration.api.SessionViewDto;
 import com.senseloop.core.integration.api.StartAttemptRequest;
 import com.senseloop.core.integration.http.JsonReader.JsonFormatException;
+import com.senseloop.core.session.api.ResearchUploadDto;
+import com.senseloop.core.session.api.SubmissionJson;
 import com.senseloop.core.session.queue.EventResult;
 
 import java.io.IOException;
@@ -93,6 +95,12 @@ public final class HttpCoreServerApi implements CoreServerApi {
         return call("GET", "/api/v1/me/game", null, new Parser<GameStateDto>() {
             @Override public GameStateDto parse(String json) { return ApiJson.gameState(json); }
         });
+    }
+
+    @Override public ApiResult<ResearchUploadDto> reportResearchUpload(
+            String sessionId, String reportId, ResearchUploadDto upload) {
+        return call("POST", attemptPath(sessionId) + "/research-upload-status",
+                SubmissionJson.researchStatusReport(reportId, upload), ApiJson::currentResearchUpload);
     }
 
     public ApiResult<List<MissionDto>> getMissions(boolean manual) {

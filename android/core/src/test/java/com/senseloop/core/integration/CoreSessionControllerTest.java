@@ -11,6 +11,7 @@ import com.senseloop.core.integration.api.GameStateDto;
 import com.senseloop.core.integration.api.GpsAuthRequest;
 import com.senseloop.core.integration.api.RewardDto;
 import com.senseloop.core.integration.api.SessionViewDto;
+import com.senseloop.core.session.api.ResearchUploadDto;
 import com.senseloop.core.integration.api.StartAttemptRequest;
 import com.senseloop.core.session.CoreRules;
 import com.senseloop.core.session.DeviceState;
@@ -67,6 +68,11 @@ public class CoreSessionControllerTest {
 
         static <T> ApiResult<T> next(Deque<ApiResult<T>> q) {
             return q.isEmpty() ? ApiResult.<T>transportFailure() : q.poll();
+        }
+
+        @Override public ApiResult<ResearchUploadDto> reportResearchUpload(
+                String id, String reportId, ResearchUploadDto upload) {
+            throw new AssertionError("Research reports use a separate executor");
         }
 
         @Override public ApiResult<GameStateDto> getGame() { return next(game); }
