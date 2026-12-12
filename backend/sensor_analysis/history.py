@@ -105,6 +105,11 @@ class HistoryRow:
     gas_kind: str
     rule_version: str = RULE_VERSION
     humidity: Field | None = None
+    source_fingerprint: str | None = None
+
+    @property
+    def fingerprint(self) -> str:
+        return self.source_fingerprint or history_row_fingerprint(self.raw)
 
     def usable_value(self, metric: str) -> Decimal | None:
         if metric == "TEMP":

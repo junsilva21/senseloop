@@ -7,8 +7,9 @@ from datetime import datetime, timedelta
 
 from analysis_policy import SETTINGS, require_policy
 from direct_history_pipeline import utc
+from history_page_payload import page_members
 from sensor_analysis.history import (
-    Field, HistoryRow, canonical_sensor, history_row_fingerprint, nearest_direct, number,
+    Field, HistoryRow, canonical_sensor, nearest_direct, number,
 )
 from sensor_read_model import has_table
 
@@ -82,7 +83,7 @@ def read_measurement_history(
             {}, sensor, mode,
             datetime.fromisoformat(measured) if measured else None,
             datetime.fromisoformat(checked), tuple(json.loads(errors)),
-            stored_field(temp), stored_field(gas), kind, version,
+            stored_field(temp), stored_field(gas), kind, version, source_fingerprint=fingerprint,
         )
 
     covered = []
@@ -112,8 +113,12 @@ def read_measurement_history(
             complete_pages = complete_pages and page_count == page and final_page is None
             if cursor is None:
                 final_page = page
-            for raw in json.loads(payload):
-                fingerprint = history_row_fingerprint(raw)
+            try:
+                _, members = page_members(payload)
+            except (ValueError, TypeError, RecursionError):
+                complete_pages = False
+                continue
+            for fingerprint, raw in members.items():
                 item = candidates.get(fingerprint)
                 if item is None:
                     continue
@@ -122,8 +127,8 @@ def read_measurement_history(
                     bool(item.input_errors) and start <= item.evaluated_at <= end
                     and (item.measured_at is None or "FUTURE_TIMESTAMP" in item.input_errors)
                 )
-                if in_window or time_error:
-                    selected[fingerprint] = replace(item, raw=raw)
+                if (in_window or time_error) and (raw is not None or fingerprint not in selected):
+                    selected[fingerprint] = replace(item, raw=raw or {})
         if (
             checked_at is not None and datetime.fromisoformat(checked_at) <= as_of
             and complete_pages and page_count > 0 and final_page == page_count

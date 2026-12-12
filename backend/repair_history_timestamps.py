@@ -16,10 +16,11 @@ import sqlite3
 from direct_history_pipeline import KST, completed_result, saved_result
 from analysis_policy import require_policy
 from history_database import ExistingHistoryDatabase, connect_history_database
+from history_page_payload import page_members
 from measurement_quality_store import (
     WINDOW_TABLES, initialize_quality_path, prepare_quality_storage,
 )
-from sensor_analysis.history import RULE_VERSION, history_row_fingerprint, measurement_time
+from sensor_analysis.history import RULE_VERSION, measurement_time
 from temperature_recheck_requests import request_temperature_rechecks
 
 LEGACY_VERSION = "history-input-2026-11-24"
@@ -51,7 +52,9 @@ def raw_candidates(db, count):
     if not count:
         return
     for (payload,) in db.execute("SELECT rows_json FROM history_sync_pages"):
-        rows = {history_row_fingerprint(raw): raw for raw in json.loads(payload)}
+        retained, rows = page_members(payload)
+        if retained:
+            continue
         refs = list(rows)
         for offset in range(0, len(refs), 400):
             chunk = refs[offset:offset+400]
@@ -81,7 +84,8 @@ def window_fingerprints(db, key, checked):
         if page != count or final:
             raise RepairError("Broken history page chain; no changes made.")
         final = cursor is None
-        refs.update(history_row_fingerprint(raw) for raw in json.loads(payload))
+        _, members = page_members(payload)
+        refs.update(members)
     if checked is not None and (not count or not final):
         raise RepairError("Completed window is missing raw pages; no changes made.")
     return refs

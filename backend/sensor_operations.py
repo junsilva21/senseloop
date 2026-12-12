@@ -141,9 +141,13 @@ def stored_observation_refs(db, refs):
     if not has_table(db, "observations"):
         return []
     retained = []
+    raw = """AND NOT EXISTS (SELECT 1 FROM observation_raw_retention r
+                WHERE r.session_id=o.session_id AND r.event_id=o.event_id)""" if has_table(
+        db, "observation_raw_retention",
+    ) else ""
     for ref in refs:
         session, separator, event = ref.partition("/")
-        if separator and db.execute("SELECT 1 FROM observations WHERE session_id=? AND event_id=?",
+        if separator and db.execute(f"SELECT 1 FROM observations o WHERE session_id=? AND event_id=? {raw}",
                                     (session, event)).fetchone():
             retained.append(ref)
     return retained

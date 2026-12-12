@@ -12,7 +12,8 @@ from hashlib import sha256
 from pathlib import Path
 
 from direct_history_pipeline import KST, utc
-from sensor_analysis.history import SENSORS, canonical_sensor, history_row_fingerprint
+from history_page_payload import page_members
+from sensor_analysis.history import SENSORS, canonical_sensor
 from sensor_read_model import has_table, managed_sensors
 
 DATASET_RULE_VERSION = "direct-temperature-input-2026-12-11"
@@ -150,10 +151,8 @@ def _scan_window(db, key, *, sensor, left, right, cutoff, has_pages,
         else:
             cursors.add(cursor)
         try:
-            rows = json.loads(payload)
-            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-                raise ValueError("Expected a JSON object array.")
-            refs = sorted({history_row_fingerprint(row) for row in rows})
+            _, members = page_members(payload)
+            refs = sorted(members)
         except (ValueError, TypeError, RecursionError, OverflowError):
             chain_ok = False
             continue

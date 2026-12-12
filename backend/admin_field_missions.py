@@ -123,6 +123,9 @@ def observation_detail(db, session_id):
     if not total:
         return "".join(html)
     rows = []
+    compacted = {row[0] for row in db.execute(
+        "SELECT event_id FROM observation_raw_retention WHERE session_id=?", (session_id,),
+    )} if has_table(db, "observation_raw_retention") else set()
     # Register only on this connection; does not write schema or persisted data.
     # Invalid/unconfirmed times yield SQL NULL, which sorts last in DESC order.
     db.create_function("senseloop_admin_observed_us", 1, observed_microseconds, deterministic=True)
@@ -147,11 +150,12 @@ def observation_detail(db, session_id):
             {"BEFORE_REWARD": "지급 전", "AFTER_REWARD": "지급 후"}.get(conflict, "—"),
             flag(event.get("targetObserved")), flag(event.get("packetParsed")),
             numeric(event.get("distanceMeters"), " m"), numeric(event.get("accuracyMeters"), " m"),
+            "보존 만료" if event_id in compacted else "보존",
         )
         rows.append("<tr>" + "".join(f"<td>{item}</td>" for item in fields) + "</tr>")
     headings = ("이벤트", "관측 시각(KST)", "제출 측정 시각(KST)", "단말 단계", "서버 자격", "서버 제외 사유",
                 "서버 수신(KST)", "서버 저장(KST)", "서버 검증(KST)", "GHOST 모순",
-                "대상 관측 주장", "파싱 주장", "거리 주장", "정확도 주장")
+                "대상 관측 주장", "파싱 주장", "거리 주장", "정확도 주장", "Raw")
     html.append(f"<p>최근 {len(rows)}건 / 전체 {total}건 (관측 시각 기준, 최대 {RECENT_OBSERVATIONS}건)</p>")
     html.append('<div class="table-wrap"><table><thead><tr>' +
                 "".join(f'<th scope="col">{escape(title)}</th>' for title in headings)

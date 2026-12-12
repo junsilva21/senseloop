@@ -12,7 +12,9 @@ from pathlib import Path
 from direct_history_pipeline import KST
 from field_ble_quality_store import BleCheckpointIncompatible, read_field_ble_checkpoint
 from measurement_quality_store import RULE_VERSION as QUALITY_VERSION
-from sensor_analysis.history import canonical_sensor, history_row_fingerprint
+from history_page_payload import RETAINED_KEY, page_members
+from observation_retention import retention_table_exists
+from sensor_analysis.history import canonical_sensor
 
 UTC = timezone.utc
 DEFAULT_DAYS = 7
@@ -153,6 +155,7 @@ def history_reason(db, key, identity, count, chain, cutoff, protected_before, as
     if not valid_quality_metadata(db, sensor, mode, checked, as_of):
         return "QUALITY_CHECKPOINT_UNCONFIRMED"
     cursors = set()
+    retained_pages = 0
     # Process one page at a time to avoid retaining all raw measurements in memory.
     for page, payload, cursor in db.execute(
         "SELECT page_number,rows_json,next_cursor FROM history_sync_pages WHERE window_key=? ORDER BY page_number", (key,),
@@ -162,14 +165,14 @@ def history_reason(db, key, identity, count, chain, cutoff, protected_before, as
                 return "PAGE_CHAIN_OR_PAYLOAD_UNCONFIRMED"
             cursors.add(cursor)
         try:
-            rows = json.loads(payload)
-            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-                return "PAGE_CHAIN_OR_PAYLOAD_UNCONFIRMED"
-            fingerprints = {history_row_fingerprint(row) for row in rows}
+            retained, fingerprints = page_members(payload)
         except (ValueError, TypeError, RecursionError):
             return "PAGE_CHAIN_OR_PAYLOAD_UNCONFIRMED"
+        retained_pages += retained
         if not history_fingerprints_ready(db, fingerprints, sensor, mode, start, end, checked, cutoff):
             return "ASSESSMENT_OR_QUALITY_LEDGER_UNCONFIRMED"
+    if retained_pages:
+        return "RAW_RETAINED_AS_REFERENCES" if retained_pages == count["pages"] else "PARTIAL_RETENTION"
     # Old complete chains are still needed by current coverage/rebuild/repair
     # readers. This classification is not a proof that removal is safe.
     return REVIEW
@@ -179,12 +182,15 @@ def iter_history_window_stats(db):
     """Shared raw-page grouping for aggregate and opt-in detailed inspection."""
     if not has_columns(db, "history_sync_pages", ("window_key", "page_number", "rows_json", "next_cursor")):
         return
-    yield from db.execute("""
-        SELECT window_key,COUNT(*),COALESCE(SUM(length(CAST(rows_json AS BLOB))),0),
+    yield from db.execute(f"""
+        SELECT window_key,COUNT(*),COALESCE(SUM(CASE WHEN json_valid(rows_json) THEN
+            CASE WHEN json_type(rows_json,'$.{RETAINED_KEY}')='array' THEN 0
+                 ELSE length(CAST(rows_json AS BLOB)) END ELSE length(CAST(rows_json AS BLOB)) END),0),
                SUM(CASE WHEN json_valid(rows_json) THEN
                    CASE WHEN json_type(rows_json)='array' THEN json_array_length(rows_json) ELSE 0 END ELSE 0 END),
                SUM(CASE WHEN json_valid(rows_json) THEN
-                   CASE WHEN json_type(rows_json)='array' THEN 0 ELSE 1 END ELSE 1 END),
+                   CASE WHEN json_type(rows_json)='array' OR json_type(rows_json,'$.{RETAINED_KEY}')='array'
+                        THEN 0 ELSE 1 END ELSE 1 END),
                MIN(page_number),MAX(page_number),SUM(next_cursor IS NULL),
                MAX(CASE WHEN next_cursor IS NULL THEN page_number END)
         FROM history_sync_pages GROUP BY window_key ORDER BY window_key
@@ -233,15 +239,22 @@ def audit_ble(db, cutoff, as_of):
     attempt_join = "LEFT JOIN attempts a ON a.session_id=o.session_id" if attempts else ""
     input_select = "i.sensor,i.observed_at" if imported else "NULL,NULL"
     input_join = "LEFT JOIN field_ble_inputs i ON i.session_id=o.session_id AND i.event_id=o.event_id" if imported else ""
-    for payload, payload_bytes, qualification, excluded, owner, state, completed_raw, imported_sensor, imported_raw in db.execute(f"""
-        SELECT o.payload,COALESCE(length(CAST(o.payload AS BLOB)),0),o.qualification,o.reason,{attempt_select},{input_select}
-        FROM observations o {attempt_join} {input_join}
+    retained = retention_table_exists(db)
+    digest_column = "r.payload_sha256" if retained else "NULL"
+    retention_join = "LEFT JOIN observation_raw_retention r USING(session_id,event_id)" if retained else ""
+    for payload, payload_bytes, qualification, excluded, owner, state, completed_raw, imported_sensor, imported_raw, compacted in db.execute(f"""
+        SELECT o.payload,COALESCE(length(CAST(o.payload AS BLOB)),0),o.qualification,o.reason,
+               {attempt_select},{input_select},{digest_column}
+        FROM observations o {retention_join} {attempt_join} {input_join}
     """):
         event = loads_object(payload)
         observed = aware(event.get("observedAt")) if event else None
         completed = aware(completed_raw)
         imported_at = aware(imported_raw)
-        if observed is None:
+        if compacted is not None:
+            reason = "RAW_RETAINED_AS_SUMMARY"
+            payload_bytes = 0
+        elif observed is None:
             reason = "OBSERVATION_TIME_UNCONFIRMED"
         elif observed >= cutoff:
             reason = "WITHIN_RETENTION"
@@ -271,14 +284,18 @@ def audit_ble(db, cutoff, as_of):
     return result
 
 
-def audit_retention(db: sqlite3.Connection, *, as_of: datetime, days: int = DEFAULT_DAYS):
+def retention_bounds(as_of: datetime, days: int):
     if as_of.utcoffset() is None or not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 365:
         raise ValueError("Use an aware evaluation time and retention days from 1 to 365.")
     as_of = as_of.astimezone(UTC)
     cutoff = as_of - timedelta(days=days)
     previous_day = (as_of.astimezone(KST).replace(hour=0, minute=0, second=0, microsecond=0)
                     - timedelta(days=1)).astimezone(UTC)
-    protected_before = min(previous_day, as_of - timedelta(hours=24))
+    return as_of, cutoff, min(previous_day, as_of - timedelta(hours=24))
+
+
+def audit_retention(db: sqlite3.Connection, *, as_of: datetime, days: int = DEFAULT_DAYS):
+    as_of, cutoff, protected_before = retention_bounds(as_of, days)
     owns = not db.in_transaction
     if owns:
         db.execute("BEGIN")
