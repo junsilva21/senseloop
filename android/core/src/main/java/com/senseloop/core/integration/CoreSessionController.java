@@ -19,6 +19,8 @@ import com.senseloop.core.session.MiningEvaluation;
 import com.senseloop.core.session.Phase;
 import com.senseloop.core.session.queue.EventResult;
 import com.senseloop.core.session.queue.ObservationBatch;
+import com.senseloop.core.research.ResearchUploader;
+import com.senseloop.core.session.ResearchUploadState;
 import com.senseloop.core.session.queue.ObservationQueue;
 import com.senseloop.core.session.store.CompletionEvidenceStore;
 import com.senseloop.core.session.store.FreezeResult;
@@ -45,7 +47,15 @@ import java.util.concurrent.RejectedExecutionException;
  * 스레드: 모든 메서드를 한 작업 스레드에서 부른다. 서버 호출이 동기라서 UI 스레드에서 부르면 안 된다.
  *   tick()은 0.5초 정도마다 부른다. 여기서 화면 값 갱신, GPS 인증 자동 전송, 완료 근거 제출, 관측 큐 전송, 재시도를 한다.
  *
- * 하지 않는 일(남은 작업): 비정상 종료 보고(/terminations), Research 큐(7단계), 진행 중 세션의 자동 채굴 재개(금지, FR-68).
+ * 비정상 종료 보고: ACTIVE에서 완료 조건 전에 활동이 멈추면(Bluetooth·권한·스캔·전경·실제 이탈) /terminations로 알린다.
+ *   결과를 모르면 같은 requestId·같은 본문으로 다시 보내고, 서버가 거절하면(409·422) 다시 보내지 않고 서버 상태를 조회한다.
+ *
+ * 처리 중 자동 조회: 서버가 RECEIVING·COMPLETION_PENDING·관측 대조·REWARD_PENDING이라고 답하면 tick에서 원세션을
+ *   2·3·5·10·30·60초 간격으로 다시 조회한다(PENDING_REFRESH_DELAYS_MS). 최종 상태를 받으면 멈춘다.
+ *
+ * Research 업로드: setResearchUploader로 켠 빌드에서만 현장 세션의 대상 측정을 연구실 큐에 넣고 tick마다 보낸다.
+ *   항목 상태를 SenseLoop 서버에 따로 보고하는 /research-upload-status는 아직 하지 않는다.
+ * 하지 않는 일: 진행 중 세션의 자동 채굴 재개(금지, FR-68).
  */
 public final class CoreSessionController {
 
@@ -92,6 +102,12 @@ public final class CoreSessionController {
     static final long[] RETRY_DELAYS_MS = {5_000L, 30_000L, 120_000L, 300_000L};
     /** GPS 인증을 422 뒤 새 표본으로 다시 보낼 때 최소 간격(Core 결정, 서버 요청 폭주 방지) */
     static final long GPS_RETRY_MIN_INTERVAL_MS = 2_000L;
+    /**
+     * 서버가 처리 중(접수·검증·관측 대조·보상 대기)이라고 답한 세션을 다시 조회하는 간격(Core 결정).
+     * 보통은 몇 초 안에 끝나므로 처음에는 짧게 묻고, 같은 단계가 이어지면 늘린다. 관측 대조는 최대 1시간까지 걸릴 수 있어 60초에서 멈춘다.
+     * 단계가 바뀌면(예: COMPLETION_PENDING → REWARD_PENDING) 처음 간격부터 다시 센다.
+     */
+    static final long[] PENDING_REFRESH_DELAYS_MS = {2_000L, 3_000L, 5_000L, 10_000L, 30_000L, 60_000L};
 
     private final CoreServerApi api;
     private final Sink sink;
@@ -124,6 +140,20 @@ public final class CoreSessionController {
     private int gpsFailures;
     private final Map<String, Retry> submissions = new HashMap<String, Retry>();
     private final Map<String, CancelRequest> cancels = new HashMap<String, CancelRequest>();
+    /** 결과를 아직 모르는 종료 보고. 값의 json은 처음 만든 본문이고 재전송 때 바꾸지 않는다 */
+    private final Map<String, Retry> terminations = new HashMap<String, Retry>();
+    /** 연구실 Mobile 업로드. 설정하지 않으면(null) Research 큐를 쓰지 않는다 */
+    private ResearchUploader research;
+    /** 서버가 처리 중이라고 답해서 다음 단계를 기다리며 다시 조회할 세션 */
+    private final Map<String, PendingRefresh> pendingRefreshes = new HashMap<String, PendingRefresh>();
+
+    private static final class PendingRefresh {
+        /** 마지막으로 받은 처리 중 단계. 단계가 바뀌면 간격을 처음부터 다시 센다 */
+        Stage stage;
+        /** 이 단계를 연속으로 받은 횟수 */
+        int count;
+        long nextAttemptMs;
+    }
 
     private static final class SentBatch {
         final ObservationBatch batch;
@@ -260,6 +290,25 @@ public final class CoreSessionController {
      * GET /me/game 뒤 로컬 미확인 ID와 activeSessionId를 중복 없이 각각 원세션 조회한다(§4).
      * 진행 중 세션이어도 현장 입력을 다시 켜지 않는다(완료 조건 전 종료 뒤 자동 채굴 재개 금지, FR-68).
      */
+    /**
+     * Research 업로드를 켠다(연구실 주소를 설정한 빌드에서만). 켜면 현장 세션의 대상 측정을 Research 큐에 넣고,
+     * tick마다 한 건씩 보내며, 완료 근거 researchUploads[]에 이 세션 항목 상태를 넣는다.
+     */
+    public void setResearchUploader(ResearchUploader uploader) {
+        this.research = uploader;
+        if (engine != null) engine.setResearchStates(researchStates());
+    }
+
+    private FieldSessionEngine.ResearchStates researchStates() {
+        final ResearchUploader r = research;
+        if (r == null) return null;
+        return new FieldSessionEngine.ResearchStates() {
+            @Override public List<ResearchUploadState> forSession(String sessionId) {
+                return r.statesForSession(sessionId);
+            }
+        };
+    }
+
     public void restore() {
         ApiResult<GameStateDto> game = api.getGame();
         if (!game.isSuccess() || game.getBody() == null) return; // 인증·통신 문제: 로컬 ID는 지우지 않는다
@@ -289,7 +338,13 @@ public final class CoreSessionController {
     }
 
     public FieldSessionEngine.AdResult onAdvertisement(AdvertisementInput input) {
-        return engine == null ? null : engine.onAdvertisement(input);
+        if (engine == null) return null;
+        FieldSessionEngine.AdResult r = engine.onAdvertisement(input);
+        if (r != null && r.measurement != null && research != null) {
+            // 반복 광고·충돌·무효 측정은 큐가 거른다. 결과는 게임 진행과 상관없다(FR-83).
+            research.offer(r.measurement, input.getMac(), input.getRssiDbm(), engine.getSessionId());
+        }
+        return r;
     }
 
     public void onDeviceState(DeviceState state) {
@@ -332,7 +387,47 @@ public final class CoreSessionController {
         for (Map.Entry<String, Retry> e : new HashMap<String, Retry>(submissions).entrySet()) {
             if (e.getValue().nextAttemptMs <= now) sendSubmission(e.getKey(), e.getValue(), now);
         }
+        for (Map.Entry<String, Retry> e : new HashMap<String, Retry>(terminations).entrySet()) {
+            if (e.getValue().nextAttemptMs <= now) sendTermination(e.getKey(), e.getValue(), now);
+        }
+        refreshPendingSessions(now);
         pumpObservations();
+        if (research != null) research.pump();
+    }
+
+    /**
+     * 서버가 처리 중이라고 답한 세션을 정해진 간격으로 다시 조회한다. 사용자가 "결과 확인"을 누르지 않아도
+     * 보상 확정(COMPLETED)이나 실패가 화면에 반영되게 하려는 것이다.
+     * 완료 근거의 결과를 아직 모르는 세션은 건너뛴다. 그때는 제출 재시도가 서버 상태를 가져온다.
+     * 조회에 실패하면 같은 간격으로 다시 묻는다. 성공하면 applyView가 다음 간격을 정하거나(계속 처리 중) 목록에서 지운다.
+     */
+    private void refreshPendingSessions(long now) {
+        for (Map.Entry<String, PendingRefresh> e : new HashMap<String, PendingRefresh>(pendingRefreshes).entrySet()) {
+            String sessionId = e.getKey();
+            PendingRefresh p = e.getValue();
+            if (p.nextAttemptMs > now || submissions.containsKey(sessionId)) continue;
+            p.nextAttemptMs = now + pendingDelay(p.count);
+            refresh(sessionId);
+        }
+    }
+
+    /** 받은 서버 단계에 맞춰 다시 조회할지 정한다. 처리 중이 아니면 조회를 멈춘다. */
+    private void schedulePendingRefresh(String sessionId, Stage stage) {
+        if (!SessionStageMapper.isServerProcessing(stage)) {
+            pendingRefreshes.remove(sessionId);
+            return;
+        }
+        PendingRefresh p = pendingRefreshes.get(sessionId);
+        if (p == null) {
+            p = new PendingRefresh();
+            pendingRefreshes.put(sessionId, p);
+        }
+        if (p.stage != stage) {
+            p.stage = stage;
+            p.count = 0;
+        }
+        p.nextAttemptMs = nowMs() + pendingDelay(p.count);
+        p.count++;
     }
 
     // ---------------------------------------------------------------- 조회
@@ -356,6 +451,7 @@ public final class CoreSessionController {
                     new FieldSessionEngine.EventIds() {
                         @Override public String next() { return ids.newUuid(); }
                     });
+            engine.setResearchStates(researchStates());
         } catch (FieldSessionEngine.UnsupportedCoreRuleVersionException e) {
             engine = null; // 원세션 조회만 한다(§4)
         } catch (IllegalArgumentException e) {
@@ -414,9 +510,34 @@ public final class CoreSessionController {
             Retry retry = new Retry(f.getSubmissionJson());
             submissions.put(e.getSessionId(), retry);
             sendSubmission(e.getSessionId(), retry, nowMs());
-        } else {
-            refresh(e.getSessionId()); // 정지·300초·LATE: 서버 판정(SUBMISSION_GRACE→EXPIRED 등)을 보여 준다
+            return;
         }
+        String termination = e.terminationJson(ids.newUuid());
+        if (termination != null) {
+            // 완료 조건 전 정지: 서버에 종료를 알려 세션을 바로 닫는다(점유·예약 해제, 실패 원인 표시)
+            Retry retry = new Retry(termination);
+            terminations.put(e.getSessionId(), retry);
+            sendTermination(e.getSessionId(), retry, nowMs());
+            return;
+        }
+        refresh(e.getSessionId()); // 300초·LATE·다른 부팅: 서버 판정(SUBMISSION_GRACE→EXPIRED 등)을 보여 준다
+    }
+
+    private void sendTermination(String sessionId, Retry retry, long now) {
+        ApiResult<SessionViewDto> r = api.terminate(sessionId, retry.json);
+        if (r.isSuccess() && r.getBody() != null) {
+            terminations.remove(sessionId);
+            applyView(r.getBody());
+            return;
+        }
+        if (r.isOutcomeUnknown()) {
+            retry.nextAttemptMs = now + delay(retry.failures++); // 같은 requestId·같은 본문으로 다시 보낸다
+        } else {
+            // 409 SESSION_CLOSED(이미 닫힘·근거 접수됨)·422 TERMINATION_EVIDENCE_INVALID: 같은 본문을 다시 보내도 결과가 같다.
+            // 서버 기한(ACTIVE 300초·제출 유예 600초)이 세션을 닫는다.
+            terminations.remove(sessionId);
+        }
+        refresh(sessionId); // 어느 쪽이든 서버의 지금 상태를 보여 준다
     }
 
     private void sendSubmission(String sessionId, Retry retry, long now) {
@@ -460,12 +581,14 @@ public final class CoreSessionController {
             lastEngineView = view;
         }
         present(view, stage);
+        schedulePendingRefresh(view.sessionId, stage);
         if (!SessionStageMapper.isTerminal(stage)) return;
         if (engine != null && view.sessionId.equals(engine.getSessionId())) {
             if (!endHandled) io.stopFieldInputs();
             engine = null;
         }
         submissions.remove(view.sessionId);
+        terminations.remove(view.sessionId);
         if (stage == Stage.COMPLETED && view.reward != null) {
             ApiResult<GameStateDto> game = api.getGame();
             Long balance = game.isSuccess() && game.getBody() != null ? game.getBody().balanceUnits : null;
@@ -568,6 +691,10 @@ public final class CoreSessionController {
 
     private static long delay(int failures) {
         return RETRY_DELAYS_MS[Math.min(failures, RETRY_DELAYS_MS.length - 1)];
+    }
+
+    private static long pendingDelay(int count) {
+        return PENDING_REFRESH_DELAYS_MS[Math.min(count, PENDING_REFRESH_DELAYS_MS.length - 1)];
     }
 
     private static boolean isBlank(String s) {
