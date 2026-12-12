@@ -1,1 +1,6 @@
-<ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="#33FFFFFF"><item><selector><item android:state_enabled="false"><shape><solid android:color="#E7E0D0"/><corners android:radius="28dp"/></shape></item><item><layer-list><item><shape><solid android:color="#BC8626"/><corners android:radius="28dp"/></shape></item><item android:bottom="4dp"><shape><gradient android:startColor="#FFE995" android:endColor="#F8C348" android:angle="270"/><stroke android:width="2dp" android:color="#FFF6C5"/><corners android:radius="28dp"/></shape></item></layer-list></item></selector></item></ripple>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+ <item android:state_enabled="false" android:drawable="@drawable/game_button_disabled"/>
+ <item android:state_pressed="true" android:drawable="@drawable/game_primary_pressed"/>
+ <item android:state_focused="true" android:drawable="@drawable/game_primary_pressed"/>
+ <item android:drawable="@drawable/game_primary_rest"/>
+ </selector>

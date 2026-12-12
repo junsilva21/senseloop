@@ -4,7 +4,7 @@
     <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
       <LinearLayout android:layout_width="match_parent" android:layout_height="210dp" android:gravity="top" android:orientation="horizontal" android:padding="0dp">
         <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
-          <TextView style="@style/PlayHeading" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="캠퍼스 탐험" android:background="@drawable/bg_panel" android:padding="10dp" />
+          <TextView style="@style/PlayHeading" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="캠퍼스 탐험" android:drawableStart="@drawable/game_leaf" android:drawableEnd="@drawable/game_leaf" android:drawablePadding="6dp" android:background="@drawable/bg_title_plaque" android:padding="14dp" android:gravity="center" />
           <TextView style="@style/PlayCaption" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:text="캠퍼스 곳곳에서 알을 찾아 몬스터를 모아 보세요." android:background="@drawable/bg_panel" android:padding="10dp" />
         </LinearLayout>
         <ImageView android:layout_width="82dp" android:layout_height="93dp" android:layout_marginStart="6dp" android:importantForAccessibility="no" android:scaleType="fitCenter" android:src="@drawable/egg_0" android:visibility="gone" />
