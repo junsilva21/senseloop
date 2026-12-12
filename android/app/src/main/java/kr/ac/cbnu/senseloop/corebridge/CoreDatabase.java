@@ -33,7 +33,12 @@ public final class CoreDatabase extends SQLiteOpenHelper {
     }
 
     CoreDatabase(Context context) {
-        super(context, NAME, null, VERSION);
+        this(context, NAME);
+    }
+
+    /** 계측 시험이 앱의 실제 파일(senseloop_core.db)을 건드리지 않도록 다른 파일 이름으로 연다. */
+    CoreDatabase(Context context, String name) {
+        super(context, name, null, VERSION);
     }
 
     @Override

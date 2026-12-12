@@ -1,7 +1,11 @@
 // SenseLoop Android Core (01 Android Core / BLE·GPS 담당)
 // Android 클래스에 의존하지 않는 순수 Java 모듈이다. 그래서 실기기 없이 JVM에서 단위 테스트를 돌릴 수 있다.
 // 실행: ./gradlew :core:test
-plugins { id 'java-library' }
+// 저장소 규약 시험(…StoreContract)은 testFixtures에 두어 app의 Android 계측 시험(SQLite 구현)도 같은 시험을 쓴다.
+plugins {
+    id 'java-library'
+    id 'java-test-fixtures'
+}
 
 java {
     sourceCompatibility = JavaVersion.VERSION_17
@@ -12,4 +16,5 @@ tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
 
 dependencies {
     testImplementation 'junit:junit:4.13.2'
+    testFixturesApi 'junit:junit:4.13.2'
 }
